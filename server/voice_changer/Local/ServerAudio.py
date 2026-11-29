@@ -151,6 +151,167 @@ class Float32RingBuffer:
             return copy_len
 
 
+class TestAudioFeeder:
+    """Thread-safe mono float32 audio file feeder for auditioning through the live pipeline."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._orig_audio: Optional[np.ndarray] = None
+        self._orig_sr: int = 48000
+        self._play_audio: Optional[np.ndarray] = None
+        self._play_sr: int = 48000
+        self._filename: str = ""
+        self._cursor: int = 0
+        self._playing: bool = False
+        self._loop: bool = True
+
+    @property
+    def is_playing(self) -> bool:
+        return self._playing
+
+    def _status_unlocked(self) -> dict:
+        loaded = self._play_audio is not None and self._play_audio.size > 0
+        total = int(self._play_audio.shape[0]) if loaded else 0
+        sr = int(self._play_sr)
+        return {
+            "loaded": loaded,
+            "filename": self._filename if loaded else "",
+            "duration": float(total / sr) if loaded and sr > 0 else 0.0,
+            "position": float(min(self._cursor, total) / sr) if loaded and sr > 0 else 0.0,
+            "sample_rate": int(self._orig_sr) if loaded else 0,
+            "is_playing": bool(self._playing and loaded),
+            "loop": bool(self._loop),
+        }
+
+    def load(self, audio: np.ndarray, sr: int, filename: str, target_sr: int) -> dict:
+        mono = np.asarray(audio, dtype=np.float32).reshape(-1)
+        mono = np.ascontiguousarray(mono, dtype=np.float32)
+        src_sr = max(1, int(sr))
+        dst_sr = max(1, int(target_sr))
+        if src_sr != dst_sr and mono.size > 0:
+            import librosa
+
+            resampled = librosa.resample(mono, orig_sr=src_sr, target_sr=dst_sr)
+            play_audio = np.ascontiguousarray(resampled, dtype=np.float32)
+        else:
+            play_audio = mono
+
+        with self._lock:
+            self._orig_audio = mono
+            self._orig_sr = src_sr
+            self._play_audio = play_audio
+            self._play_sr = dst_sr
+            self._filename = filename
+            self._cursor = 0
+            self._playing = False
+            return self._status_unlocked()
+
+    def set_sample_rate(self, target_sr: int) -> None:
+        dst_sr = int(target_sr)
+        if dst_sr <= 0:
+            return
+        with self._lock:
+            if self._orig_audio is None or self._orig_audio.size == 0:
+                self._play_sr = dst_sr
+                return
+            if dst_sr == self._play_sr:
+                return
+            pos_sec = float(self._cursor) / float(max(1, self._play_sr))
+            orig_audio = self._orig_audio
+            orig_sr = self._orig_sr
+
+        if orig_sr != dst_sr:
+            import librosa
+
+            resampled = librosa.resample(orig_audio, orig_sr=orig_sr, target_sr=dst_sr)
+            play_audio = np.ascontiguousarray(resampled, dtype=np.float32)
+        else:
+            play_audio = orig_audio
+
+        with self._lock:
+            # Verify source did not change while resampling outside lock
+            if self._orig_audio is orig_audio:
+                self._play_audio = play_audio
+                self._play_sr = dst_sr
+                self._cursor = min(int(round(pos_sec * dst_sr)), int(play_audio.shape[0]))
+
+    def play(self) -> dict:
+        with self._lock:
+            if self._play_audio is not None and self._play_audio.size > 0:
+                if self._cursor >= int(self._play_audio.shape[0]):
+                    self._cursor = 0
+                self._playing = True
+            return self._status_unlocked()
+
+    def pause(self) -> dict:
+        with self._lock:
+            self._playing = False
+            return self._status_unlocked()
+
+    def stop(self) -> dict:
+        with self._lock:
+            self._playing = False
+            self._cursor = 0
+            return self._status_unlocked()
+
+    def seek(self, position_sec: float) -> dict:
+        with self._lock:
+            if self._play_audio is not None and self._play_audio.size > 0 and self._play_sr > 0:
+                total = int(self._play_audio.shape[0])
+                duration = float(total) / float(self._play_sr)
+                clamped = max(0.0, min(float(position_sec), duration))
+                self._cursor = min(int(round(clamped * self._play_sr)), total)
+            return self._status_unlocked()
+
+    def set_loop(self, loop: bool) -> dict:
+        with self._lock:
+            self._loop = bool(loop)
+            return self._status_unlocked()
+
+    def clear(self) -> dict:
+        with self._lock:
+            self._orig_audio = None
+            self._play_audio = None
+            self._filename = ""
+            self._cursor = 0
+            self._playing = False
+            return self._status_unlocked()
+
+    def get_status(self) -> dict:
+        with self._lock:
+            return self._status_unlocked()
+
+    def read_into(self, dst: np.ndarray) -> bool:
+        with self._lock:
+            if not self._playing or self._play_audio is None or self._play_audio.size == 0:
+                return False
+            n = int(dst.shape[0])
+            total = int(self._play_audio.shape[0])
+            written = 0
+            while written < n:
+                rem = total - self._cursor
+                if rem <= 0:
+                    if self._loop:
+                        self._cursor = 0
+                        rem = total
+                    else:
+                        dst[written:] = 0.0
+                        self._cursor = 0
+                        self._playing = False
+                        break
+                take = min(n - written, rem)
+                dst[written : written + take] = self._play_audio[self._cursor : self._cursor + take]
+                self._cursor += take
+                written += take
+                if self._cursor >= total and not self._loop:
+                    if written < n:
+                        dst[written:] = 0.0
+                    self._cursor = 0
+                    self._playing = False
+                    break
+            return True
+
+
 class ServerAudio:
     def __init__(self, callbacks: ServerAudioCallbacks, settings: VoiceChangerSettings):
         self.settings = settings
@@ -217,6 +378,8 @@ class ServerAudio:
         self._last_worker_iter_ts = 0.0
         self._mon_underrun = True
         self._mon_last_sample = 0.0
+        self._test_feeder = TestAudioFeeder()
+        self._test_cb_buf = np.zeros(16384, dtype=np.float32)
 
     def getServerInputAudioDevice(self, index: int):
         if index is None or index < 0:
@@ -320,6 +483,8 @@ class ServerAudio:
         self._apply_input_gain(mic_buf)
 
     def _on_comm_input_frames(self, mono: np.ndarray) -> None:
+        if self._test_feeder.is_playing:
+            return
         in_ring = self.in_ring
         if in_ring is not None and mono.size > 0:
             in_ring.write(mono)
@@ -548,6 +713,19 @@ class ServerAudio:
 
         outdata[:] = buf[:, None] * np.float32(self.settings.serverOutputAudioGain)
 
+    def _feed_test_audio_if_playing(self, frames: int) -> bool:
+        if not self._test_feeder.is_playing:
+            return False
+        if frames > self._test_cb_buf.shape[0]:
+            self._test_cb_buf = np.zeros(frames, dtype=np.float32)
+        buf = self._test_cb_buf[:frames]
+        if self._test_feeder.read_into(buf):
+            if self.in_ring is not None:
+                self.in_ring.write(buf)
+                self._in_event.set()
+            return True
+        return False
+
     def audio_stream_callback(self, indata: np.ndarray, outdata: np.ndarray, frames, times, status):
         try:
             self._last_cb_frames = int(frames)
@@ -558,10 +736,11 @@ class ServerAudio:
                     self._cb_out_underflows += 1
 
             # Fast mono mixdown without librosa overhead (gain is applied post-denoising in worker)
-            mono = indata[:, 0] if indata.shape[1] == 1 else indata.mean(axis=1)
-            if self.in_ring is not None:
-                self.in_ring.write(mono)
-                self._in_event.set()
+            if not self._feed_test_audio_if_playing(frames):
+                mono = indata[:, 0] if indata.shape[1] == 1 else indata.mean(axis=1)
+                if self.in_ring is not None:
+                    self.in_ring.write(mono)
+                    self._in_event.set()
 
             self._fill_output_buffer(outdata, frames)
         except Exception as e:
@@ -573,6 +752,7 @@ class ServerAudio:
             self._last_cb_frames = int(frames)
             if status and getattr(status, "output_underflow", False):
                 self._cb_out_underflows += 1
+            self._feed_test_audio_if_playing(frames)
             self._fill_output_buffer(outdata, frames)
         except Exception as e:
             outdata.fill(0.0)
@@ -650,6 +830,7 @@ class ServerAudio:
             if mon_sample_rate is not None
             else (getattr(self.settings, 'serverMonitorAudioSampleRate', 48000) or 48000)
         )
+        self._test_feeder.set_sample_rate(self._out_sr)
 
         if self._worker_in_buf.shape[0] != block_frame:
             self._worker_in_buf = np.zeros(block_frame, dtype=np.float32)
@@ -705,6 +886,8 @@ class ServerAudio:
         self._last_worker_iter_ts = 0.0
         self._mon_underrun = True
         self._mon_last_sample = 0.0
+        self._test_feeder = TestAudioFeeder()
+        self._test_cb_buf = np.zeros(16384, dtype=np.float32)
 
         self._stop_event.clear()
         self._in_event.clear()
@@ -843,6 +1026,7 @@ class ServerAudio:
 
     def stop(self):
         with self._state_lock:
+            self._test_feeder.stop()
             self.running = False
             self.settings.serverAudioStated = 0
             self._stop_event.set()
@@ -1075,3 +1259,34 @@ class ServerAudio:
                     self.stop()
                 else:
                     self.start()
+
+    ###########################################
+    # Test Audio Audition Section
+    ###########################################
+    def load_test_audio(self, audio: np.ndarray, sr: int, filename: str) -> dict:
+        target_sr = self._out_sr or int(getattr(self.settings, "serverAudioSampleRate", 48000) or 48000)
+        return self._test_feeder.load(audio, sr, filename, target_sr)
+
+    def control_test_audio(
+        self,
+        action: str,
+        position: Optional[float] = None,
+        loop: Optional[bool] = None,
+    ) -> dict:
+        act = action.lower()
+        if act == "play":
+            return self._test_feeder.play()
+        if act == "pause":
+            return self._test_feeder.pause()
+        if act == "stop":
+            return self._test_feeder.stop()
+        if act == "seek" and position is not None:
+            return self._test_feeder.seek(float(position))
+        if act == "loop" and loop is not None:
+            return self._test_feeder.set_loop(bool(loop))
+        if act == "clear":
+            return self._test_feeder.clear()
+        return self._test_feeder.get_status()
+
+    def get_test_audio_status(self) -> dict:
+        return self._test_feeder.get_status()

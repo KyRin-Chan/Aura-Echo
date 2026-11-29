@@ -34,6 +34,9 @@ class MMVC_Rest_VoiceChanger:
         self.router.add_api_route("/upload_file", self.post_upload_file, methods=["POST"])
         self.router.add_api_route("/analyze_voice", self.post_analyze_voice, methods=["POST"])
         self.router.add_api_route("/calibrate_match_eq", self.post_calibrate_match_eq, methods=["POST"])
+        self.router.add_api_route("/test_audio/upload", self.post_test_audio_upload, methods=["POST"])
+        self.router.add_api_route("/test_audio/control", self.post_test_audio_control, methods=["POST"])
+        self.router.add_api_route("/test_audio/status", self.get_test_audio_status, methods=["GET"])
 
         # Formant Profile & Binding API routes
         self.router.add_api_route("/formant_profiles", self.get_formant_profiles, methods=["GET"])
@@ -412,3 +415,58 @@ class MMVC_Rest_VoiceChanger:
     async def delete_formant_binding(self, slot_index: str):
         success = FormantProfileManager.get_instance().delete_binding(slot_index)
         return JSONResponse({"success": success})
+
+    async def post_test_audio_upload(self, file: UploadFile):
+        import os
+        import uuid
+        import librosa
+        from const import TMP_DIR
+
+        os.makedirs(TMP_DIR, exist_ok=True)
+        ext = os.path.splitext(file.filename or "")[1] or ".wav"
+        tmp_path = os.path.join(TMP_DIR, f"audition_{uuid.uuid4().hex}{ext}")
+
+        try:
+            with open(tmp_path, "wb") as f:
+                f.write(await file.read())
+
+            y, sr = await asyncio.to_thread(lambda p: librosa.load(p, sr=None, mono=True), tmp_path)
+            if y is None or y.size == 0:
+                return JSONResponse({"success": False, "error": "Audio file is empty."}, status_code=400)
+
+            status = self.voiceChangerManager.server_audio.load_test_audio(
+                y, int(sr), file.filename or "audio.wav"
+            )
+            return JSONResponse({"success": True, **status})
+        except Exception as e:
+            logger.exception(e)
+            error_msg = str(e)
+            if "NoBackendError" in type(e).__name__ or "NoBackendError" in error_msg:
+                error_msg = "No audio decoding backend found (FFmpeg is required to load compressed formats like .m4a on Windows). Please install FFmpeg and add it to your system PATH, or convert your audio file to .wav format before uploading."
+            return JSONResponse({"success": False, "error": error_msg}, status_code=500)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception as ex:
+                    logger.warning(f"Failed to remove temp file {tmp_path}: {ex}")
+
+    async def post_test_audio_control(self, req: Request):
+        try:
+            data = await req.json()
+            action = str(data.get("action", ""))
+            position = data.get("position")
+            loop = data.get("loop")
+            status = self.voiceChangerManager.server_audio.control_test_audio(
+                action, position=position, loop=loop
+            )
+            return JSONResponse({"success": True, **status})
+        except Exception as e:
+            logger.exception(e)
+            return JSONResponse({"success": False, "error": str(e)}, status_code=400)
+
+    def get_test_audio_status(self):
+        return JSONResponse({
+            "success": True,
+            **self.voiceChangerManager.server_audio.get_test_audio_status(),
+        })
