@@ -502,9 +502,6 @@ class TestAudioPipelineQuality(unittest.TestCase):
         class DummyInferencer:
             is_refinegan = False
 
-            def uses_standalone_vocoder(self):
-                return False
-
             def infer(self, feats, p_len, pitch, pitchf, sid, skip_head, return_length, formant_length):
                 captured["pitchf_mean"] = float(pitchf.mean().item())
                 captured["formant_length"] = int(formant_length)
@@ -839,7 +836,6 @@ class TestAudioPipelineQuality(unittest.TestCase):
         pipeline = MagicMock()
         pipeline.last_f0_smoothed = 180.0
         pipeline.inferencer = MagicMock()
-        pipeline.inferencer.uses_standalone_vocoder.return_value = False
 
         def _exec(
             sid,
@@ -2626,9 +2622,6 @@ class TestAudioPipelineQuality(unittest.TestCase):
         class DummyInferencer:
             is_refinegan = False
 
-            def uses_standalone_vocoder(self):
-                return False
-
             def infer(self, feats, p_len, pitch, pitchf, sid, skip_head, return_length, formant_length):
                 captured_exec["pitchf_mean"] = float(pitchf.mean().item())
                 captured_exec["formant_length"] = int(formant_length)
@@ -3213,9 +3206,6 @@ class TestAudioPipelineQuality(unittest.TestCase):
         class CaptureInferencer:
             is_refinegan = False
 
-            def uses_standalone_vocoder(self):
-                return False
-
             def infer(self, feats, p_len, pitch, pitchf, sid, skip_head, return_length, formant_length):
                 captured["feats"] = feats.clone()
                 return torch.zeros(return_length * 400, dtype=torch.float32, device=feats.device)
@@ -3297,9 +3287,6 @@ class TestAudioPipelineQuality(unittest.TestCase):
         class DummyInferencer:
             is_refinegan = False
 
-            def uses_standalone_vocoder(self):
-                return False
-
             def infer(self, feats, p_len, pitch, pitchf, sid, skip_head, return_length, formant_length):
                 captured_exec["formant_length"] = int(formant_length)
                 captured_exec["return_length"] = int(return_length)
@@ -3365,6 +3352,119 @@ class TestAudioPipelineQuality(unittest.TestCase):
             dm.bf16_available = dm.is_bf16_available()
         self.assertFalse(dm.bf16_available)
         self.assertEqual(dm.get_torch_dtype(), torch.float16)
+
+    def test_refinegan_safetensors_and_pth_weight_norm_compat(self):
+        import tempfile
+        from safetensors import safe_open
+        from safetensors.torch import save_file
+        from voice_changer.common.SafetensorsUtils import load_state_dict_compat
+        from voice_changer.RVC.inferencer.rvc_models.infer_pack.models import SynthesizerTrnMs768NSFsid
+
+        config = [
+            1025, 32, 192, 64, 128, 2, 2, 3, 0.0,
+            "1", [3, 7, 11], [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
+            [10, 10, 2, 2], 512, [16, 16, 4, 4], 109, 256, 40000,
+        ]
+        torch.manual_seed(42)
+        ref_model = SynthesizerTrnMs768NSFsid(*config, is_half=False, vocoder="RefineGAN")
+        ref_model.eval()
+        # Capture raw state dict with .parametrizations.weight.original0/1 + .weight_g/.weight_v
+        param_sd = {k: v.detach().clone() for k, v in ref_model.state_dict().items()}
+
+        # Build legacy .weight_g/.weight_v state dict (simulates legacy weight_norm .pth -> .safetensors)
+        legacy_sd = {}
+        for k, v in param_sd.items():
+            if ".parametrizations.weight.original0" in k:
+                legacy_sd[k.replace(".parametrizations.weight.original0", ".weight_g")] = v
+            elif ".parametrizations.weight.original1" in k:
+                legacy_sd[k.replace(".parametrizations.weight.original1", ".weight_v")] = v
+            else:
+                legacy_sd[k] = v
+
+        # Strip weight_norm on reference model to get plain .weight state dict and reference output
+        ref_model.remove_weight_norm()
+        plain_sd = {k: v.detach().clone() for k, v in ref_model.state_dict().items()}
+
+        phone = torch.randn(1, 8, 768)
+        p_len = torch.tensor([8], dtype=torch.long)
+        pitch = torch.full((1, 8), 50, dtype=torch.long)
+        pitchf = torch.full((1, 8), 220.0, dtype=torch.float32)
+        sid = torch.tensor([0], dtype=torch.long)
+
+        with torch.no_grad():
+            torch.manual_seed(123)
+            ref_out = ref_model.infer(
+                phone, p_len, pitch, pitchf, sid,
+                skip_head=0, return_length=6, formant_length=6, noise_scale=0.0,
+            )[0]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for label, sd in (("parametrizations", param_sd), ("legacy_weight_norm", legacy_sd), ("plain", plain_sd)):
+                sf_path = str(Path(tmpdir) / f"{label}.safetensors")
+                save_file(sd, sf_path)
+
+                loaded_model = SynthesizerTrnMs768NSFsid(*config, is_half=False, vocoder="RefineGAN")
+                with safe_open(sf_path, "pt", device="cpu") as cpt:
+                    raw = {k: cpt.get_tensor(k) for k in cpt.keys()}
+                missing, unexpected = load_state_dict_compat(loaded_model, raw, strict=False)
+                self.assertEqual(missing, [], f"{label} had missing keys: {missing}")
+                self.assertEqual(unexpected, [], f"{label} had unexpected keys: {unexpected}")
+
+                loaded_model.eval()
+                with torch.no_grad():
+                    torch.manual_seed(123)
+                    out = loaded_model.infer(
+                        phone, p_len, pitch, pitchf, sid,
+                        skip_head=0, return_length=6, formant_length=6, noise_scale=0.0,
+                    )[0]
+                max_diff = float((out - ref_out).abs().max().item())
+                self.assertLess(max_diff, 1e-5, f"{label} output diff {max_diff} too large")
+
+    def test_spin_v2_upload_preserves_embedder_metadata(self):
+        import tempfile
+        from types import SimpleNamespace
+        from voice_changer.RVC.RVCModelSlotGenerator import RVCModelSlotGenerator
+        from voice_changer.utils.LoadModelParams import LoadModelParamFile, LoadModelParams
+
+        config = [
+            1025, 32, 192, 64, 128, 2, 2, 3, 0.0,
+            "1", [3, 7, 11], [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
+            [10, 10, 2, 2], 512, [16, 16, 4, 4], 109, 256, 40000,
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            slot_dir = Path(tmpdir) / "0"
+            slot_dir.mkdir(parents=True, exist_ok=True)
+            pth_path = slot_dir / "test_spin_v2.pth"
+            torch.save(
+                {
+                    "config": config,
+                    "f0": 1,
+                    "version": "v2",
+                    "vocoder": "RefineGAN",
+                    "weight": {"emb_g.weight": torch.zeros(109, 256)},
+                },
+                str(pth_path),
+            )
+            props = LoadModelParams(
+                voiceChangerType="RVC",
+                slot=0,
+                files=[LoadModelParamFile(name="test_spin_v2.pth", kind="rvcModel", dir="")],
+                params={},
+                embedder="spin_v2",
+            )
+            with patch(
+                "voice_changer.RVC.RVCModelSlotGenerator.get_settings",
+                return_value=SimpleNamespace(model_dir=tmpdir),
+            ):
+                slot_info = RVCModelSlotGenerator.load_model(props)
+
+            self.assertIsNotNone(slot_info)
+            self.assertEqual(slot_info.embedder, "spin_v2")
+            self.assertEqual(slot_info.embChannels, 768)
+            self.assertEqual(slot_info.embOutputLayer, 12)
+            self.assertFalse(slot_info.useFinalProj)
+            self.assertEqual(slot_info.vocoder, "refinegan")
+            self.assertEqual(slot_info.modelFile, "test_spin_v2.safetensors")
 
 
 if __name__ == "__main__":

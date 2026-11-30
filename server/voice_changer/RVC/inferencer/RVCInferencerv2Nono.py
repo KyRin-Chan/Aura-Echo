@@ -6,8 +6,7 @@ from const import EnumInferenceTypes
 from voice_changer.common.deviceManager.DeviceManager import DeviceManager
 from voice_changer.RVC.inferencer.Inferencer import Inferencer
 from .rvc_models.infer_pack.models import SynthesizerTrnMs768NSFsid_nono
-from voice_changer.common.SafetensorsUtils import load_model
-from voice_changer.RVC.inferencer.RVCInferencerv2 import _load_state_dict_compat
+from voice_changer.common.SafetensorsUtils import load_state_dict_compat as _load_state_dict_compat
 
 logger = logging.getLogger(__name__)
 
@@ -25,17 +24,12 @@ class RVCInferencerv2Nono(Inferencer):
             with safe_open(file, 'pt', device=str(dev) if dev.type == 'cuda' else 'cpu') as cpt:
                 config = json.loads(cpt.metadata()['config'])
                 model = SynthesizerTrnMs768NSFsid_nono(*config, is_half=is_half).to(dev)
-                load_model(model, cpt, strict=False)
+                raw = {k: cpt.get_tensor(k) for k in cpt.keys()}
+                _load_state_dict_compat(model, raw, strict=False)
         else:
             cpt = torch.load(file, map_location=dev if dev.type == 'cuda' else 'cpu')
             model = SynthesizerTrnMs768NSFsid_nono(*cpt["config"], is_half=is_half).to(dev)
             _load_state_dict_compat(model, cpt["weight"], strict=False)
-        # Strip parametrizations (weight_norm) exactly like Applio Realtime Voice Converter
-        try:
-            from torch.nn.utils.parametrize import strip_parametrizations
-            strip_parametrizations(model)
-        except Exception:
-            model.remove_weight_norm()
 
         model.eval()
 

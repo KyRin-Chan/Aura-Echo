@@ -169,9 +169,9 @@ class RVCModelSlotGenerator(ModelSlotGenerator):
             logger.error(f"Error loading model: {str(e)}")
             raise
 
-        # Manually set embedder to SPIN, because it's not in the metadata
-        if props.embedder == "spin_base":
-            slotInfo.embedder = "spin_base"
+        # Manually set embedder to SPIN / SPIN v2, because it's not in the metadata
+        if props.embedder in ("spin_base", "spin_v2"):
+            slotInfo.embedder = props.embedder
             slotInfo.embOutputLayer = 12
             slotInfo.embChannels = 768
             slotInfo.useFinalProj = False

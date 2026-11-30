@@ -1,9 +1,98 @@
 import json
+import logging
 import os
 import torch
 import torch.nn
-from typing import Tuple, List, Any
+from typing import Tuple, List, Any, Mapping
 from safetensors.torch import _remove_duplicate_names, load_file, save_file
+
+logger = logging.getLogger(__name__)
+
+
+def _strip_all_weight_norm(model: torch.nn.Module) -> None:
+    """Idempotently strip both parametrizations and legacy weight_norm from all submodules."""
+    try:
+        from torch.nn.utils.parametrize import remove_parametrizations
+    except ImportError:
+        remove_parametrizations = None  # type: ignore[assignment]
+    from torch.nn.utils import remove_weight_norm
+
+    for m in model.modules():
+        if remove_parametrizations is not None and hasattr(m, "parametrizations") and "weight" in m.parametrizations:
+            try:
+                remove_parametrizations(m, "weight")
+            except Exception:
+                pass
+        try:
+            remove_weight_norm(m)
+        except ValueError:
+            pass
+
+
+def _wn_merge(wg: torch.Tensor, wv: torch.Tensor) -> torch.Tensor:
+    """Merge weight_norm (g, v) into plain weight tensor in float32 for FP16 safety."""
+    wv_f = wv.float()
+    wg_f = wg.float()
+    norm = wv_f.reshape(wv_f.shape[0], -1).norm(dim=1)
+    for _ in range(wv_f.dim() - 1):
+        norm = norm.unsqueeze(-1)
+    return (wg_f * wv_f / (norm + 1e-8)).to(dtype=wv.dtype)
+
+
+def load_state_dict_compat(
+    model: torch.nn.Module,
+    raw: Mapping[str, torch.Tensor],
+    strict: bool = False,
+) -> Tuple[List[str], List[str]]:
+    """
+    Load a checkpoint state dict into ``model`` after stripping weight_norm/parametrizations.
+
+    Supports plain ``.weight`` tensors, legacy ``.weight_g``/``.weight_v`` pairs,
+    and PyTorch 2.0+ ``.parametrizations.weight.original0``/``.original1`` pairs.
+    """
+    _strip_all_weight_norm(model)
+
+    merged: dict[str, torch.Tensor] = {}
+    skip: set[str] = set()
+
+    for k, v in raw.items():
+        if ".parametrizations.weight.original0" in k and k not in skip:
+            base = k.replace(".parametrizations.weight.original0", "")
+            k2 = k.replace(".original0", ".original1")
+            if k2 in raw:
+                merged[base + ".weight"] = _wn_merge(v, raw[k2])
+                skip.update([k, k2])
+        elif ".parametrizations.weight.original1" in k and k not in skip:
+            k0 = k.replace(".original1", ".original0")
+            if k0 in raw:
+                skip.add(k)
+        elif k.endswith(".weight_g") and k not in skip:
+            base = k[: -len(".weight_g")]
+            kv = base + ".weight_v"
+            if kv in raw:
+                merged[base + ".weight"] = _wn_merge(v, raw[kv])
+                skip.update([k, kv])
+        elif k.endswith(".weight_v") and k not in skip:
+            kg = k[: -len(".weight_v")] + ".weight_g"
+            if kg in raw:
+                skip.add(k)
+
+    for k, v in raw.items():
+        if k not in skip:
+            merged[k] = v
+
+    missing, unexpected = model.load_state_dict(merged, strict=strict)
+    missing_dec = [k for k in missing if k.startswith("dec.")]
+    if missing_dec:
+        logger.warning(
+            f"load_state_dict_compat: missing {len(missing_dec)} decoder keys "
+            f"(first 5: {missing_dec[:5]})"
+        )
+    if missing:
+        logger.debug(f"load_state_dict_compat missing keys ({len(missing)}): {missing[:3]}")
+    if unexpected:
+        logger.debug(f"load_state_dict_compat unexpected keys ({len(unexpected)}): {unexpected[:3]}")
+    return list(missing), list(unexpected)
 
 
 def load_model(model: torch.nn.Module, f: dict[str, Any], strict=True) -> Tuple[List[str], List[str]]:

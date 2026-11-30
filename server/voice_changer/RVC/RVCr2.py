@@ -34,7 +34,6 @@ from voice_changer.RVC.pipeline.Pipeline import Pipeline
 from voice_changer.RVC.pipeline.PipelineGenerator import createPipeline
 from voice_changer.utils.VoiceChangerModel import AudioInOutFloat, VoiceChangerModel
 from voice_changer.VoiceChangerSettings import VoiceChangerSettings
-from voice_changer.vocoder.VocoderManager import VocoderManager
 
 logger = logging.getLogger(__name__)
 
@@ -228,11 +227,6 @@ class RVCr2(VoiceChangerModel):
                 new_freq=self.output_sample_rate,
             ).to(self.device_manager.device)
 
-        try:
-            VocoderManager.get_instance().update_target_sr(self.output_sample_rate)
-        except Exception:
-            pass
-
         self.formant_filter = MinimumPhaseFormantFilter().to(self.device_manager.device)
         self._sync_formant_filter()
 
@@ -261,10 +255,6 @@ class RVCr2(VoiceChangerModel):
                     orig_freq=self.slotInfo.samplingRate,
                     new_freq=self.output_sample_rate,
                 ).to(self.device_manager.device)
-            try:
-                VocoderManager.get_instance().update_target_sr(self.output_sample_rate)
-            except Exception:
-                pass
             self.formant_filter.reset()
 
     def change_pitch_extractor(self):
@@ -623,18 +613,7 @@ class RVCr2(VoiceChangerModel):
                     **exec_kwargs,
                 )
 
-                uses_standalone = getattr(
-                    getattr(self.pipeline, "inferencer", None),
-                    "uses_standalone_vocoder",
-                    lambda: False,
-                )()
-                if uses_standalone:
-                    try:
-                        VocoderManager.get_instance().update_target_sr(out_sr)
-                    except Exception:
-                        pass
-                    chunk_out = audio_model.float()
-                elif self.resampler_out is not None:
+                if self.resampler_out is not None:
                     chunk_out = self.resampler_out(audio_model.float())
                 else:
                     chunk_out = audio_model.float()
@@ -787,15 +766,7 @@ class RVCr2(VoiceChangerModel):
                 prev_gain=self._rms_gain_ema_t,
             )
 
-        uses_standalone = getattr(getattr(self.pipeline, "inferencer", None), "uses_standalone_vocoder", lambda: False)()
-        if uses_standalone:
-            try:
-                VocoderManager.get_instance().update_target_sr(self.output_sample_rate)
-            except Exception:
-                pass
-            audio_out = audio_model
-        else:
-            audio_out = self.resampler_out(audio_model)
+        audio_out = self.resampler_out(audio_model)
 
         # Exact length alignment via trim/pad (avoids linear-interpolation aliasing)
         expected_len = int(round(self.return_length * (WINDOW_SIZE / HUBERT_SAMPLE_RATE) * self.output_sample_rate))

@@ -38,7 +38,7 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
     slot: 0,
     files: [],
     params: {},
-    embedder: (Object.values(appState.serverSetting?.serverSetting?.embedders || {})[0] as any)?.name || ''
+    embedder: Object.keys(appState.serverSetting?.serverSetting?.embedders || {})[0] || 'hubert_base'
   });
   const [autoSelectModel, setAutoSelectModel] = useState<boolean>(false);
 
@@ -138,7 +138,7 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
         slot: 0,
         files: [],
         params: {},
-        embedder: (Object.values(appState.serverSetting?.serverSetting?.embedders || {})[0] as any)?.name || ''
+        embedder: Object.keys(appState.serverSetting?.serverSetting?.embedders || {})[0] || 'hubert_base'
       });
       setAutoSelectModel(false);
       setThumbnailPreview(null);

@@ -758,29 +758,6 @@ class SynthesizerTrnMs256NSFsid(nn.Module):
         return o, ids_slice, x_mask, y_mask, (z, z_p, m_p, logs_p, m_q, logs_q)
 
     @torch.jit.export
-    def infer_latent(
-        self,
-        phone: torch.Tensor,
-        phone_lengths: torch.Tensor,
-        pitch: torch.Tensor,
-        nsff0: torch.Tensor,
-        sid: torch.Tensor,
-        skip_head: int,
-        return_length: int,
-        noise_scale: float = 0.5,
-    ):
-        g = self.emb_g(sid).unsqueeze(-1)
-        flow_head = max(skip_head - 24, 0)
-        dec_head = skip_head - flow_head
-        m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths, flow_head)
-        z_p = (m_p + torch.exp(logs_p) * torch.randn_like(m_p) * noise_scale) * x_mask
-        z = self.flow(z_p, x_mask, g=g, reverse=True)
-        z = z[:, :, dec_head : dec_head + return_length]
-        x_mask = x_mask[:, :, dec_head : dec_head + return_length]
-        nsff0 = nsff0[:, skip_head : skip_head + return_length]
-        return z * x_mask, nsff0, g
-
-    @torch.jit.export
     def infer(
         self,
         phone: torch.Tensor,

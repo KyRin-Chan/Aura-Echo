@@ -37,7 +37,7 @@ FORMANT_PROFILES_DIR = os.path.join(ROOT_PATH, "formant_profiles")
 TENSORRT_LIBS_DIR = os.path.join(ROOT_PATH, "tensorrt_libs")
 
 # Voice Changer
-EmbedderType: TypeAlias = Literal["hubert_base", "contentvec", "spin_base"]
+EmbedderType: TypeAlias = Literal["hubert_base", "contentvec", "spin_base", "spin_v2"]
 SERVER_DEVICE_SAMPLE_RATES = [16000, 32000, 44100, 48000, 96000, 192000]
 HUBERT_SAMPLE_RATE = 16000
 WINDOW_SIZE = HUBERT_SAMPLE_RATE // 100

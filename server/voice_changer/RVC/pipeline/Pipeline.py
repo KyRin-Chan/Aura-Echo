@@ -541,17 +541,7 @@ class Pipeline:
         with Timer2("Pipeline-Exec", False) as t:
             assert audio.dim() == 1, audio.dim()
 
-            standalone_active = False
-            if not getattr(self.inferencer, "is_refinegan", False):
-                try:
-                    from voice_changer.vocoder.VocoderManager import VocoderManager
-
-                    cand = VocoderManager.get_instance().get_active_vocoder()
-                    standalone_active = cand is not None and getattr(cand, "is_loaded", False)
-                except Exception:
-                    standalone_active = False
-
-            effective_formant_shift = 0.0 if standalone_active else float(formant_shift)
+            effective_formant_shift = float(formant_shift)
             formant_factor = 2.0 ** (effective_formant_shift / 12.0)
             scaled_window = max(1, int(math.floor(formant_factor * self.model_window)))
             if scaled_window != self.model_window and return_length > 0:
@@ -698,8 +688,7 @@ class Pipeline:
             ).float()
             t.record("infer")
 
-            uses_standalone = getattr(self.inferencer, "uses_standalone_vocoder", lambda: False)()
-            if not uses_standalone and scaled_window != self.model_window and return_length > 0 and out_audio.numel() > 0:
+            if scaled_window != self.model_window and return_length > 0 and out_audio.numel() > 0:
                 resampler_key = (scaled_window, self.model_window)
                 resampler = self._formant_resamplers.get(resampler_key)
                 if resampler is None:

@@ -138,8 +138,6 @@ export const locales = {
         f0DetectorLabel: "Pitch Extraction Algorithm",
         noPitchExtractors: "No downloaded pitch extractors available",
         vocoderLabel: "Vocoder",
-        defaultEmbeddedVocoder: "NSF-HiFiGAN",
-        changingVocoder: "Changing vocoder to ",
 
         // New Voice Analyzer & General Translations
         selectModelFirst: "Select a voice model first",
@@ -448,10 +446,8 @@ export const locales = {
         installedLabel: "Installed",
         embeddersTitle: "Embedders",
         pitchExtractorsTitle: "Pitch Extractors",
-        vocodersTitle: "Vocoders",
         noEmbeddersAvailable: "No embedders available",
         noPitchExtractorsAvailable: "No pitch extraction algorithms available",
-        noVocodersAvailable: "No standalone vocoders available",
         runtimeAcceleratorsTitle: "Runtime",
         tensorRtRuntimeName: "TensorRT 10.8 Runtime",
         tensorRtDownloadBtn: "Download",
@@ -594,8 +590,6 @@ export const locales = {
         f0DetectorLabel: "音高提取算法",
         noPitchExtractors: "无已下载的音高提取算法可用",
         vocoderLabel: "声码器",
-        defaultEmbeddedVocoder: "NSF-HiFiGAN",
-        changingVocoder: "正在切换声码器至 ",
 
         // New Voice Analyzer & General Translations
         selectModelFirst: "请先选择声线模型",
@@ -904,10 +898,8 @@ export const locales = {
         installedLabel: "已安装",
         embeddersTitle: "特征提取器",
         pitchExtractorsTitle: "音高提取器",
-        vocodersTitle: "声码器",
         noEmbeddersAvailable: "没有可用的特征提取器",
         noPitchExtractorsAvailable: "没有可用的音高提取算法",
-        noVocodersAvailable: "没有可用的独立声码器",
         runtimeAcceleratorsTitle: "运行时",
         tensorRtRuntimeName: "TensorRT 10.8 运行时",
         tensorRtDownloadBtn: "下载",
@@ -1050,8 +1042,6 @@ export const locales = {
         f0DetectorLabel: "ピッチ抽出アルゴリズム",
         noPitchExtractors: "ダウンロード済みのピッチ抽出アルゴリズムがありません",
         vocoderLabel: "ボコーダー",
-        defaultEmbeddedVocoder: "NSF-HiFiGAN",
-        changingVocoder: "ボコーダーを変更中: ",
 
         // New Voice Analyzer & General Translations
         selectModelFirst: "最初にボイスモデルを選択してください",
@@ -1360,10 +1350,8 @@ export const locales = {
         installedLabel: "インストール済み",
         embeddersTitle: "埋め込み器",
         pitchExtractorsTitle: "ピッチ抽出器",
-        vocodersTitle: "ボコーダー",
         noEmbeddersAvailable: "利用可能な埋め込み器がありません",
         noPitchExtractorsAvailable: "利用可能なピッチ抽出アルゴリズムがありません",
-        noVocodersAvailable: "利用可能なボコーダーがありません",
         runtimeAcceleratorsTitle: "ランタイム",
         tensorRtRuntimeName: "TensorRT 10.8 ランタイム",
         tensorRtDownloadBtn: "ダウンロード",

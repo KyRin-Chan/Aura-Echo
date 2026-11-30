@@ -1,39 +1,25 @@
 """
-RefineGAN standalone vocoder for RVC voice changer.
+Embedded RefineGAN decoder for RVC voice changer.
 
 Key design:
   - SineGenerator: synthesises harmonic excitation from F0
   - AdaIN: adaptive instance normalisation with learnable Gaussian noise
   - ResBlock: stacked dilated + unit-dilation conv residual pairs
   - ParallelResBlock: three parallel ResBlocks (kernels 3/7/11) averaged
-  - RefineGANGenerator:
+  - _RefineGANGenerator:
       F0 → SineGenerator → pre_conv → sinc-kaiser multi-scale downsamples
       z   → mel_conv (+ speaker cond) → concat with lowest F0 scale
            → iterative Upsample + ParallelResBlock (fusing each F0 scale)
            → conv_post + tanh → waveform
-
-Default pretrained model: f0G32k.pth
-  - native sample rate : 32 000 Hz
-  - upsample_rates     : (10, 8, 2, 2) → upp = 320
-  - frame rate         : 32 000 / 320 = 100 fps  (= 10 ms / frame)
-  - num_mels           : 192 (RVC inter_channels / latent z channels)
-
-After resampling 32 k → model_sr the output length per frame is:
-    320 × (model_sr / 32 000) = model_sr / 100 = embedded_upp
-so the output length always matches the embedded decoder's upp, for any
-supported model sample rate (32 k, 40 k, 48 k …).
 """
 
 import math
-import os
 import logging
 from typing import List, Optional
 
-import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import torchaudio
 from torchaudio import transforms as tat
 
 try:
@@ -42,9 +28,6 @@ except ImportError:          # PyTorch < 1.8 fallback
     from torch.nn.utils import weight_norm  # type: ignore[assignment]
 
 from torch.nn.utils import remove_weight_norm
-
-from voice_changer.vocoder.Vocoder import Vocoder
-from voice_changer.common.deviceManager.DeviceManager import DeviceManager
 
 logger = logging.getLogger(__name__)
 
@@ -421,7 +404,7 @@ class _RefineGANGenerator(nn.Module):
         super().__init__()
         self.upsample_rates = upsample_rates
         self.leaky_relu_slope = leaky_relu_slope
-        self.upp: int = int(np.prod(upsample_rates))
+        self.upp: int = int(math.prod(upsample_rates))
 
         # --- Harmonic source ---
         self.m_source = _SineGenerator(sample_rate)
@@ -570,256 +553,3 @@ class _RefineGANGenerator(nn.Module):
             if hasattr(blk, "remove_weight_norm"):
                 blk.remove_weight_norm()
 
-
-# ---------------------------------------------------------------------------
-# Checkpoint loading helper
-# ---------------------------------------------------------------------------
-
-def _load_state_dict_compatible(
-    model: nn.Module,
-    raw: dict,
-    model_path: str,
-) -> bool:
-    """
-    Load ``raw`` state-dict into ``model``, handling four possible key formats:
-
-    1. Plain weights  —  ``conv.weight``
-    2. Old weight_norm  —  ``conv.weight_g`` / ``conv.weight_v``
-    3. New parametrizations  —  ``conv.parametrizations.weight.original0/1``
-    4. Any of the above prefixed with ``generator.`` / ``module.`` / ``model.``
-    """
-
-    # --- Strip outer wrapper prefixes ---
-    def _strip_prefixes(k: str) -> str:
-        for pfx in ("generator.", "module.", "model."):
-            if k.startswith(pfx):
-                k = k[len(pfx):]
-                break
-        return k
-
-    stripped = {_strip_prefixes(k): v for k, v in raw.items()}
-
-    # --- Detect and merge weight_norm parameters ---
-    def _compute_wn_weight(wg: torch.Tensor, wv: torch.Tensor) -> torch.Tensor:
-        """Compute weight = wg * wv / ‖wv‖  (weight_norm formula)."""
-        norm = wv.reshape(wv.shape[0], -1).norm(dim=1)
-        # broadcast back to weight shape
-        for _ in range(wv.dim() - 1):
-            norm = norm.unsqueeze(-1)
-        return wg * wv / (norm + 1e-8)
-
-    merged: dict[str, torch.Tensor] = {}
-    skip: set[str] = set()
-
-    # parametrizations format: .parametrizations.weight.original0 / .original1
-    for k in list(stripped):
-        if ".parametrizations.weight.original0" in k and k not in skip:
-            base = k.replace(".parametrizations.weight.original0", "")
-            k1 = k
-            k2 = k.replace(".original0", ".original1")
-            if k2 in stripped:
-                # Applio saves weight_g as original0, weight_v as original1
-                # (confirmed from torch.nn.utils.parametrizations source)
-                wg = stripped[k1]
-                wv = stripped[k2]
-                merged[base + ".weight"] = _compute_wn_weight(wg, wv)
-                skip.update([k1, k2])
-
-    # Old weight_norm format: .weight_g / .weight_v
-    for k in list(stripped):
-        if k.endswith(".weight_g") and k not in skip:
-            base = k[: -len(".weight_g")]
-            kv = base + ".weight_v"
-            if kv in stripped:
-                merged[base + ".weight"] = _compute_wn_weight(stripped[k], stripped[kv])
-                skip.update([k, kv])
-
-    # Copy everything else unchanged
-    for k, v in stripped.items():
-        if k not in skip:
-            merged[k] = v
-
-    # --- Load ---
-    missing, unexpected = model.load_state_dict(merged, strict=False)
-
-    n_loaded = len(merged) - len(unexpected)
-    n_model = sum(1 for _ in model.state_dict())
-    missing_ratio = len(missing) / max(n_model, 1)
-
-    if missing:
-        logger.warning(
-            f"RefineGAN checkpoint '{os.path.basename(model_path)}': "
-            f"{len(missing)} missing keys (first 5: {missing[:5]})"
-        )
-    if unexpected:
-        logger.warning(
-            f"RefineGAN checkpoint: "
-            f"{len(unexpected)} unexpected keys (first 5: {unexpected[:5]})"
-        )
-
-    if missing_ratio > 0.5:
-        logger.error(
-            f"RefineGAN: over 50 % of model keys missing ({len(missing)}/{n_model}). "
-            "The checkpoint architecture likely does not match upsample_rates=(10,8,2,2). "
-            "Try setting upsample_rates=(8,8,2,2) in RefineGANVocoder if loading fails."
-        )
-        return False
-
-    logger.info(
-        f"RefineGAN weights loaded from '{model_path}' "
-        f"({n_loaded}/{n_model + len(unexpected)} keys matched, "
-        f"missing={len(missing)}, unexpected={len(unexpected)})"
-    )
-    return True
-
-
-# ---------------------------------------------------------------------------
-# Public Vocoder wrapper
-# ---------------------------------------------------------------------------
-
-class RefineGANVocoder(Vocoder):
-    """
-    Standalone RefineGAN vocoder with GPU-accelerated output resampling.
-
-    Wraps ``_RefineGANGenerator``, handles checkpoint loading, weight-norm
-    stripping, half-precision, and resampling from the vocoder's native 32 kHz
-    to whatever sample rate the loaded RVC model uses.
-
-    Because the generator's ``upp = 320`` at 32 kHz gives 10 ms / frame,
-    resampling to ``model_sr`` Hz always yields exactly ``model_sr / 100``
-    samples per frame — identical to the embedded NSF-HiFiGAN decoder.
-    """
-
-    VOCODER_SR: int = 32000
-
-    def __init__(self, model_path: str, target_sr: int = 40000):
-        super().__init__()
-        self._device_manager = DeviceManager.get_instance()
-        self.device = self._device_manager.device
-        self.is_half = self._device_manager.use_fp16()
-        self.target_sr = target_sr
-        self.is_loaded = False
-
-        logger.info(
-            f"Initialising RefineGAN vocoder "
-            f"(native {self.VOCODER_SR} Hz → target {target_sr} Hz, "
-            f"device={self.device}, fp16={self.is_half})"
-        )
-
-        self.model = _RefineGANGenerator().to(self.device)
-
-        if os.path.exists(model_path):
-            self._load(model_path)
-        else:
-            logger.warning(
-                f"RefineGAN weight file not found: '{model_path}'. "
-                "Download it from the Downloader panel."
-            )
-
-        # Strip weight_norm for faster inference (no-op if already plain weights)
-        if self.is_loaded:
-            try:
-                self.model.remove_weight_norm()
-                logger.debug("RefineGAN: weight_norm stripped.")
-            except Exception:
-                pass
-
-        self.model.eval()
-        if self.is_half:
-            self.model = self.model.half()
-
-        self._build_resampler()
-
-    # ------------------------------------------------------------------
-    # Private
-    # ------------------------------------------------------------------
-
-    def _load(self, model_path: str) -> None:
-        try:
-            cpt = torch.load(model_path, map_location="cpu", weights_only=False)
-        except Exception as exc:
-            logger.error(f"RefineGAN: cannot read checkpoint '{model_path}': {exc}")
-            return
-
-        # Unwrap outer dict
-        if isinstance(cpt, dict):
-            raw: Optional[dict] = None
-            for key in ("generator", "model", "g", "weight", "state_dict"):
-                if key in cpt and isinstance(cpt[key], dict):
-                    raw = cpt[key]
-                    break
-            if raw is None:
-                # Treat the whole dict as a flat state_dict
-                raw = {k: v for k, v in cpt.items() if isinstance(v, torch.Tensor)}
-        else:
-            logger.error(
-                f"RefineGAN: unsupported checkpoint type {type(cpt)!r}. "
-                "Expected a dict containing model weights."
-            )
-            return
-
-        if not raw:
-            logger.error("RefineGAN: checkpoint contains no weight tensors.")
-            return
-
-        self.is_loaded = _load_state_dict_compatible(self.model, raw, model_path)
-
-    def _build_resampler(self) -> None:
-        """(Re)build GPU resampler; no-op if native SR == target SR."""
-        if self.target_sr != self.VOCODER_SR:
-            self.resampler_out: Optional[tat.Resample] = tat.Resample(
-                orig_freq=self.VOCODER_SR,
-                new_freq=self.target_sr,
-                dtype=torch.float32,
-            ).to(self.device)
-        else:
-            self.resampler_out = None
-
-    # ------------------------------------------------------------------
-    # Public
-    # ------------------------------------------------------------------
-
-    def update_target_sr(self, target_sr: int) -> None:
-        """
-        Update the output sample rate without reloading model weights.
-        Called by VocoderManager when the active RVC model changes.
-        """
-        if target_sr != self.target_sr:
-            self.target_sr = target_sr
-            self._build_resampler()
-            logger.info(f"RefineGAN: output resampler updated → {target_sr} Hz")
-
-    def infer(
-        self,
-        z: torch.Tensor,
-        pitchf: torch.Tensor,
-        g: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """
-        Synthesise audio from latent features and pitch.
-
-        Args:
-            z      : (B, 192, T)       VITS latent representation
-            pitchf : (B, T)            F0 contour in Hz
-            g      : (B, 256, 1)       speaker embedding (optional)
-
-        Returns:
-            (B, 1, T × embedded_upp)   waveform tensor at target_sr
-        """
-        dtype = torch.float16 if self.is_half else torch.float32
-
-        z = z.to(device=self.device, dtype=dtype)
-        pitchf = pitchf.to(device=self.device, dtype=dtype)
-        if g is not None:
-            g = g.to(device=self.device, dtype=dtype)
-
-        with torch.no_grad():
-            audio = self.model(z, pitchf, g)       # (B, 1, T*320) @ 32 kHz
-
-            if self.resampler_out is not None:
-                # Resample 32 k → target_sr (GPU-accelerated, pitch-preserving)
-                # Output length = T * 320 * target_sr / 32000 = T * (target_sr/100)
-                #               = T * embedded_upp  ✓
-                audio = self.resampler_out(audio.to(torch.float32)).to(dtype)
-
-        return audio
