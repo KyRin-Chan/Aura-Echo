@@ -52,7 +52,7 @@ function ModelInfo({ model, icon }: ModelInfoProps) {
                 </div>
                 <div className="space-y-1">
                   <div className="text-xs text-on-surface-variant">
-                    <span className="font-semibold">{t('embedderLabel')}:</span> {model.embedder === 'hubert_base' ? 'ContentVec / Hubert' : (model.embedder === 'spin_base' ? 'SPIN' : (model.embedder === 'spin_v2' ? 'SPIN V2' : (model.embedder || 'N/A')))}
+                    <span className="font-semibold">{t('embedderLabel')}:</span> {model.embedder === 'hubert_base' ? 'ContentVec / Hubert' : (model.embedder === 'spin_base' ? 'SPIN' : (model.embedder === 'spin_v2' ? 'SPIN V2' : (model.embedder === 'chinese_hubert_base' ? 'Chinese HuBERT' : (model.embedder || 'N/A'))))}
                   </div>
                   <div className="text-xs text-on-surface-variant">
                     <span className="font-semibold">{t('modelTypeLabel')}:</span> {modelTypeDisplay || 'N/A'}

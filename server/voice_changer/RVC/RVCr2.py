@@ -755,16 +755,15 @@ class RVCr2(VoiceChangerModel):
             tail_frames=tail_frames,
         )
 
-        # Speech-weighted sub-block RMS envelope mixing (zero GPU->CPU sync)
-        if vol > 1e-3:
-            rms_mix_rate = float(getattr(self.settings, "rmsMixRate", 0.40))
-            audio_model, self._rms_gain_ema_t = apply_speech_rms_envelope(
-                rms_ref_16k,
-                audio_model,
-                model_sr=int(self.slotInfo.samplingRate or 40000),
-                rms_mix_rate=rms_mix_rate,
-                prev_gain=self._rms_gain_ema_t,
-            )
+        # Speech-weighted sub-block RMS envelope mixing & silence-tail hallucination suppression
+        rms_mix_rate = float(getattr(self.settings, "rmsMixRate", 0.40))
+        audio_model, self._rms_gain_ema_t = apply_speech_rms_envelope(
+            rms_ref_16k,
+            audio_model,
+            model_sr=int(self.slotInfo.samplingRate or 40000),
+            rms_mix_rate=rms_mix_rate,
+            prev_gain=self._rms_gain_ema_t,
+        )
 
         audio_out = self.resampler_out(audio_model)
 

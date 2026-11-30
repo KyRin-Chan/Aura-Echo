@@ -21,7 +21,7 @@ class RVCInferencerv2(Inferencer):
         use_jit_compile = device_manager.use_jit_compile()
         self.set_props(EnumInferenceTypes.pyTorchRVCv2, file)
 
-        cache_path = get_jit_cache_path("rvc_v2_jit_v2", file, dev, target_dtype) if use_jit_compile else None
+        cache_path = get_jit_cache_path("rvc_v2_jit_v1", file, dev, target_dtype) if use_jit_compile else None
         cached = (
             load_jit_cache(cache_path, dev, extra_files={"meta.json": ""}, required_attr="infer")
             if cache_path

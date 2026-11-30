@@ -130,6 +130,8 @@ function MergeModelList({
                           ? 'SPIN'
                           : model.embedder === 'spin_v2'
                           ? 'SPIN V2'
+                          : model.embedder === 'chinese_hubert_base'
+                          ? 'Chinese HuBERT'
                           : model.embedder || 'Unknown'}{' '}
                         • {model.samplingRate || 'Unknown'} Hz • {model.voiceChangerType || 'RVC'}
                         {model.version || '1'} • {model.vocoder === 'refinegan' ? 'RefineGAN' : 'NSF-HiFiGAN'}

@@ -3466,6 +3466,138 @@ class TestAudioPipelineQuality(unittest.TestCase):
             self.assertEqual(slot_info.vocoder, "refinegan")
             self.assertEqual(slot_info.modelFile, "test_spin_v2.safetensors")
 
+            # Verify chinese_hubert_base in PretrainList and upload handling
+            from downloader.PretrainList import embedders as pretrain_embedders
+            self.assertIn("chinese_hubert_base", pretrain_embedders)
+            self.assertEqual(pretrain_embedders["chinese_hubert_base"]["type"], "onnx")
+            self.assertEqual(
+                pretrain_embedders["chinese_hubert_base"]["saveTo"],
+                "pretrain/embedder/chinese_hubert_base.onnx",
+            )
+
+            pth_zh_path = slot_dir / "test_zh_hubert.pth"
+            torch.save(
+                {
+                    "config": config,
+                    "f0": 1,
+                    "version": "v2",
+                    "weight": {"emb_g.weight": torch.zeros(109, 256)},
+                },
+                str(pth_zh_path),
+            )
+            props_zh = LoadModelParams(
+                voiceChangerType="RVC",
+                slot=0,
+                files=[LoadModelParamFile(name="test_zh_hubert.pth", kind="rvcModel", dir="")],
+                params={},
+                embedder="chinese_hubert_base",
+            )
+            with patch(
+                "voice_changer.RVC.RVCModelSlotGenerator.get_settings",
+                return_value=SimpleNamespace(model_dir=tmpdir),
+            ):
+                slot_zh = RVCModelSlotGenerator.load_model(props_zh)
+            self.assertIsNotNone(slot_zh)
+            self.assertEqual(slot_zh.embedder, "chinese_hubert_base")
+            self.assertEqual(slot_zh.embChannels, 768)
+            self.assertEqual(slot_zh.embOutputLayer, 12)
+            self.assertFalse(slot_zh.useFinalProj)
+
+    def test_refinegan_voiced_unvoiced_f0_boundary_no_chirp(self):
+        gen = _RefineGANGenerator(
+            sample_rate=32000,
+            upsample_rates=(10, 8, 2, 2),
+            num_mels=16,
+            gin_channels=0,
+        )
+        gen.eval()
+        captured_f0 = []
+        orig_m_source = gen.m_source
+
+        class _SpySource(torch.nn.Module):
+            def forward(self, f0_up):
+                captured_f0.append(f0_up.detach().clone())
+                return orig_m_source(f0_up)
+
+        gen.m_source = _SpySource()
+        mel = torch.randn(1, 16, 4, dtype=torch.float32)
+        f0 = torch.tensor([[200.0, 200.0, 0.0, 0.0]], dtype=torch.float32)
+
+        with torch.no_grad():
+            out = gen(mel, f0, g=None)
+        self.assertEqual(out.shape[-1], 4 * gen.upp)
+
+        f0_wave = captured_f0[-1][0, :, 0]
+        self.assertTrue(
+            torch.allclose(f0_wave[: 2 * gen.upp], torch.full((2 * gen.upp,), 200.0), atol=1e-4)
+        )
+        self.assertTrue(
+            torch.allclose(f0_wave[2 * gen.upp :], torch.zeros(2 * gen.upp), atol=1e-6)
+        )
+
+        # Verify TorchScript compilation after weight_norm removal
+        gen.m_source = orig_m_source
+        gen.remove_weight_norm()
+        scripted = torch.jit.script(gen)
+        with torch.no_grad():
+            jit_out = scripted(mel, f0, None, None)
+        self.assertEqual(jit_out.shape[-1], 4 * gen.upp)
+
+    def test_speech_rms_envelope_suppresses_silent_tail_hallucination(self):
+        from voice_changer.common.AudioDSP import apply_speech_rms_envelope
+
+        # 1. Speech (first 100 ms) followed by silent tail (next 160 ms), while model hallucinates 0.15 throughout
+        t_16k = torch.arange(4160, dtype=torch.float32) / 16000.0  # 260 ms
+        t_48k = torch.arange(12480, dtype=torch.float32) / 48000.0  # 260 ms
+        in_16k = 0.2 * torch.sin(2.0 * math.pi * 250.0 * t_16k)
+        in_16k[1600:] = 0.0  # silent after 100 ms
+        out_48k = 0.15 * torch.sin(2.0 * math.pi * 250.0 * t_48k)
+
+        for rate in (0.0, 0.4):
+            suppressed, prev_g = apply_speech_rms_envelope(in_16k, out_48k, 48000, rms_mix_rate=rate)
+            speech_rms = float(torch.sqrt(torch.mean(suppressed[:4000] ** 2)))
+            tail_rms = float(torch.sqrt(torch.mean(suppressed[-1920:] ** 2)))  # last 40 ms
+            self.assertGreater(speech_rms, 0.08, f"rate={rate} suppressed speech too much")
+            self.assertLess(tail_rms, 0.015, f"rate={rate} did not suppress silent tail enough ({tail_rms})")
+
+        # 2. Fast recovery on subsequent speech chunk (no onset clipping)
+        t_rec_16k = torch.arange(1600, dtype=torch.float32) / 16000.0
+        t_rec_48k = torch.arange(4800, dtype=torch.float32) / 48000.0
+        in_speech = 0.2 * torch.sin(2.0 * math.pi * 250.0 * t_rec_16k)
+        out_speech = 0.15 * torch.sin(2.0 * math.pi * 250.0 * t_rec_48k)
+        recovered, _ = apply_speech_rms_envelope(
+            in_speech, out_speech, 48000, rms_mix_rate=0.4, prev_gain=torch.tensor(0.01)
+        )
+        onset_rms = float(torch.sqrt(torch.mean(recovered[:960] ** 2)))  # first 20 ms
+        self.assertGreater(onset_rms, 0.05)
+
+        # 3. RVCr2.inference with vol <= 1e-3 (bypass_silence_gate=True) must NOT skip hallucination suppression
+        settings = VoiceChangerSettings()
+        settings.inputSampleRate = 48000
+        settings.outputSampleRate = 48000
+        settings.crossFadeOverlapSize = 0.04
+        settings.extraConvertSize = 0.1
+        settings.serverReadChunkSize = 24
+        settings.rmsMixRate = 0.40
+
+        slot = RVCModelSlot(samplingRate=48000, f0=True)
+        rvc = RVCr2(slot, settings)
+        pipe = MagicMock()
+        pipe.use_f0 = True
+        t_model = torch.arange(rvc.return_length * 480, dtype=torch.float32) / 48000.0
+        hallucinated = 0.2 * torch.sin(2.0 * math.pi * 250.0 * t_model)
+        pipe.exec.side_effect = lambda *args, **kwargs: hallucinated.clone()
+        rvc.pipeline = pipe
+        rvc.resampler_in = CausalPolyphaseResampler(48000, 16000)
+        rvc.resampler_out = BypassResampler()
+        rvc.realloc(3072, int(0.1 * 48000), int(0.04 * 48000), int(0.012 * 48000))
+        rvc.convert_buffer.zero_()
+
+        quiet_chunk = np.full(3072, 1e-5, dtype=np.float32)  # vol <= 1e-3
+        out_audio, vol = rvc.inference(quiet_chunk, bypass_silence_gate=True)
+        self.assertLessEqual(vol, 1e-3)
+        self.assertLess(float(torch.sqrt(torch.mean(out_audio ** 2))), 0.02)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

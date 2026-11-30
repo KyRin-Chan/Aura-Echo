@@ -146,6 +146,8 @@ function ModelFilter({ appState, setFilteredAndSortedModels }: ModelFilterProps)
         ? 'SPIN'
         : opt === 'spin_v2'
         ? 'SPIN V2'
+        : opt === 'chinese_hubert_base'
+        ? 'Chinese HuBERT'
         : opt
   }));
 

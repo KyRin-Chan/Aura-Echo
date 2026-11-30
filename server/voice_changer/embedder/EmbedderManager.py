@@ -34,7 +34,9 @@ class EmbedderManager:
             'hubert_base': 'hubert_base',
             'contentvec': 'hubert_base',
             'spin_base': 'spin_base',
-            'spin_v2': 'spin_v2'
+            'spin_v2': 'spin_v2',
+            'chinese_hubert_base': 'chinese_hubert_base',
+            'chinese-hubert-base': 'chinese_hubert_base',
         }.get(embedder_type)
 
         if not embedder_key or embedder_key not in embedders:

@@ -428,7 +428,7 @@ class _RefineGANGenerator(nn.Module):
                 _Fp32Resample(
                     orig_freq=size // g,
                     new_freq=new_size // g,
-                    lowpass_filter_width=64,
+                    lowpass_filter_width=16,
                     rolloff=0.9475937167399596,
                     beta=14.769656459379492,
                 )
@@ -497,16 +497,32 @@ class _RefineGANGenerator(nn.Module):
             if n_res != f0.shape[-1]:
                 orig_f0_len = f0.shape[-1]
                 f0 = (
-                    F.interpolate(f0.unsqueeze(1), size=n_res, mode="linear").squeeze(1)
+                    F.interpolate(f0.unsqueeze(1).float(), size=n_res, mode="nearest").squeeze(1)
                     * (orig_f0_len / float(n_res))
-                )
+                ).to(target_dtype)
 
         f0_frames = mel.shape[-1]
 
-        # Upsample F0 to full waveform resolution
+        # Upsample F0 to full waveform resolution without voiced/unvoiced boundary chirps:
+        # extend neighboring voiced F0 into adjacent unvoiced frames before linear interpolation,
+        # then mask strictly by frame-level nearest-upsampled voiced flags.
+        voiced = f0 > 0.0
+        f0_prev = torch.cat([f0[:, :1], f0[:, :-1]], dim=1)
+        f0_next = torch.cat([f0[:, 1:], f0[:, -1:]], dim=1)
+        both_voiced = (f0_prev > 0.0) & (f0_next > 0.0)
+        neighbor_f0 = torch.where(
+            both_voiced,
+            0.5 * (f0_prev + f0_next),
+            torch.where(f0_prev > 0.0, f0_prev, f0_next),
+        )
+        f0_interp_in = torch.where(voiced, f0, neighbor_f0)
         f0_up = F.interpolate(
-            f0.unsqueeze(1), size=f0_frames * self.upp, mode="linear"
+            f0_interp_in.unsqueeze(1), size=f0_frames * self.upp, mode="linear"
         )                                                    # (B, 1, T*upp)
+        uv_up = F.interpolate(
+            voiced.to(target_dtype).unsqueeze(1), size=f0_frames * self.upp, mode="nearest"
+        )
+        f0_up = f0_up * uv_up
 
         # Voiced/unvoiced sine harmonics excitation
         har = self.m_source(f0_up.transpose(1, 2)).transpose(1, 2)   # (B, 1, T*upp)

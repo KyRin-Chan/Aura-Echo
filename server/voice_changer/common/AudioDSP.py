@@ -1231,7 +1231,7 @@ def apply_speech_rms_envelope(
     so sub-100 Hz mic rumble does not pump output gain.
     """
     mix = max(0.0, min(1.0, float(rms_mix_rate)))
-    if mix <= 1e-4 or audio_model.numel() == 0 or audio_in_16k.numel() == 0:
+    if audio_model.numel() == 0 or audio_in_16k.numel() == 0:
         return audio_model, prev_gain
 
     orig_dtype = audio_model.dtype
@@ -1275,11 +1275,25 @@ def apply_speech_rms_envelope(
     in_rms = torch.sqrt(torch.mean(in_use * in_use, dim=1) + 1e-10)
     out_rms = torch.sqrt(torch.mean(out_use * out_use, dim=1) + 1e-10)
 
-    ratio = (in_rms / out_rms).clamp(0.25, 2.5)
+    if mix > 1e-4:
+        ratio = (in_rms / out_rms).clamp(0.25, 2.5)
+        base_gain = torch.where(
+            (out_rms > 1e-4) & (in_rms > 1e-4),
+            torch.pow(ratio, mix),
+            torch.ones_like(ratio),
+        )
+    else:
+        base_gain = torch.ones_like(in_rms)
+
+    # Smooth silence-tail cap: suppress model hallucinations when speech-band input drops into silence
+    silence_factor = ((in_rms - 0.0005) / (0.004 - 0.0005)).clamp(0.0, 1.0)
+    silence_ceil = silence_factor * silence_factor
+    raw_ratio = (in_rms / out_rms).clamp(0.0, 1.0)
+    quiet_cap = silence_ceil + (1.0 - silence_ceil) * raw_ratio
     target_gains = torch.where(
-        (out_rms > 1e-4) & (in_rms > 1e-4),
-        torch.pow(ratio, mix),
-        torch.ones_like(ratio),
+        (out_rms > 1e-4) & (silence_factor < 1.0),
+        torch.minimum(base_gain, quiet_cap),
+        base_gain,
     )
 
     if prev_gain is None or prev_gain.device != out_f.device:
@@ -1289,7 +1303,16 @@ def apply_speech_rms_envelope(
 
     knots = [cur_g]
     for i in range(n_subs):
-        cur_g = 0.7 * cur_g + 0.3 * target_gains[i]
+        tg = target_gains[i]
+        sf = silence_factor[i]
+        is_tail = (tg < cur_g) & (sf < 0.5)
+        is_attack = (cur_g < 0.25) & (tg > 0.5)
+        alpha = torch.where(
+            is_tail,
+            torch.full_like(cur_g, 0.55),
+            torch.where(is_attack, torch.full_like(cur_g, 0.75), torch.full_like(cur_g, 0.30)),
+        )
+        cur_g = cur_g + alpha * (tg - cur_g)
         knots.append(cur_g)
 
     knot_t = torch.stack(knots).view(1, 1, n_subs + 1)

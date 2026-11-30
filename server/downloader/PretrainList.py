@@ -130,6 +130,13 @@ embedders = {
         "type": "onnx",
         "mandatory": False,
     },
+    "chinese_hubert_base": {
+        "name": "Chinese HuBERT Base",
+        "url": "https://huggingface.co/AnhP/Vietnamese-RVC-Project/resolve/main/embedders/onnx/chinese_hubert_base.onnx",
+        "saveTo": "pretrain/embedder/chinese_hubert_base.onnx",
+        "type": "onnx",
+        "mandatory": False,
+    },
 }
 
 denoisers = {}
