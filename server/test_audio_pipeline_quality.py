@@ -3598,6 +3598,105 @@ class TestAudioPipelineQuality(unittest.TestCase):
         self.assertLessEqual(vol, 1e-3)
         self.assertLess(float(torch.sqrt(torch.mean(out_audio ** 2))), 0.02)
 
+    def test_onnx_embedder_output_layer_and_extra_inputs(self):
+        import tempfile
+        import onnx
+        from onnx import TensorProto, helper
+        from voice_changer.embedder.OnnxEmbedder import OnnxEmbedder
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+
+            # 1. Model with scalar int64 `output_layer` fed into Unsqueeze + `audio` input
+            scalar_model_path = tmp / "scalar_ol.onnx"
+            audio_vi = helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, "seq"])
+            ol_vi = helper.make_tensor_value_info("output_layer", TensorProto.INT64, [])
+            out_vi = helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, "seq"])
+            axes_t = helper.make_tensor("axes", TensorProto.INT64, [1], [0])
+            unsq = helper.make_node("Unsqueeze", ["output_layer", "axes"], ["ol_1d"], name="/Unsqueeze_13")
+            cast = helper.make_node("Cast", ["ol_1d"], ["ol_f"], to=TensorProto.FLOAT)
+            add = helper.make_node("Add", ["audio", "ol_f"], ["out"])
+            graph1 = helper.make_graph([unsq, cast, add], "scalar_ol", [audio_vi, ol_vi], [out_vi], [axes_t])
+            onnx.save(helper.make_model(graph1, opset_imports=[helper.make_opsetid("", 14)]), str(scalar_model_path))
+
+            cpu_dm = DeviceManager()
+            cpu_dm.initialize(-1, True, True, False)
+            with patch("voice_changer.embedder.OnnxEmbedder.DeviceManager.get_instance", return_value=cpu_dm):
+                emb_cpu = OnnxEmbedder().load_model(str(scalar_model_path), "chinese_hubert_base")
+
+            feats_cpu = torch.zeros((1, 8), dtype=torch.float32)
+            res9 = emb_cpu.extract_features(feats_cpu, embOutputLayer=9, useFinalProj=True)
+            res12 = emb_cpu.extract_features(feats_cpu, embOutputLayer=12, useFinalProj=False)
+            self.assertEqual(res9.shape, (1, 8))
+            self.assertTrue(torch.allclose(res9, torch.full((1, 8), 9.0)))
+            self.assertTrue(torch.allclose(res12, torch.full((1, 8), 12.0)))
+
+            if torch.cuda.is_available():
+                cuda_dm = DeviceManager()
+                cuda_dm.initialize(0, False, True, False)
+                if cuda_dm.device.type == "cuda":
+                    with patch("voice_changer.embedder.OnnxEmbedder.DeviceManager.get_instance", return_value=cuda_dm):
+                        emb_cuda = OnnxEmbedder().load_model(str(scalar_model_path), "chinese_hubert_base")
+                    feats_cuda = torch.zeros((1, 8), device=cuda_dm.device, dtype=torch.float32)
+                    res9_c = emb_cuda.extract_features(feats_cuda, embOutputLayer=9, useFinalProj=True)
+                    res12_c = emb_cuda.extract_features(feats_cuda, embOutputLayer=12, useFinalProj=False)
+                    self.assertTrue(torch.allclose(res9_c.float().cpu(), torch.full((1, 8), 9.0), atol=1e-2))
+                    self.assertTrue(torch.allclose(res12_c.float().cpu(), torch.full((1, 8), 12.0), atol=1e-2))
+
+            # 2. Model with 1D [1] int64 `output_layer` + bool `padding_mask` and 2 outputs (`embed`, `padding_mask`)
+            masked_model_path = tmp / "masked_ol.onnx"
+            audio_vi2 = helper.make_tensor_value_info("source", TensorProto.FLOAT, [1, "seq"])
+            pm_vi2 = helper.make_tensor_value_info("padding_mask", TensorProto.BOOL, [1, "seq"])
+            ol_vi2 = helper.make_tensor_value_info("output_layer", TensorProto.INT64, [1])
+            out_emb_vi2 = helper.make_tensor_value_info("embed", TensorProto.FLOAT, [1, "seq"])
+            out_pm_vi2 = helper.make_tensor_value_info("out_padding_mask", TensorProto.BOOL, [1, "seq"])
+            cast2 = helper.make_node("Cast", ["output_layer"], ["ol_f2"], to=TensorProto.FLOAT)
+            add2 = helper.make_node("Add", ["source", "ol_f2"], ["embed"])
+            id_pm = helper.make_node("Identity", ["padding_mask"], ["out_padding_mask"])
+            graph2 = helper.make_graph(
+                [cast2, add2, id_pm],
+                "masked_ol",
+                [audio_vi2, pm_vi2, ol_vi2],
+                [out_emb_vi2, out_pm_vi2],
+            )
+            onnx.save(helper.make_model(graph2, opset_imports=[helper.make_opsetid("", 14)]), str(masked_model_path))
+
+            with patch("voice_changer.embedder.OnnxEmbedder.DeviceManager.get_instance", return_value=cpu_dm):
+                emb_masked = OnnxEmbedder().load_model(str(masked_model_path), "chinese_hubert_base")
+            self.assertEqual(emb_masked._select_output_name(12), "embed")
+            res_masked = emb_masked.extract_features(feats_cpu, embOutputLayer=12, useFinalProj=False)
+            self.assertTrue(torch.allclose(res_masked, torch.full((1, 8), 12.0)))
+
+            # 3. Legacy 3-output model without `output_layer` input (`units9`, `unit12`, `unit12s`)
+            legacy_model_path = tmp / "legacy.onnx"
+            audio_vi3 = helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, "seq"])
+            u9_vi = helper.make_tensor_value_info("units9", TensorProto.FLOAT, [1, "seq"])
+            u12_vi = helper.make_tensor_value_info("unit12", TensorProto.FLOAT, [1, "seq"])
+            u12s_vi = helper.make_tensor_value_info("unit12s", TensorProto.FLOAT, [1, "seq"])
+            c9 = helper.make_tensor("c9", TensorProto.FLOAT, [1], [9.0])
+            c12 = helper.make_tensor("c12", TensorProto.FLOAT, [1], [12.0])
+            c12s = helper.make_tensor("c12s", TensorProto.FLOAT, [1], [13.0])
+            n9 = helper.make_node("Add", ["audio", "c9"], ["units9"])
+            n12 = helper.make_node("Add", ["audio", "c12"], ["unit12"])
+            n12s = helper.make_node("Add", ["audio", "c12s"], ["unit12s"])
+            graph3 = helper.make_graph(
+                [n9, n12, n12s],
+                "legacy",
+                [audio_vi3],
+                [u9_vi, u12_vi, u12s_vi],
+                [c9, c12, c12s],
+            )
+            onnx.save(helper.make_model(graph3, opset_imports=[helper.make_opsetid("", 14)]), str(legacy_model_path))
+
+            with patch("voice_changer.embedder.OnnxEmbedder.DeviceManager.get_instance", return_value=cpu_dm):
+                emb_legacy = OnnxEmbedder().load_model(str(legacy_model_path), "hubert_base")
+            self.assertEqual(emb_legacy._select_output_name(9), "units9")
+            self.assertEqual(emb_legacy._select_output_name(12), "unit12")
+            res_l9 = emb_legacy.extract_features(feats_cpu, embOutputLayer=9, useFinalProj=True)
+            res_l12 = emb_legacy.extract_features(feats_cpu, embOutputLayer=12, useFinalProj=False)
+            self.assertTrue(torch.allclose(res_l9, torch.full((1, 8), 9.0)))
+            self.assertTrue(torch.allclose(res_l12, torch.full((1, 8), 12.0)))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

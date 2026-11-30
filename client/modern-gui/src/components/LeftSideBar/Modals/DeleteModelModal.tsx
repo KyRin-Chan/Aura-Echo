@@ -8,6 +8,11 @@ import { faTrash } from '@fortawesome/free-solid-svg-icons';
 import { useInitialPlaceholder } from '../../../scripts/usePlaceholder';
 import { t } from '../../../locales';
 import { withCacheBuster } from '../../../utils/cacheBuster';
+import {
+  formatEmbedderName,
+  formatSampleRate,
+  formatVocoderName,
+} from '../../../utils/modelMetadata';
 
 interface DeleteModelModalProps {
   model: RVCModelSlot;
@@ -100,18 +105,10 @@ function DeleteModelModal({ model, showModal, setShowDelete, modelDir }: DeleteM
             <div>
               <p className="text-sm font-semibold text-on-surface">{model.name}</p>
               <p className="text-[10px] text-on-surface-variant font-medium mt-0.5">
-                Slot {model.slotIndex} •{' '}
-                {model.embedder === 'hubert_base'
-                  ? 'ContentVec / Hubert'
-                  : model.embedder === 'spin_base'
-                  ? 'SPIN'
-                  : model.embedder === 'spin_v2'
-                  ? 'SPIN V2'
-                  : model.embedder === 'chinese_hubert_base'
-                  ? 'Chinese HuBERT'
-                  : model.embedder || 'Unknown'}{' '}
-                • {model.samplingRate || 'Unknown'} Hz • {model.voiceChangerType || 'RVC'}
-                {model.version || '1'} • {model.vocoder === 'refinegan' ? 'RefineGAN' : 'NSF-HiFiGAN'}
+                {t('slotPrefixLabel')} {model.slotIndex} •{' '}
+                {formatEmbedderName(model.embedder)} • {formatSampleRate(model.samplingRate, 'kHz')} •{' '}
+                {model.voiceChangerType || 'RVC'}
+                {model.version || '1'} • {formatVocoderName(model.vocoder)}
               </p>
             </div>
           </div>

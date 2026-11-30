@@ -5,6 +5,7 @@ import { CSS_CLASSES } from '../../../../styles/constants';
 import { ModelInfoDict } from '@dannadori/voice-changer-client-js';
 import MD3Select from '../../../Helpers/MD3Select';
 import { t } from '../../../../locales';
+import { formatEmbedderName, formatVocoderName } from '../../../../utils/modelMetadata';
 
 interface MergeFilterProps {
   embedders: ModelInfoDict;
@@ -35,8 +36,8 @@ function MergeFilter({
 
   const sampleRates = [32000, 40000, 48000];
   const vocoderOptions = [
-    { value: 'embedded', label: 'NSF-HiFiGAN' },
-    { value: 'refinegan', label: 'RefineGAN' }
+    { value: 'embedded', label: formatVocoderName('embedded') },
+    { value: 'refinegan', label: formatVocoderName('refinegan') }
   ];
 
   // ---------------- Handlers ----------------
@@ -71,7 +72,7 @@ function MergeFilter({
       ? [{ value: '', label: t('noEmbeddersAvailable') }]
       : Object.entries(embedders || {}).map(([key, embedderInfo]) => ({
           value: key,
-          label: embedderInfo.name
+          label: formatEmbedderName(key, embedderInfo.name)
         }));
 
   return (

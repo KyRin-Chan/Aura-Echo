@@ -4,6 +4,12 @@ import { faPen } from "@fortawesome/free-solid-svg-icons";
 import { useState } from "react";
 import EditModelModal from "../LeftSideBar/Modals/EditModelModal";
 import { t } from '../../locales';
+import {
+  formatEmbedderName,
+  formatModelType,
+  formatSampleRate,
+  formatVocoderName,
+} from '../../utils/modelMetadata';
 
 interface ModelInfoProps {
   model: RVCModelSlot;
@@ -52,17 +58,17 @@ function ModelInfo({ model, icon }: ModelInfoProps) {
                 </div>
                 <div className="space-y-1">
                   <div className="text-xs text-on-surface-variant">
-                    <span className="font-semibold">{t('embedderLabel')}:</span> {model.embedder === 'hubert_base' ? 'ContentVec / Hubert' : (model.embedder === 'spin_base' ? 'SPIN' : (model.embedder === 'spin_v2' ? 'SPIN V2' : (model.embedder === 'chinese_hubert_base' ? 'Chinese HuBERT' : (model.embedder || 'N/A'))))}
+                    <span className="font-semibold">{t('embedderLabel')}:</span> {formatEmbedderName(model.embedder)}
                   </div>
                   <div className="text-xs text-on-surface-variant">
-                    <span className="font-semibold">{t('modelTypeLabel')}:</span> {modelTypeDisplay || 'N/A'}
+                    <span className="font-semibold">{t('modelTypeLabel')}:</span> {formatModelType(modelTypeDisplay)}
                   </div>
                   <div className="text-xs text-on-surface-variant">
-                    <span className="font-semibold">{t('sampleRateLabel')}:</span> {model.samplingRate ? `${model.samplingRate / 1000} kHz` : 'N/A'}
+                    <span className="font-semibold">{t('sampleRateLabel')}:</span> {formatSampleRate(model.samplingRate, 'kHz')}
                   </div>
                   <div className="text-xs text-on-surface-variant">
                     <span className="font-semibold">{t('vocoderLabel')}:</span>{' '}
-                    {model.vocoder === 'refinegan' ? 'RefineGAN' : 'NSF-HiFiGAN'}
+                    {formatVocoderName(model.vocoder)}
                   </div>
                 </div>
               </div>

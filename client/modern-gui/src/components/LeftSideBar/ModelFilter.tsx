@@ -5,6 +5,7 @@ import { useMemo, useState, useEffect } from "react";
 import { CSS_CLASSES } from "../../styles/constants";
 import MD3Select from "../Helpers/MD3Select";
 import { t } from "../../locales";
+import { formatEmbedderName } from "../../utils/modelMetadata";
 
 interface ModelFilterProps {
   appState: ClientState;
@@ -137,18 +138,7 @@ function ModelFilter({ appState, setFilteredAndSortedModels }: ModelFilterProps)
   }));
   const embedderFilterOptions = embedderOptions.map((opt) => ({
     value: opt,
-    label:
-      opt === 'All'
-        ? t('filterAllOption')
-        : opt === 'hubert_base'
-        ? 'ContentVec / Hubert'
-        : opt === 'spin_base'
-        ? 'SPIN'
-        : opt === 'spin_v2'
-        ? 'SPIN V2'
-        : opt === 'chinese_hubert_base'
-        ? 'Chinese HuBERT'
-        : opt
+    label: opt === 'All' ? t('filterAllOption') : formatEmbedderName(opt)
   }));
 
   return (

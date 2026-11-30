@@ -6,6 +6,7 @@ import { faDownload, faTrash, faSpinner, faCheck, faTimes } from '@fortawesome/f
 import { ModelInfoDict } from '@dannadori/voice-changer-client-js';
 import { t } from '../../../../locales';
 import { useTensorRT, formatBytes, getTensorRTPhaseText } from '../../../../scripts/useTensorRT';
+import { formatEmbedderName } from '../../../../utils/modelMetadata';
 
 interface DownloaderViewProps {
   onDownloadStateChange?: (isDownloading: boolean) => void;
@@ -87,9 +88,10 @@ const DownloaderView = (props: DownloaderViewProps) => {
       // Show success message with model name
       const actionText = action === 'download' ? t('downloadedLabel') : t('deletedLabel');
       const modelType = type === 'embedder' ? t('embedderLabel') : t('pitchExtractorLabel');
+      const displayName = type === 'embedder' ? formatEmbedderName(id, info.name) : info.name || id;
       const successMsg = t('modelActionSuccess')
         .replace('{type}', modelType)
-        .replace('{name}', info.name || id)
+        .replace('{name}', displayName)
         .replace('{action}', actionText);
       uiState.showError(successMsg, 'Confirm');
     } catch (error) {
@@ -149,7 +151,7 @@ const DownloaderView = (props: DownloaderViewProps) => {
     const isLoading = loadingItems[id];
     const isDownloading = isLoading === 'download';
     const isDeleting = isLoading === 'delete';
-    const name = info.name || id;
+    const name = type === 'embedder' ? formatEmbedderName(id, info.name) : info.name || id;
     const isInUse =
       (type === 'embedder' && !info.mandatory && isEmbedderInUse(id)) ||
       (type === 'pitchExtractor' && !info.mandatory && isPitchExtractorInUse(id));

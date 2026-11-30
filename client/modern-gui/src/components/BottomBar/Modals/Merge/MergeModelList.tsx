@@ -5,6 +5,11 @@ import MD3Slider from '../../../Helpers/MD3Slider';
 import { t } from '../../../../locales';
 import { useUIContext } from '../../../../context/UIContext';
 import { withCacheBuster } from '../../../../utils/cacheBuster';
+import {
+  formatEmbedderName,
+  formatSampleRate,
+  formatVocoderName,
+} from '../../../../utils/modelMetadata';
 
 interface ModelMergeInfo {
   slot: RVCModelSlot;
@@ -124,17 +129,9 @@ function MergeModelList({
                         {model.name || `Model ${model.slotIndex}`}
                       </div>
                       <div className="text-[11px] text-on-surface-variant">
-                        {model.embedder === 'hubert_base'
-                          ? 'ContentVec / Hubert'
-                          : model.embedder === 'spin_base'
-                          ? 'SPIN'
-                          : model.embedder === 'spin_v2'
-                          ? 'SPIN V2'
-                          : model.embedder === 'chinese_hubert_base'
-                          ? 'Chinese HuBERT'
-                          : model.embedder || 'Unknown'}{' '}
-                        • {model.samplingRate || 'Unknown'} Hz • {model.voiceChangerType || 'RVC'}
-                        {model.version || '1'} • {model.vocoder === 'refinegan' ? 'RefineGAN' : 'NSF-HiFiGAN'}
+                        {formatEmbedderName(model.embedder)} • {formatSampleRate(model.samplingRate, 'kHz')} •{' '}
+                        {model.voiceChangerType || 'RVC'}
+                        {model.version || '1'} • {formatVocoderName(model.vocoder)}
                       </div>
                     </div>
                   </div>

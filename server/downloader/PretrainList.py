@@ -107,7 +107,7 @@ pitch_extractors = {
 
 embedders = {
     "hubert_base": {
-        "name": "ContentVec / Hubert",
+        "name": "ContentVEC",
         "url": "https://huggingface.co/wok000/weights_gpl/resolve/c2f3e4a8884dba0995347dfe24dc0ad40acb9eb7/content-vec/contentvec-f.onnx",
         "saveTo": "pretrain/embedder/content_vec_500.onnx",
         "hash": "ab288ca5b540a4a15909a40edf875d1e",
@@ -131,7 +131,7 @@ embedders = {
         "mandatory": False,
     },
     "chinese_hubert_base": {
-        "name": "Chinese HuBERT Base",
+        "name": "Chinese HuBERT",
         "url": "https://huggingface.co/AnhP/Vietnamese-RVC-Project/resolve/main/embedders/onnx/chinese_hubert_base.onnx",
         "saveTo": "pretrain/embedder/chinese_hubert_base.onnx",
         "type": "onnx",

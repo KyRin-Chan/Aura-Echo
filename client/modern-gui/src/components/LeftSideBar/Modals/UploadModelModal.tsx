@@ -11,6 +11,7 @@ import { UIContextType } from '../../../context/UIContext';
 import { t } from '../../../locales';
 import MD3Select from '../../Helpers/MD3Select';
 import MD3Switch from '../../Helpers/MD3Switch';
+import { formatEmbedderName } from '../../../utils/modelMetadata';
 
 export interface UploadFinalForm {
   modelName: string;
@@ -264,7 +265,7 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
       ? [{ value: '', label: t('noDownloadedEmbedders') }]
       : downloadedEmbedders.map(([key, embedder]) => ({
           value: key,
-          label: embedder.name
+          label: formatEmbedderName(key, embedder.name)
         }));
 
   return (

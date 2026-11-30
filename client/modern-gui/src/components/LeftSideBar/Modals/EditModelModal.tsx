@@ -7,6 +7,7 @@ import { useUIContext } from '../../../context/UIContext';
 import MD3Select from '../../Helpers/MD3Select';
 import { t } from '../../../locales';
 import { withCacheBuster } from '../../../utils/cacheBuster';
+import { formatEmbedderName } from '../../../utils/modelMetadata';
 
 type EditFormState = {
   modelName: string;
@@ -123,14 +124,14 @@ function EditModelModal({ model, showModal, setShowEdit, modelDir, icon }: EditM
       ? [{ value: '', label: t('noDownloadedEmbedders') }]
       : downloadedEmbedders.map(([key, embedder]) => ({
           value: key,
-          label: embedder.name
+          label: formatEmbedderName(key, embedder.name)
         }));
 
   return (
     <GenericModal
       isOpen={showModal}
       onClose={handleCancel}
-      title={`${t('editModelTooltip')} - Slot ${model.slotIndex}`}
+      title={`${t('editModelTooltip')} - ${t('slotPrefixLabel')} ${model.slotIndex}`}
       closeOnOutsideClick={false}
       primaryButton={{
         text: `${
