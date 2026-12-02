@@ -3543,6 +3543,216 @@ class TestAudioPipelineQuality(unittest.TestCase):
             jit_out = scripted(mel, f0, None, None)
         self.assertEqual(jit_out.shape[-1], 4 * gen.upp)
 
+    def test_refinegan_legacy_detection_compat_jit_and_slot_loading(self):
+        import tempfile
+        from types import SimpleNamespace
+        from safetensors import safe_open
+        from safetensors.torch import save_file
+        from voice_changer.common.SafetensorsUtils import load_state_dict_compat
+        from voice_changer.RVC.RVCModelSlotGenerator import RVCModelSlotGenerator
+        from voice_changer.RVC.inferencer.rvc_models.infer_pack.models import SynthesizerTrnMs768NSFsid
+        from voice_changer.utils.LoadModelParams import LoadModelParamFile, LoadModelParams
+        from voice_changer.vocoder.RefineGANVocoder import (
+            _RefineGANLegacyGenerator,
+            is_legacy_refinegan_state_dict,
+            resolve_vocoder_type,
+        )
+
+        config = [
+            1025, 32, 192, 64, 128, 2, 2, 3, 0.0,
+            "1", [3, 7, 11], [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
+            [8, 8, 2, 2], 256, [16, 16, 4, 4], 109, 256, 40000,
+        ]
+        torch.manual_seed(42)
+        ref_model = SynthesizerTrnMs768NSFsid(*config, is_half=False, vocoder="RefineGAN (Legacy)")
+        self.assertTrue(ref_model.is_refinegan)
+        self.assertTrue(ref_model.is_refinegan_legacy)
+        self.assertIsInstance(ref_model.dec, _RefineGANLegacyGenerator)
+        ref_model.eval()
+        # Zero AdaIN noise scales so eager/loaded/JIT outputs are deterministic regardless of RNG calls
+        for m in ref_model.modules():
+            if hasattr(m, "weight") and m.__class__.__name__ == "_LegacyAdaIN":
+                m.weight.data.zero_()
+
+        param_sd = {k: v.detach().clone() for k, v in ref_model.state_dict().items()}
+        legacy_sd = {}
+        for k, v in param_sd.items():
+            if ".parametrizations.weight.original0" in k:
+                legacy_sd[k.replace(".parametrizations.weight.original0", ".weight_g")] = v
+            elif ".parametrizations.weight.original1" in k:
+                legacy_sd[k.replace(".parametrizations.weight.original1", ".weight_v")] = v
+            else:
+                legacy_sd[k] = v
+
+        # 1. Verify legacy detection helpers (via filters.*, pre_conv shape, and explicit names)
+        self.assertTrue(is_legacy_refinegan_state_dict(param_sd))
+        self.assertTrue(is_legacy_refinegan_state_dict(legacy_sd))
+        self.assertTrue(is_legacy_refinegan_state_dict({"dec.pre_conv.weight": torch.zeros(128, 1, 7)}))
+        self.assertFalse(is_legacy_refinegan_state_dict({"dec.pre_conv.weight": torch.zeros(16, 1, 7)}))
+        self.assertEqual(resolve_vocoder_type("RefineGAN", param_sd), "refinegan_legacy")
+        self.assertEqual(resolve_vocoder_type("RefineGAN (Legacy)"), "refinegan_legacy")
+        self.assertEqual(resolve_vocoder_type("RefineGAN", {"dec.pre_conv.weight": torch.zeros(16, 1, 7)}), "refinegan")
+        self.assertEqual(resolve_vocoder_type("HiFi-GAN"), "embedded")
+
+        ref_model.remove_weight_norm()
+        plain_sd = {k: v.detach().clone() for k, v in ref_model.state_dict().items()}
+        self.assertTrue(is_legacy_refinegan_state_dict(plain_sd))
+
+        phone = torch.randn(1, 8, 768)
+        p_len = torch.tensor([8], dtype=torch.long)
+        pitch = torch.full((1, 8), 50, dtype=torch.long)
+        pitchf = torch.full((1, 8), 220.0, dtype=torch.float32)
+        sid = torch.tensor([0], dtype=torch.long)
+
+        with torch.no_grad():
+            torch.manual_seed(123)
+            ref_out = ref_model.infer(
+                phone, p_len, pitch, pitchf, sid,
+                skip_head=0, return_length=6, formant_length=6, noise_scale=0.0,
+            )[0]
+
+        # 2. Verify load_state_dict_compat across parametrizations, legacy weight_norm, and plain weights
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for label, sd in (("parametrizations", param_sd), ("legacy_weight_norm", legacy_sd), ("plain", plain_sd)):
+                sf_path = str(Path(tmpdir) / f"{label}.safetensors")
+                save_file(sd, sf_path)
+
+                detected_vocoder = resolve_vocoder_type("RefineGAN", sd)
+                self.assertEqual(detected_vocoder, "refinegan_legacy")
+                loaded_model = SynthesizerTrnMs768NSFsid(*config, is_half=False, vocoder=detected_vocoder)
+                with safe_open(sf_path, "pt", device="cpu") as cpt:
+                    raw = {k: cpt.get_tensor(k) for k in cpt.keys()}
+                missing, unexpected = load_state_dict_compat(loaded_model, raw, strict=False)
+                self.assertEqual(missing, [], f"{label} had missing keys: {missing}")
+                self.assertEqual(unexpected, [], f"{label} had unexpected keys: {unexpected}")
+
+                loaded_model.eval()
+                with torch.no_grad():
+                    torch.manual_seed(123)
+                    out = loaded_model.infer(
+                        phone, p_len, pitch, pitchf, sid,
+                        skip_head=0, return_length=6, formant_length=6, noise_scale=0.0,
+                    )[0]
+                max_diff = float((out - ref_out).abs().max().item())
+                self.assertLess(max_diff, 1e-5, f"{label} output diff {max_diff} too large")
+
+            # 3. Verify TorchScript + optimize_for_inference matches eager output
+            scripted = torch.jit.optimize_for_inference(
+                torch.jit.script(loaded_model),
+                other_methods=["infer"],
+            )
+            with torch.no_grad():
+                torch.manual_seed(123)
+                jit_out = scripted.infer(
+                    phone, p_len, pitch, pitchf, sid,
+                    skip_head=0, return_length=6, formant_length=6, noise_scale=0.0,
+                )[0]
+            jit_diff = float((jit_out - ref_out).abs().max().item())
+            self.assertLess(jit_diff, 1e-4, f"JIT output diff {jit_diff} too large")
+
+            # 4. Verify RVCModelSlotGenerator detects refinegan_legacy for .pth and .safetensors
+            slot_dir = Path(tmpdir) / "0"
+            slot_dir.mkdir(parents=True, exist_ok=True)
+            pth_legacy_tagged = slot_dir / "legacy_tagged.pth"
+            torch.save(
+                {
+                    "config": config,
+                    "f0": 1,
+                    "version": "v2",
+                    "vocoder": "RefineGAN",
+                    "weight": legacy_sd,
+                },
+                str(pth_legacy_tagged),
+            )
+            props_pth = LoadModelParams(
+                voiceChangerType="RVC",
+                slot=0,
+                files=[LoadModelParamFile(name="legacy_tagged.pth", kind="rvcModel", dir="")],
+                params={},
+            )
+            with patch(
+                "voice_changer.RVC.RVCModelSlotGenerator.get_settings",
+                return_value=SimpleNamespace(model_dir=tmpdir),
+            ):
+                slot_pth = RVCModelSlotGenerator.load_model(props_pth)
+            self.assertIsNotNone(slot_pth)
+            self.assertEqual(slot_pth.vocoder, "refinegan_legacy")
+            self.assertEqual(slot_pth.modelFile, "legacy_tagged.safetensors")
+
+            # Also verify .safetensors directly with vocoder="RefineGAN" metadata
+            props_sf = LoadModelParams(
+                voiceChangerType="RVC",
+                slot=0,
+                files=[LoadModelParamFile(name="legacy_tagged.safetensors", kind="rvcModel", dir="")],
+                params={},
+            )
+            with patch(
+                "voice_changer.RVC.RVCModelSlotGenerator.get_settings",
+                return_value=SimpleNamespace(model_dir=tmpdir),
+            ):
+                slot_sf = RVCModelSlotGenerator.load_model(props_sf)
+            self.assertIsNotNone(slot_sf)
+            self.assertEqual(slot_sf.vocoder, "refinegan_legacy")
+
+            # Verify explicit "RefineGAN (Legacy)" tag
+            pth_explicit = slot_dir / "explicit_legacy.pth"
+            torch.save(
+                {
+                    "config": config,
+                    "f0": 1,
+                    "version": "v2",
+                    "vocoder": "RefineGAN (Legacy)",
+                    "weight": {"emb_g.weight": torch.zeros(109, 256)},
+                },
+                str(pth_explicit),
+            )
+            props_explicit = LoadModelParams(
+                voiceChangerType="RVC",
+                slot=0,
+                files=[LoadModelParamFile(name="explicit_legacy.pth", kind="rvcModel", dir="")],
+                params={},
+            )
+            with patch(
+                "voice_changer.RVC.RVCModelSlotGenerator.get_settings",
+                return_value=SimpleNamespace(model_dir=tmpdir),
+            ):
+                slot_explicit = RVCModelSlotGenerator.load_model(props_explicit)
+            self.assertIsNotNone(slot_explicit)
+            self.assertEqual(slot_explicit.vocoder, "refinegan_legacy")
+
+        # 5. Verify formant shift (n_res) and voiced/unvoiced F0 boundary on _RefineGANLegacyGenerator
+        gen = _RefineGANLegacyGenerator(
+            sample_rate=44100,
+            upsample_rates=(8, 8, 2, 2),
+            num_mels=16,
+            gin_channels=0,
+            upsample_initial_channel=64,
+        )
+        gen.eval()
+        captured_f0 = []
+        orig_m_source = gen.m_source
+
+        class _SpySource(torch.nn.Module):
+            def forward(self, f0_up):
+                captured_f0.append(f0_up.detach().clone())
+                return orig_m_source(f0_up)
+
+        gen.m_source = _SpySource()
+        mel = torch.randn(1, 16, 4, dtype=torch.float32)
+        f0 = torch.tensor([[200.0, 200.0, 0.0, 0.0]], dtype=torch.float32)
+        with torch.no_grad():
+            out_uv = gen(mel, f0, g=None)
+            out_formant = gen(mel, f0, g=None, n_res=6)
+        self.assertEqual(out_uv.shape[-1], 4 * gen.upp)
+        self.assertEqual(out_formant.shape[-1], 6 * gen.upp)
+        f0_wave = captured_f0[0][0, :, 0]
+        self.assertTrue(
+            torch.allclose(f0_wave[: 2 * gen.upp], torch.full((2 * gen.upp,), 200.0), atol=1e-4)
+        )
+        self.assertTrue(
+            torch.allclose(f0_wave[2 * gen.upp :], torch.zeros(2 * gen.upp), atol=1e-6)
+        )
+
     def test_speech_rms_envelope_suppresses_silent_tail_hallucination(self):
         from voice_changer.common.AudioDSP import apply_speech_rms_envelope
 

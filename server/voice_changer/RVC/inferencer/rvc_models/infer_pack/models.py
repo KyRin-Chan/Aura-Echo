@@ -12,7 +12,11 @@ from torch.nn.utils import remove_weight_norm, spectral_norm, weight_norm
 
 from voice_changer.RVC.inferencer.rvc_models.infer_pack import attentions, commons, modules
 from voice_changer.RVC.inferencer.rvc_models.infer_pack.commons import get_padding, init_weights
-from voice_changer.vocoder.RefineGANVocoder import _RefineGANGenerator
+from voice_changer.vocoder.RefineGANVocoder import (
+    _RefineGANGenerator,
+    _RefineGANLegacyGenerator,
+    resolve_vocoder_type,
+)
 
 has_xpu = bool(hasattr(torch, "xpu") and torch.xpu.is_available())
 
@@ -654,17 +658,26 @@ class SynthesizerTrnMs256NSFsid(nn.Module):
             kernel_size,
             float(p_dropout),
         )
-        vocoder_type = kwargs.get("vocoder", "embedded")
-        self.is_refinegan = bool(
-            isinstance(vocoder_type, str) and vocoder_type.lower().replace("-", "") == "refinegan"
-        )
+        vocoder_type = resolve_vocoder_type(kwargs.get("vocoder", "embedded"))
+        self.is_refinegan_legacy = vocoder_type == "refinegan_legacy"
+        self.is_refinegan = vocoder_type in ("refinegan", "refinegan_legacy")
 
-        if self.is_refinegan:
+        if self.is_refinegan_legacy:
+            self.dec = _RefineGANLegacyGenerator(
+                sample_rate=sr,
+                upsample_rates=upsample_rates,
+                num_mels=inter_channels,
+                gin_channels=gin_channels,
+                upsample_initial_channel=upsample_initial_channel,
+            )
+            logger.info(f"Synthesizer initialized with native RefineGAN (Legacy) decoder (sr={sr}Hz, upp={self.dec.upp})")
+        elif self.is_refinegan:
             self.dec = _RefineGANGenerator(
                 sample_rate=sr,
                 upsample_rates=upsample_rates,
                 num_mels=inter_channels,
                 gin_channels=gin_channels,
+                upsample_initial_channel=upsample_initial_channel,
             )
             logger.info(f"Synthesizer initialized with native RefineGAN decoder (sr={sr}Hz, upp={self.dec.upp})")
         else:

@@ -15,7 +15,7 @@ Key design:
 
 import math
 import logging
-from typing import List, Optional
+from typing import Any, List, Mapping, Optional
 
 import torch
 import torch.nn as nn
@@ -173,6 +173,7 @@ class _SineGenerator(nn.Module):
         sine_amp: float = 0.1,
         noise_std: float = 0.003,
         voiced_threshold: float = 0.0,
+        dc_offset_correction: bool = False,
     ):
         super().__init__()
         self.sine_amp = sine_amp
@@ -181,6 +182,7 @@ class _SineGenerator(nn.Module):
         self.dim = harmonic_num + 1
         self.sampling_rate = samp_rate
         self.voiced_threshold = voiced_threshold
+        self.dc_offset_correction = dc_offset_correction
 
         # Linearly mix harmonics → 1 channel, then apply tanh
         self.merge = nn.Sequential(
@@ -244,6 +246,9 @@ class _SineGenerator(nn.Module):
             noise = noise_amp * torch.randn_like(sine_waves)
 
             sine_waves = sine_waves * uv + noise
+
+        if self.dc_offset_correction:
+            sine_waves = sine_waves - sine_waves.mean(dim=1, keepdim=True)
 
         return self.merge(sine_waves.to(target_dtype))
 
@@ -565,6 +570,403 @@ class _RefineGANGenerator(nn.Module):
         _safe_remove_weight_norm(self.conv_post)
         for blk in self.downsample_blocks:
             _safe_remove_weight_norm(blk)
+        for blk in self.upsample_conv_blocks:
+            if hasattr(blk, "remove_weight_norm"):
+                blk.remove_weight_norm()
+
+
+# ---------------------------------------------------------------------------
+# Legacy RefineGAN detection & normalization helpers
+# ---------------------------------------------------------------------------
+
+_LEGACY_PRE_CONV_KEYS = (
+    "dec.pre_conv.parametrizations.weight.original0",
+    "dec.pre_conv.weight_g",
+    "dec.pre_conv.weight",
+    "pre_conv.parametrizations.weight.original0",
+    "pre_conv.weight_g",
+    "pre_conv.weight",
+)
+
+
+def is_legacy_refinegan_state_dict(state_dict: Mapping[str, Any]) -> bool:
+    """Return True if a generator state_dict matches the legacy RefineGAN architecture."""
+    if not isinstance(state_dict, Mapping):
+        return False
+
+    for key in state_dict:
+        if key.startswith("dec.filters.") or key.startswith("filters."):
+            return True
+
+    for key in _LEGACY_PRE_CONV_KEYS:
+        tensor = state_dict.get(key)
+        if isinstance(tensor, torch.Tensor) and tensor.ndim >= 1 and tensor.shape[0] > 16:
+            return True
+
+    return False
+
+
+def is_legacy_refinegan_safetensors(sf_handle: Any) -> bool:
+    """Return True if a safetensors handle contains a legacy RefineGAN generator."""
+    keys = list(sf_handle.keys())
+    for key in keys:
+        if key.startswith("dec.filters.") or key.startswith("filters."):
+            return True
+
+    key_set = set(keys)
+    for key in _LEGACY_PRE_CONV_KEYS:
+        if key not in key_set:
+            continue
+        try:
+            shape = sf_handle.get_slice(key).get_shape()
+        except Exception:
+            shape = sf_handle.get_tensor(key).shape
+        if len(shape) >= 1 and shape[0] > 16:
+            return True
+
+    return False
+
+
+def resolve_vocoder_type(
+    raw_vocoder: Any,
+    state_dict: Optional[Mapping[str, Any]] = None,
+) -> str:
+    """Normalize vocoder identifier to 'refinegan_legacy', 'refinegan', or 'embedded'."""
+    if not isinstance(raw_vocoder, str):
+        return "embedded"
+
+    normalized = raw_vocoder.strip().lower()
+    for ch in ("-", "_", " ", "(", ")"):
+        normalized = normalized.replace(ch, "")
+
+    if normalized == "refineganlegacy":
+        return "refinegan_legacy"
+    if normalized == "refinegan":
+        if state_dict is not None and is_legacy_refinegan_state_dict(state_dict):
+            return "refinegan_legacy"
+        return "refinegan"
+    return "embedded"
+
+
+# ---------------------------------------------------------------------------
+# Legacy RefineGAN building blocks (early-2025 Applio pretrains, e.g. KLM50_RFG)
+# ---------------------------------------------------------------------------
+
+class _LegacyResBlock(nn.Module):
+    """Residual block with multiple dilated convolutions (legacy RefineGAN)."""
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: int = 7,
+        dilation: tuple = (1, 3, 5),
+        leaky_relu_slope: float = 0.2,
+    ):
+        super().__init__()
+        self.leaky_relu_slope = leaky_relu_slope
+        self.in_channels = in_channels
+        self.out_channels = out_channels
+
+        self.convs1 = nn.ModuleList([
+            weight_norm(
+                nn.Conv1d(
+                    in_channels=in_channels if idx == 0 else out_channels,
+                    out_channels=out_channels,
+                    kernel_size=kernel_size,
+                    stride=1,
+                    dilation=d,
+                    padding=_get_padding(kernel_size, d),
+                )
+            )
+            for idx, d in enumerate(dilation)
+        ])
+        self.convs1.apply(_init_weights)
+
+        self.convs2 = nn.ModuleList([
+            weight_norm(
+                nn.Conv1d(
+                    in_channels=out_channels,
+                    out_channels=out_channels,
+                    kernel_size=kernel_size,
+                    stride=1,
+                    dilation=d,
+                    padding=_get_padding(kernel_size, d),
+                )
+            )
+            for d in dilation
+        ])
+        self.convs2.apply(_init_weights)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        idx = 0
+        for c1, c2 in zip(self.convs1, self.convs2):
+            xt = F.leaky_relu(x, self.leaky_relu_slope)
+            xt = c1(xt)
+            xt = F.leaky_relu(xt, self.leaky_relu_slope)
+            xt = c2(xt)
+            if idx != 0 or self.in_channels == self.out_channels:
+                x = xt + x
+            else:
+                x = xt
+            idx += 1
+        return x
+
+    def remove_weight_norm(self):
+        for c in list(self.convs1) + list(self.convs2):
+            _safe_remove_weight_norm(c)
+
+
+class _LegacyAdaIN(nn.Module):
+    """Adaptive Instance Normalisation layer (legacy RefineGAN)."""
+
+    def __init__(self, channels: int, leaky_relu_slope: float = 0.2):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(channels))
+        self.activation = nn.LeakyReLU(leaky_relu_slope)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gaussian = torch.randn_like(x) * self.weight[None, :, None]
+        return self.activation(x + gaussian)
+
+
+class _LegacyParallelResBlock(nn.Module):
+    """Parallel residual block (legacy RefineGAN)."""
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_sizes: tuple = (3, 7, 11),
+        dilation: tuple = (1, 3, 5),
+        leaky_relu_slope: float = 0.2,
+    ):
+        super().__init__()
+        self.in_channels = in_channels
+        self.out_channels = out_channels
+
+        self.input_conv = nn.Conv1d(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            kernel_size=7,
+            stride=1,
+            padding=3,
+        )
+
+        self.blocks = nn.ModuleList([
+            nn.Sequential(
+                _LegacyAdaIN(channels=out_channels, leaky_relu_slope=leaky_relu_slope),
+                _LegacyResBlock(
+                    in_channels=out_channels,
+                    out_channels=out_channels,
+                    kernel_size=ks,
+                    dilation=dilation,
+                    leaky_relu_slope=leaky_relu_slope,
+                ),
+                _LegacyAdaIN(channels=out_channels, leaky_relu_slope=leaky_relu_slope),
+            )
+            for ks in kernel_sizes
+        ])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.input_conv(x)
+        acc: Optional[torch.Tensor] = None
+        for blk in self.blocks:
+            y = blk(x)
+            acc = y if acc is None else acc + y
+        assert acc is not None
+        return acc / float(len(self.blocks))
+
+    def remove_weight_norm(self):
+        for blk in self.blocks:
+            if hasattr(blk, "__getitem__") and len(blk) > 1 and hasattr(blk[1], "remove_weight_norm"):
+                blk[1].remove_weight_norm()
+
+
+class _RefineGANLegacyGenerator(nn.Module):
+    """Legacy RefineGAN generator matching early-2025 Applio pretrains (e.g. KLM50_RFG)."""
+
+    def __init__(
+        self,
+        sample_rate: int = 44100,
+        upsample_rates: tuple = (8, 8, 2, 2),
+        num_mels: int = 128,
+        start_channels: int = 16,
+        gin_channels: int = 256,
+        upsample_initial_channel: int = 512,
+        leaky_relu_slope: float = 0.2,
+    ):
+        super().__init__()
+        self.upsample_rates = upsample_rates
+        self.leaky_relu_slope = leaky_relu_slope
+        self.upp: int = int(math.prod(upsample_rates))
+
+        self.m_source = _SineGenerator(sample_rate, dc_offset_correction=True)
+
+        self.pre_conv = weight_norm(
+            nn.Conv1d(
+                in_channels=1,
+                out_channels=upsample_initial_channel // 2,
+                kernel_size=7,
+                stride=1,
+                padding=3,
+                bias=False,
+            )
+        )
+
+        stride_f0s = [
+            int(math.prod(upsample_rates[i + 1 :])) if i + 1 < len(upsample_rates) else 1
+            for i in range(len(upsample_rates))
+        ]
+
+        channels = upsample_initial_channel
+
+        self.downsample_blocks = nn.ModuleList([])
+        for i, _ in enumerate(upsample_rates):
+            stride = stride_f0s[i]
+            kernel = 1 if stride == 1 else stride * 2 - stride % 2
+            padding = 0 if stride == 1 else (kernel - stride) // 2
+
+            self.downsample_blocks.append(
+                nn.Conv1d(
+                    in_channels=1,
+                    out_channels=channels // (2 ** (i + 2)),
+                    kernel_size=kernel,
+                    stride=stride,
+                    padding=padding,
+                )
+            )
+
+        self.mel_conv = weight_norm(
+            nn.Conv1d(
+                in_channels=num_mels,
+                out_channels=channels // 2,
+                kernel_size=7,
+                stride=1,
+                padding=3,
+            )
+        )
+
+        self.has_cond = gin_channels > 0
+        if self.has_cond:
+            self.cond = nn.Conv1d(gin_channels, channels // 2, 1)
+        else:
+            self.cond = nn.Identity()
+
+        self.upsample_blocks = nn.ModuleList([])
+        self.upsample_conv_blocks = nn.ModuleList([])
+        self.filters = nn.ModuleList([])
+
+        for rate in upsample_rates:
+            new_channels = channels // 2
+            self.upsample_blocks.append(nn.Upsample(scale_factor=rate, mode="linear"))
+
+            low_pass = nn.Conv1d(
+                channels,
+                channels,
+                kernel_size=15,
+                padding=7,
+                groups=channels,
+                bias=False,
+            )
+            low_pass.weight.data.fill_(1.0 / 15)
+            self.filters.append(low_pass)
+
+            self.upsample_conv_blocks.append(
+                _LegacyParallelResBlock(
+                    in_channels=channels + channels // 4,
+                    out_channels=new_channels,
+                    kernel_sizes=(3, 7, 11),
+                    dilation=(1, 3, 5),
+                    leaky_relu_slope=leaky_relu_slope,
+                )
+            )
+
+            channels = new_channels
+
+        self.conv_post = weight_norm(
+            nn.Conv1d(
+                in_channels=channels,
+                out_channels=1,
+                kernel_size=7,
+                stride=1,
+                padding=3,
+            )
+        )
+
+    def forward(
+        self,
+        mel: torch.Tensor,
+        f0: torch.Tensor,
+        g: Optional[torch.Tensor] = None,
+        n_res: Optional[int] = None,
+    ) -> torch.Tensor:
+        target_dtype = self.pre_conv.weight.dtype
+        mel = mel.to(target_dtype)
+        f0 = f0.to(target_dtype)
+        if g is not None:
+            g = g.to(target_dtype)
+
+        if n_res is not None:
+            if n_res != mel.shape[-1]:
+                mel = F.interpolate(mel, size=n_res, mode="linear")
+            if n_res != f0.shape[-1]:
+                orig_f0_len = f0.shape[-1]
+                f0 = (
+                    F.interpolate(f0.unsqueeze(1).float(), size=n_res, mode="nearest").squeeze(1)
+                    * (orig_f0_len / float(n_res))
+                ).to(target_dtype)
+
+        f0_frames = mel.shape[-1]
+
+        voiced = f0 > 0.0
+        f0_prev = torch.cat([f0[:, :1], f0[:, :-1]], dim=1)
+        f0_next = torch.cat([f0[:, 1:], f0[:, -1:]], dim=1)
+        both_voiced = (f0_prev > 0.0) & (f0_next > 0.0)
+        neighbor_f0 = torch.where(
+            both_voiced,
+            0.5 * (f0_prev + f0_next),
+            torch.where(f0_prev > 0.0, f0_prev, f0_next),
+        )
+        f0_interp_in = torch.where(voiced, f0, neighbor_f0)
+        f0_up = F.interpolate(
+            f0_interp_in.unsqueeze(1), size=f0_frames * self.upp, mode="linear"
+        )
+        uv_up = F.interpolate(
+            voiced.to(target_dtype).unsqueeze(1), size=f0_frames * self.upp, mode="nearest"
+        )
+        f0_up = f0_up * uv_up
+
+        har_source = self.m_source(f0_up.transpose(1, 2)).transpose(1, 2)
+
+        x = self.pre_conv(har_source)
+        x = F.interpolate(x, size=f0_frames, mode="linear")
+
+        mel = self.mel_conv(mel)
+        if self.has_cond and g is not None:
+            mel = mel + self.cond(g)
+        x = torch.cat([mel, x], dim=1)
+
+        for ups, res, down, flt in zip(
+            self.upsample_blocks,
+            self.upsample_conv_blocks,
+            self.downsample_blocks,
+            self.filters,
+        ):
+            x = F.leaky_relu(x, self.leaky_relu_slope)
+            x = ups(x)
+            x = flt(x)
+            x = torch.cat([x, down(har_source)], dim=1)
+            x = res(x)
+
+        x = F.leaky_relu(x, self.leaky_relu_slope)
+        x = self.conv_post(x)
+        return torch.tanh(x)
+
+    def remove_weight_norm(self):
+        _safe_remove_weight_norm(self.pre_conv)
+        _safe_remove_weight_norm(self.mel_conv)
+        _safe_remove_weight_norm(self.conv_post)
         for blk in self.upsample_conv_blocks:
             if hasattr(blk, "remove_weight_norm"):
                 blk.remove_weight_norm()

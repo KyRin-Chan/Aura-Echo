@@ -9,6 +9,10 @@ import safetensors
 
 from data.ModelSlot import RVCModelSlot
 from voice_changer.common.SafetensorsUtils import convert_single
+from voice_changer.vocoder.RefineGANVocoder import (
+    is_legacy_refinegan_safetensors,
+    resolve_vocoder_type,
+)
 from voice_changer.utils.LoadModelParams import LoadModelParams
 from voice_changer.utils.ModelSlotGenerator import ModelSlotGenerator
 from voice_changer.utils.ZipUtils import FileUtils, sanitize_filename
@@ -180,11 +184,13 @@ class RVCModelSlotGenerator(ModelSlotGenerator):
 
     @classmethod
     def _setInfoByPytorch(cls, modelPath: str, slot: RVCModelSlot):
+        is_legacy_sf = False
         if modelPath.endswith(".safetensors"):
             with safetensors.safe_open(modelPath, 'pt') as data:
                 cpt = data.metadata()
                 cpt['f0'] = int(cpt['f0'])
                 cpt['config'] = json.loads(cpt['config'])
+                is_legacy_sf = is_legacy_refinegan_safetensors(data)
         else:
             cpt = torch.load(modelPath, map_location="cpu")
         config_len = len(cpt["config"])
@@ -192,10 +198,13 @@ class RVCModelSlotGenerator(ModelSlotGenerator):
 
         # Extract and normalize vocoder metadata (Applio alignment)
         raw_vocoder = cpt.get("vocoder", "embedded") if isinstance(cpt, dict) else "embedded"
-        if isinstance(raw_vocoder, str) and raw_vocoder.lower().replace("-", "") in ("refinegan", "refinegan"):
-            slot.vocoder = "refinegan"
+        if modelPath.endswith(".safetensors"):
+            slot.vocoder = resolve_vocoder_type(raw_vocoder)
+            if slot.vocoder == "refinegan" and is_legacy_sf:
+                slot.vocoder = "refinegan_legacy"
         else:
-            slot.vocoder = "embedded"
+            state_dict = cpt.get("weight", cpt.get("model", {})) if isinstance(cpt, dict) else None
+            slot.vocoder = resolve_vocoder_type(raw_vocoder, state_dict)
         logger.info(f"Model checkpoint vocoder detected: '{raw_vocoder}' -> set slot.vocoder to '{slot.vocoder}'")
 
         slot = RVCModelSlot(**asdict(slot))

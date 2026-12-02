@@ -7,6 +7,7 @@ from voice_changer.RVC.inferencer.Inferencer import Inferencer
 from voice_changer.RVC.inferencer.rvc_models.infer_pack.models import SynthesizerTrnMs256NSFsid
 import logging
 from voice_changer.common.SafetensorsUtils import load_state_dict_compat
+from voice_changer.vocoder.RefineGANVocoder import resolve_vocoder_type
 
 logger = logging.getLogger(__name__)
 
@@ -24,15 +25,19 @@ class RVCInferencer(Inferencer):
             with safe_open(file, 'pt', device=str(dev) if dev.type == 'cuda' else 'cpu') as cpt:
                 metadata = cpt.metadata() or {}
                 config = json.loads(metadata['config'])
-                vocoder = metadata.get('vocoder', 'embedded')
-                model = SynthesizerTrnMs256NSFsid(*config, is_half=is_half, vocoder=vocoder).to(dev)
                 raw = {k: cpt.get_tensor(k) for k in cpt.keys()}
+                vocoder = resolve_vocoder_type(metadata.get('vocoder', 'embedded'), raw)
+                model = SynthesizerTrnMs256NSFsid(*config, is_half=is_half, vocoder=vocoder).to(dev)
                 load_state_dict_compat(model, raw, strict=False)
         else:
             cpt = torch.load(file, map_location=dev if dev.type == 'cuda' else 'cpu')
-            vocoder = cpt.get('vocoder', 'embedded') if isinstance(cpt, dict) else 'embedded'
+            raw = cpt["weight"]
+            vocoder = resolve_vocoder_type(
+                cpt.get('vocoder', 'embedded') if isinstance(cpt, dict) else 'embedded',
+                raw,
+            )
             model = SynthesizerTrnMs256NSFsid(*cpt["config"], is_half=is_half, vocoder=vocoder).to(dev)
-            load_state_dict_compat(model, cpt["weight"], strict=False)
+            load_state_dict_compat(model, raw, strict=False)
 
         model.eval()
         self.is_refinegan = getattr(model, "is_refinegan", False)

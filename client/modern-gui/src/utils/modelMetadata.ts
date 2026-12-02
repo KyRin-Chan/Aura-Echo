@@ -50,7 +50,10 @@ export function formatModelType(modelType?: string | null): string {
  * Formats a vocoder identifier into a localized display label.
  */
 export function formatVocoderName(vocoder?: string | null): string {
-  const normalized = vocoder?.trim().toLowerCase().replace(/[-_\s]/g, '');
+  const normalized = vocoder?.trim().toLowerCase().replace(/[-_\s()]/g, '');
+  if (normalized === 'refineganlegacy') {
+    return t('vocoderRefineGanLegacy');
+  }
   if (normalized === 'refinegan') {
     return t('vocoderRefineGan');
   }

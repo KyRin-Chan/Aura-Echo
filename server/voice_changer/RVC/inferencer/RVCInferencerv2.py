@@ -8,6 +8,7 @@ from voice_changer.common.deviceManager.DeviceManager import DeviceManager
 from voice_changer.RVC.inferencer.Inferencer import Inferencer
 from .rvc_models.infer_pack.models import SynthesizerTrnMs768NSFsid
 from voice_changer.common.SafetensorsUtils import load_state_dict_compat as _load_state_dict_compat
+from voice_changer.vocoder.RefineGANVocoder import resolve_vocoder_type
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +22,7 @@ class RVCInferencerv2(Inferencer):
         use_jit_compile = device_manager.use_jit_compile()
         self.set_props(EnumInferenceTypes.pyTorchRVCv2, file)
 
-        cache_path = get_jit_cache_path("rvc_v2_jit_v1", file, dev, target_dtype) if use_jit_compile else None
+        cache_path = get_jit_cache_path("rvc_v2_jit_v2", file, dev, target_dtype) if use_jit_compile else None
         cached = (
             load_jit_cache(cache_path, dev, extra_files={"meta.json": ""}, required_attr="infer")
             if cache_path
@@ -45,15 +46,19 @@ class RVCInferencerv2(Inferencer):
             with safe_open(file, 'pt', device=str(dev) if dev.type == 'cuda' else 'cpu') as cpt:
                 metadata = cpt.metadata() or {}
                 config = json.loads(metadata['config'])
-                vocoder = metadata.get('vocoder', 'embedded')
-                model = SynthesizerTrnMs768NSFsid(*config, is_half=is_half, vocoder=vocoder).to(dev)
                 raw = {k: cpt.get_tensor(k) for k in cpt.keys()}
+                vocoder = resolve_vocoder_type(metadata.get('vocoder', 'embedded'), raw)
+                model = SynthesizerTrnMs768NSFsid(*config, is_half=is_half, vocoder=vocoder).to(dev)
                 _load_state_dict_compat(model, raw, strict=False)
         else:
             cpt = torch.load(file, map_location=dev if dev.type == 'cuda' else 'cpu')
-            vocoder = cpt.get('vocoder', 'embedded') if isinstance(cpt, dict) else 'embedded'
+            raw = cpt["weight"]
+            vocoder = resolve_vocoder_type(
+                cpt.get('vocoder', 'embedded') if isinstance(cpt, dict) else 'embedded',
+                raw,
+            )
             model = SynthesizerTrnMs768NSFsid(*cpt["config"], is_half=is_half, vocoder=vocoder).to(dev)
-            _load_state_dict_compat(model, cpt["weight"], strict=False)
+            _load_state_dict_compat(model, raw, strict=False)
 
         model.eval()
         self.is_refinegan = getattr(model, "is_refinegan", False)

@@ -37,7 +37,8 @@ function MergeFilter({
   const sampleRates = [32000, 40000, 48000];
   const vocoderOptions = [
     { value: 'embedded', label: formatVocoderName('embedded') },
-    { value: 'refinegan', label: formatVocoderName('refinegan') }
+    { value: 'refinegan', label: formatVocoderName('refinegan') },
+    { value: 'refinegan_legacy', label: formatVocoderName('refinegan_legacy') }
   ];
 
   // ---------------- Handlers ----------------
