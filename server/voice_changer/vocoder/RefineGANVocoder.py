@@ -202,11 +202,13 @@ class _SineGenerator(nn.Module):
         rad_values = (f0_values / self.sampling_rate) % 1.0
 
         # Random initial phase for harmonics (not for the fundamental)
-        rand_ini = torch.rand(
-            f0_values.shape[0], f0_values.shape[2], device=f0_values.device
-        )
-        rand_ini[:, 0] = 0.0
-        rad_values[:, 0, :] = rad_values[:, 0, :] + rand_ini
+        if self.harmonic_num > 0:
+            rand_ini = torch.rand(
+                f0_values.shape[0], f0_values.shape[2],
+                device=f0_values.device, dtype=f0_values.dtype,
+            )
+            rand_ini[:, 0].zero_()
+            rad_values[:, 0, :].add_(rand_ini)
 
         # Cumulative phase with wrap-around correction
         tmp = torch.cumsum(rad_values, dim=1) % 1.0
@@ -231,13 +233,16 @@ class _SineGenerator(nn.Module):
         target_dtype = f0.dtype
         f0_fp32 = f0.float()
         with torch.no_grad():
-            f0_buf = torch.zeros(
-                f0_fp32.shape[0], f0_fp32.shape[1], self.dim,
-                device=f0_fp32.device, dtype=torch.float32
-            )
-            f0_buf[:, :, 0] = f0_fp32[:, :, 0]
-            for i in range(self.harmonic_num):
-                f0_buf[:, :, i + 1] = f0_buf[:, :, 0] * (i + 2)
+            if self.harmonic_num > 0:
+                f0_buf = torch.zeros(
+                    f0_fp32.shape[0], f0_fp32.shape[1], self.dim,
+                    device=f0_fp32.device, dtype=torch.float32
+                )
+                f0_buf[:, :, 0] = f0_fp32[:, :, 0]
+                for i in range(self.harmonic_num):
+                    f0_buf[:, :, i + 1] = f0_buf[:, :, 0] * (i + 2)
+            else:
+                f0_buf = f0_fp32
 
             sine_waves = self._f02sine(f0_buf) * self.sine_amp
 
@@ -264,11 +269,14 @@ class _AdaIN(nn.Module):
     def __init__(self, channels: int, leaky_relu_slope: float = 0.2):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(channels) * 1e-4)
+        self.leaky_relu_slope = leaky_relu_slope
         self.activation = nn.LeakyReLU(leaky_relu_slope)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gaussian = torch.randn_like(x) * self.weight[None, :, None]
-        return self.activation(x + gaussian)
+        gaussian = torch.randn_like(x)
+        gaussian.mul_(self.weight.view(1, -1, 1))
+        gaussian.add_(x)
+        return F.leaky_relu(gaussian, self.leaky_relu_slope, inplace=True)
 
 
 class _ResBlock(nn.Module):
@@ -315,9 +323,10 @@ class _ResBlock(nn.Module):
         for c1, c2 in zip(self.convs1, self.convs2):
             xt = F.leaky_relu(x, self.leaky_relu_slope)
             xt = c1(xt)
-            xt = F.leaky_relu(xt, self.leaky_relu_slope)
+            xt = F.leaky_relu(xt, self.leaky_relu_slope, inplace=True)
             xt = c2(xt)
-            x = xt + x
+            xt.add_(x)
+            x = xt
         return x
 
     def remove_weight_norm(self):
@@ -366,9 +375,13 @@ class _ParallelResBlock(nn.Module):
         acc: Optional[torch.Tensor] = None
         for blk in self.blocks:
             y = blk(x)
-            acc = y if acc is None else acc + y
+            if acc is None:
+                acc = y
+            else:
+                acc.add_(y)
         assert acc is not None
-        return acc / float(len(self.blocks))
+        acc.mul_(1.0 / float(len(self.blocks)))
+        return acc
 
     def remove_weight_norm(self):
         _safe_remove_weight_norm(self.input_conv)
@@ -555,14 +568,14 @@ class _RefineGANGenerator(nn.Module):
         n_downs = len(downs)
         for i, (ups, res) in enumerate(zip(self.upsample_blocks, self.upsample_conv_blocks)):
             down = downs[n_downs - 1 - i]
-            x = F.leaky_relu(x, self.leaky_relu_slope)
+            x = F.leaky_relu(x, self.leaky_relu_slope, inplace=True)
             x = ups(x)
             x = torch.cat([x, down], dim=1)
             x = res(x)
 
-        x = F.leaky_relu(x, self.leaky_relu_slope)
+        x = F.leaky_relu(x, self.leaky_relu_slope, inplace=True)
         x = self.conv_post(x)
-        return torch.tanh(x)
+        return torch.tanh_(x)
 
     def remove_weight_norm(self):
         _safe_remove_weight_norm(self.pre_conv)
@@ -703,12 +716,11 @@ class _LegacyResBlock(nn.Module):
         for c1, c2 in zip(self.convs1, self.convs2):
             xt = F.leaky_relu(x, self.leaky_relu_slope)
             xt = c1(xt)
-            xt = F.leaky_relu(xt, self.leaky_relu_slope)
+            xt = F.leaky_relu(xt, self.leaky_relu_slope, inplace=True)
             xt = c2(xt)
             if idx != 0 or self.in_channels == self.out_channels:
-                x = xt + x
-            else:
-                x = xt
+                xt.add_(x)
+            x = xt
             idx += 1
         return x
 
@@ -723,11 +735,14 @@ class _LegacyAdaIN(nn.Module):
     def __init__(self, channels: int, leaky_relu_slope: float = 0.2):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(channels))
+        self.leaky_relu_slope = leaky_relu_slope
         self.activation = nn.LeakyReLU(leaky_relu_slope)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gaussian = torch.randn_like(x) * self.weight[None, :, None]
-        return self.activation(x + gaussian)
+        gaussian = torch.randn_like(x)
+        gaussian.mul_(self.weight.view(1, -1, 1))
+        gaussian.add_(x)
+        return F.leaky_relu(gaussian, self.leaky_relu_slope, inplace=True)
 
 
 class _LegacyParallelResBlock(nn.Module):
@@ -773,9 +788,13 @@ class _LegacyParallelResBlock(nn.Module):
         acc: Optional[torch.Tensor] = None
         for blk in self.blocks:
             y = blk(x)
-            acc = y if acc is None else acc + y
+            if acc is None:
+                acc = y
+            else:
+                acc.add_(y)
         assert acc is not None
-        return acc / float(len(self.blocks))
+        acc.mul_(1.0 / float(len(self.blocks)))
+        return acc
 
     def remove_weight_norm(self):
         for blk in self.blocks:
@@ -939,8 +958,24 @@ class _RefineGANLegacyGenerator(nn.Module):
 
         har_source = self.m_source(f0_up.transpose(1, 2)).transpose(1, 2)
 
-        x = self.pre_conv(har_source)
-        x = F.interpolate(x, size=f0_frames, mode="linear")
+        if (
+            self.upp >= 8
+            and self.upp % 2 == 0
+            and f0_frames > 0
+            and self.pre_conv.bias is None
+            and self.pre_conv.weight.shape[-1] == 7
+        ):
+            w = self.pre_conv.weight
+            w_eff = torch.zeros(w.shape[0], w.shape[1], 8, device=w.device, dtype=w.dtype)
+            half_w = 0.5 * w
+            w_eff[:, :, :7] = half_w
+            w_eff[:, :, 1:] = w_eff[:, :, 1:] + half_w
+            start = self.upp // 2 - 4
+            end = start + (f0_frames - 1) * self.upp + 8
+            x = F.conv1d(har_source[:, :, start:end], w_eff, stride=self.upp)
+        else:
+            x = self.pre_conv(har_source)
+            x = F.interpolate(x, size=f0_frames, mode="linear")
 
         mel = self.mel_conv(mel)
         if self.has_cond and g is not None:
@@ -953,15 +988,15 @@ class _RefineGANLegacyGenerator(nn.Module):
             self.downsample_blocks,
             self.filters,
         ):
-            x = F.leaky_relu(x, self.leaky_relu_slope)
+            x = F.leaky_relu(x, self.leaky_relu_slope, inplace=True)
             x = ups(x)
             x = flt(x)
             x = torch.cat([x, down(har_source)], dim=1)
             x = res(x)
 
-        x = F.leaky_relu(x, self.leaky_relu_slope)
+        x = F.leaky_relu(x, self.leaky_relu_slope, inplace=True)
         x = self.conv_post(x)
-        return torch.tanh(x)
+        return torch.tanh_(x)
 
     def remove_weight_norm(self):
         _safe_remove_weight_norm(self.pre_conv)
