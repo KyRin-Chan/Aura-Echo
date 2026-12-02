@@ -32,9 +32,9 @@ class NumpyCausalPolyphaseResampler:
         self,
         orig_freq: int,
         new_freq: int,
-        lowpass_filter_width: int = 8,
-        rolloff: float = 0.945,
-        beta: float = 8.0,
+        lowpass_filter_width: int = 24,
+        rolloff: float = 0.90,
+        beta: float = 9.0,
     ):
         self.orig_freq = max(1, int(orig_freq))
         self.new_freq = max(1, int(new_freq))
@@ -155,7 +155,7 @@ class NumpyCausalPolyphaseResampler:
         idx_k = nums // self.p
         ph_k = nums % self.p
         windows = np.lib.stride_tricks.sliding_window_view(buf, self.kernel_len)[idx_k]
-        out = np.einsum("ij,ij->i", windows, self.kernels[ph_k], optimize=True).astype(
+        out = np.einsum("ij,ij->i", windows, self.kernels[ph_k], optimize=False).astype(
             np.float32, copy=False
         )
 

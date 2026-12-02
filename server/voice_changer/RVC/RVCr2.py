@@ -21,6 +21,7 @@ from voice_changer.common.AudioDSP import (
     AdaptiveNoiseGate,
     CausalPolyphaseResampler,
     MinimumPhaseFormantFilter,
+    ReflectKaiserResampler,
     StatefulHighPassFilter,
     _select_highest_energy_segment,
     _to_mono_float32,
@@ -41,53 +42,6 @@ logger = logging.getLogger(__name__)
 class BypassResampler(torch.nn.Module):
     def forward(self, x):
         return x
-
-
-class ReflectKaiserResampler(torch.nn.Module):
-    """High-stopband Kaiser-sinc resampler with symmetric reflection padding to prevent chunk-edge ringing."""
-
-    def __init__(
-        self,
-        orig_freq: int,
-        new_freq: int,
-        lowpass_filter_width: int = 16,
-        rolloff: float = 0.945,
-        beta: float = 10.0,
-    ):
-        super().__init__()
-        self.orig_freq = int(orig_freq)
-        self.new_freq = int(new_freq)
-        self.resampler = tat.Resample(
-            orig_freq=self.orig_freq,
-            new_freq=self.new_freq,
-            lowpass_filter_width=lowpass_filter_width,
-            rolloff=rolloff,
-            resampling_method="sinc_interp_kaiser",
-            beta=beta,
-            dtype=torch.float32,
-        )
-
-    @torch.no_grad()
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if x.numel() == 0:
-            return x.float()
-        x_f32 = x.reshape(-1).float()
-        n_in = int(x_f32.shape[0])
-        g = math.gcd(self.orig_freq, self.new_freq)
-        q = self.orig_freq // g
-        max_pad = min(64, max(0, n_in - 1))
-        pad_in = (max_pad // q) * q if (0 < q <= max_pad) else max_pad
-        target_len = max(1, int(round(n_in * self.new_freq / float(self.orig_freq))))
-        if pad_in > 0:
-            padded = F.pad(x_f32.unsqueeze(0), (pad_in, pad_in), mode="reflect").squeeze(0)
-            y = self.resampler(padded)
-            pad_out = int(round(pad_in * self.new_freq / float(self.orig_freq)))
-            end_idx = min(int(y.shape[0]), pad_out + target_len)
-            out = y[pad_out:end_idx]
-            if out.shape[0] < target_len:
-                out = F.pad(out, (0, target_len - out.shape[0]))
-            return out
-        return self.resampler(x_f32)
 
 
 class RVCr2(VoiceChangerModel):
@@ -296,9 +250,10 @@ class RVCr2(VoiceChangerModel):
         self.is_half = self.dtype != torch.float32
         self._last_block_frame = int(block_frame)
 
+        out_sr = max(1, int(self.output_sample_rate or self.input_sample_rate))
         block_frame_16k = int(block_frame / self.input_sample_rate * HUBERT_SAMPLE_RATE)
-        crossfade_frame_16k = int(crossfade_frame / self.input_sample_rate * HUBERT_SAMPLE_RATE)
-        sola_search_frame_16k = int(sola_search_frame / self.input_sample_rate * HUBERT_SAMPLE_RATE)
+        crossfade_frame_16k = int(crossfade_frame / out_sr * HUBERT_SAMPLE_RATE)
+        sola_search_frame_16k = int(sola_search_frame / out_sr * HUBERT_SAMPLE_RATE)
         extra_frame_16k = int(extra_frame / self.input_sample_rate * HUBERT_SAMPLE_RATE)
 
         lookahead_sec = max(0.0, min(0.04, float(getattr(self.settings, "lookaheadSize", 0.0))))
@@ -508,9 +463,10 @@ class RVCr2(VoiceChangerModel):
             resampler_temp = tat.Resample(
                 orig_freq=sr_in,
                 new_freq=HUBERT_SAMPLE_RATE,
-                lowpass_filter_width=16,
-                rolloff=0.94,
+                lowpass_filter_width=32,
+                rolloff=0.95,
                 resampling_method="sinc_interp_kaiser",
+                beta=10.0,
                 dtype=torch.float32,
             ).to(dev)
             audio_16k = resampler_temp(audio_t)
@@ -589,12 +545,15 @@ class RVCr2(VoiceChangerModel):
                 tmp_pitchf.zero_()
                 tmp_voicing_conf.zero_()
 
+                is_native_pipeline = isinstance(self.pipeline, Pipeline)
                 exec_kwargs = {"formant_shift": formant_shift}
                 if pitch_dist_cfg is not None:
                     exec_kwargs["pitch_dist_cfg"] = pitch_dist_cfg
-                if offline_tail_frames > 0 or isinstance(self.pipeline, Pipeline):
+                if offline_tail_frames > 0 or is_native_pipeline:
                     exec_kwargs["voicing_conf"] = tmp_voicing_conf
                     exec_kwargs["tail_frames"] = offline_tail_frames
+                if is_native_pipeline:
+                    exec_kwargs["output_sr"] = out_sr
 
                 audio_model = self.pipeline.exec(
                     self.settings.dstId,
@@ -613,7 +572,7 @@ class RVCr2(VoiceChangerModel):
                     **exec_kwargs,
                 )
 
-                if self.resampler_out is not None:
+                if not is_native_pipeline and self.resampler_out is not None:
                     chunk_out = self.resampler_out(audio_model.float())
                 else:
                     chunk_out = audio_model.float()
@@ -731,6 +690,9 @@ class RVCr2(VoiceChangerModel):
         )
         pitch_dist_cfg = self._pitch_dist_cfg if calibration_active else None
 
+        is_native_pipeline = isinstance(self.pipeline, Pipeline)
+        exec_extra = {"output_sr": self.output_sample_rate} if is_native_pipeline else {}
+
         audio_model = self.pipeline.exec(
             self.settings.dstId,
             self.convert_buffer,
@@ -753,19 +715,25 @@ class RVCr2(VoiceChangerModel):
             voicing_conf=self.voicing_conf_buffer,
             voicing_conf_scratch=self._voicing_conf_scratch,
             tail_frames=tail_frames,
+            **exec_extra,
         )
 
         # Speech-weighted sub-block RMS envelope mixing & silence-tail hallucination suppression
         rms_mix_rate = float(getattr(self.settings, "rmsMixRate", 0.40))
+        rms_model_sr = (
+            int(self.output_sample_rate or self.slotInfo.samplingRate or 40000)
+            if is_native_pipeline
+            else int(self.slotInfo.samplingRate or 40000)
+        )
         audio_model, self._rms_gain_ema_t = apply_speech_rms_envelope(
             rms_ref_16k,
             audio_model,
-            model_sr=int(self.slotInfo.samplingRate or 40000),
+            model_sr=rms_model_sr,
             rms_mix_rate=rms_mix_rate,
             prev_gain=self._rms_gain_ema_t,
         )
 
-        audio_out = self.resampler_out(audio_model)
+        audio_out = audio_model if is_native_pipeline else self.resampler_out(audio_model)
 
         # Exact length alignment via trim/pad (avoids linear-interpolation aliasing)
         expected_len = int(round(self.return_length * (WINDOW_SIZE / HUBERT_SAMPLE_RATE) * self.output_sample_rate))

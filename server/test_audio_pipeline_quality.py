@@ -3907,6 +3907,154 @@ class TestAudioPipelineQuality(unittest.TestCase):
             self.assertTrue(torch.allclose(res_l9, torch.full((1, 8), 9.0)))
             self.assertTrue(torch.allclose(res_l12, torch.full((1, 8), 12.0)))
 
+    def test_causal_polyphase_resampler_antialiasing_and_passband(self):
+        resampler = CausalPolyphaseResampler(48000, 16000)
+        t = torch.arange(48000, dtype=torch.float32) / 48000.0
+        # 6 kHz passband tone should remain flat (< 0.2 dB attenuation)
+        pass_in = torch.sin(2.0 * math.pi * 6000.0 * t)
+        pass_out = resampler(pass_in)
+        pass_mid = pass_out[len(pass_out) // 4 : 3 * len(pass_out) // 4]
+        pass_db = 20.0 * math.log10(float(torch.sqrt(torch.mean(pass_mid ** 2))) / math.sqrt(0.5) + 1e-12)
+        self.assertGreater(pass_db, -0.2)
+
+        # 8 kHz Nyquist stopband tone should be attenuated by >= 55 dB
+        resampler.reset()
+        stop_in = torch.sin(2.0 * math.pi * 8000.0 * t)
+        stop_out = resampler(stop_in)
+        stop_mid = stop_out[len(stop_out) // 4 : 3 * len(stop_out) // 4]
+        stop_db = 20.0 * math.log10(float(torch.sqrt(torch.mean(stop_mid ** 2))) / math.sqrt(0.5) + 1e-12)
+        self.assertLessEqual(stop_db, -55.0)
+
+    def test_reflect_kaiser_resampler_hf_and_44100_phase(self):
+        from voice_changer.common.AudioDSP import ReflectKaiserResampler
+
+        # 40k -> 48k: 18 kHz passband within 0.5 dB, 21 kHz image (from 19 kHz) <= -60 dB
+        r_48 = ReflectKaiserResampler(40000, 48000)
+        t40 = torch.arange(40000, dtype=torch.float32) / 40000.0
+        y18 = r_48(torch.sin(2.0 * math.pi * 18000.0 * t40))[8000:40000].numpy()
+        rms18_db = 20.0 * math.log10(float(np.sqrt(np.mean(y18 ** 2))) / math.sqrt(0.5) + 1e-12)
+        self.assertGreater(rms18_db, -0.5)
+
+        y19 = r_48(torch.sin(2.0 * math.pi * 19000.0 * t40))[8000:40000].numpy()
+        spec = np.abs(np.fft.rfft(y19 * np.hanning(len(y19))))
+        freqs = np.fft.rfftfreq(len(y19), d=1.0 / 48000.0)
+        sig_db = 20.0 * math.log10(float(spec[np.argmin(np.abs(freqs - 19000.0))]) / (len(y19) / 4.0) + 1e-12)
+        img_db = 20.0 * math.log10(float(spec[np.argmin(np.abs(freqs - 21000.0))]) / (len(y19) / 4.0) + 1e-12)
+        self.assertLessEqual(img_db - sig_db, -60.0)
+
+        # 40k -> 44.1k (q=400, p=441): zero fractional phase offset & flat chunk edges
+        r_44 = ReflectKaiserResampler(40000, 44100)
+        n_in = 1600
+        t_in = torch.arange(n_in, dtype=torch.float32) / 40000.0
+        sig_40 = 0.5 * torch.sin(2.0 * math.pi * 440.0 * t_in)
+        out_44 = r_44(sig_40).numpy()
+        self.assertEqual(len(out_44), 1764)
+        t_ref = np.arange(1764, dtype=np.float32) / 44100.0
+        ref_44 = 0.5 * np.sin(2.0 * math.pi * 440.0 * t_ref)
+        self.assertLess(float(np.max(np.abs(out_44 - ref_44))), 0.01)
+
+    def test_pipeline_exec_merged_formant_and_output_resampling(self):
+        class DummyEmbedder:
+            def extract_features(self, feats, embOutputLayer=9, useFinalProj=True):
+                n_frames = feats.shape[1] // 320
+                return torch.zeros((1, n_frames, 768), dtype=feats.dtype, device=feats.device)
+
+        class DummyPitchExtractor:
+            def extract(self, audio, sr, window):
+                n_frames = audio.shape[0] // window + 1
+                return torch.full((n_frames,), 200.0, dtype=torch.float32, device=audio.device)
+
+        class DummyInferencer:
+            is_refinegan = False
+
+            def infer(self, feats, p_len, pitch, pitchf, sid, skip_head, return_length, formant_length):
+                return torch.full((formant_length * 400,), 0.4, dtype=torch.float32, device=feats.device)
+
+        pipe = Pipeline(
+            embedder=DummyEmbedder(),
+            inferencer=DummyInferencer(),
+            pitchExtractor=DummyPitchExtractor(),
+            index=None,
+            index_reconstruct=None,
+            use_f0=True,
+            model_sr=40000,
+            embChannels=768,
+        )
+        audio_16k = torch.zeros(30 * 160, dtype=torch.float32)
+        try:
+            out = pipe.exec(
+                sid=0,
+                audio=audio_16k,
+                pitch=None,
+                pitchf=None,
+                f0_up_key=0.0,
+                index_rate=0.0,
+                audio_feats_len=30,
+                silence_front=0,
+                embOutputLayer=9,
+                useFinalProj=True,
+                skip_head=10,
+                return_length=20,
+                protect=0.33,
+                formant_shift=3.0,
+                output_sr=48000,
+            )
+            self.assertEqual(out.shape[0], 20 * 480)
+            self.assertEqual(len(pipe._formant_resamplers), 1)
+            # Edges should be flat around 0.4 without zero-padding droop
+            self.assertAlmostEqual(float(out[:8].mean().item()), 0.4, delta=0.01)
+            self.assertAlmostEqual(float(out[-8:].mean().item()), 0.4, delta=0.01)
+        finally:
+            pipe._executor.shutdown(wait=True)
+
+    def test_numpy_causal_polyphase_resampler_44100_48000_stopband(self):
+        from voice_changer.common.ServerAEC import NumpyCausalPolyphaseResampler
+
+        r_dn = NumpyCausalPolyphaseResampler(48000, 44100)
+        t48 = np.arange(48000, dtype=np.float32) / 48000.0
+        # 22.05 kHz Nyquist stopband attenuation >= 50 dB
+        stop_in = np.sin(2.0 * np.pi * 22050.0 * t48).astype(np.float32)
+        stop_out = r_dn.process(stop_in)
+        stop_mid = stop_out[len(stop_out) // 4 : 3 * len(stop_out) // 4]
+        stop_db = 20.0 * math.log10(float(np.sqrt(np.mean(stop_mid ** 2))) / math.sqrt(0.5) + 1e-12)
+        self.assertLessEqual(stop_db, -50.0)
+
+    def test_voice_changer_v2_cross_sample_rate_sola_length(self):
+        settings = VoiceChangerSettings()
+        settings.inputSampleRate = 44100
+        settings.outputSampleRate = 48000
+        settings.serverReadChunkSize = 96
+        settings.extraConvertSize = 0.25
+        settings.crossFadeOverlapSize = 0.04
+
+        vc = VoiceChangerV2(settings)
+        expected_out_block = int(round(vc.block_frame * 48000 / 44100.0))
+        expected_crossfade = int(0.04 * 48000)
+        self.assertEqual(vc.crossfade_frame, expected_crossfade)
+
+        class StubModel:
+            voiceChangerType = "RVC"
+            def inference(self, audio_in):
+                total_len = expected_out_block + vc.crossfade_frame + vc.sola_search_frame
+                t = torch.arange(total_len, dtype=torch.float32) / 48000.0
+                return 0.25 * torch.sin(2.0 * math.pi * 220.0 * t), 0.1
+            def realloc(self, *args, **kwargs):
+                pass
+            def set_sampling_rate(self, *args, **kwargs):
+                pass
+            def update_settings(self, *args, **kwargs):
+                pass
+            def get_processing_sampling_rate(self):
+                return 40000
+
+        vc.vcmodel = StubModel()
+        in_chunk = np.zeros(vc.block_frame, dtype=np.float32)
+        out1, _ = vc.process_audio(in_chunk)
+        out2, _ = vc.process_audio(in_chunk)
+        self.assertEqual(len(out1), expected_out_block)
+        self.assertEqual(len(out2), expected_out_block)
+        self.assertGreater(float(np.max(np.abs(out2))), 0.1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

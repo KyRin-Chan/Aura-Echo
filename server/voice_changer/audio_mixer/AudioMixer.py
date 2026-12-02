@@ -48,7 +48,15 @@ class AudioMixer:
     def _resample_to(self, wav: torch.Tensor, sr: int, target_sr: int) -> torch.Tensor:
         if sr == target_sr:
             return wav
-        resampler = tat.Resample(orig_freq=sr, new_freq=target_sr, dtype=torch.float32)
+        resampler = tat.Resample(
+            orig_freq=sr,
+            new_freq=target_sr,
+            lowpass_filter_width=32,
+            rolloff=0.96,
+            resampling_method="sinc_interp_kaiser",
+            beta=10.0,
+            dtype=torch.float32,
+        )
         return resampler(wav.unsqueeze(0)).squeeze(0)
 
     def _load_track(self, t: BackgroundTrack, output_sr: int) -> None:

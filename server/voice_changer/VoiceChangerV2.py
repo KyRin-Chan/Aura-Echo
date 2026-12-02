@@ -23,9 +23,9 @@ class VoiceChangerV2:
         self.settings = settings
 
         self.block_frame = self._compute_block_frame()
-        self.crossfade_frame = int(self.settings.crossFadeOverlapSize * self.settings.inputSampleRate)
+        self.crossfade_frame = int(self.settings.crossFadeOverlapSize * self.settings.outputSampleRate)
         self.extra_frame = int(self.settings.extraConvertSize * self.settings.inputSampleRate)
-        self.sola_search_frame = max(1, int(round(0.016 * self.settings.inputSampleRate)))
+        self.sola_search_frame = max(1, int(round(0.016 * self.settings.outputSampleRate)))
 
         self.vcmodel: VoiceChangerModel | None = None
         self.device_manager = DeviceManager.get_instance()
@@ -64,6 +64,13 @@ class VoiceChangerV2:
             int(round((self.settings.serverReadChunkSize * 128 / 48000.0) * self.settings.inputSampleRate)),
         )
 
+    def _compute_out_block_size(self, in_block_size: int) -> int:
+        in_sr = int(self.settings.inputSampleRate)
+        out_sr = int(self.settings.outputSampleRate)
+        if in_sr == out_sr or in_sr <= 0:
+            return int(in_block_size)
+        return max(1, int(round(in_block_size * out_sr / float(in_sr))))
+
     def set_audio_mixer(self, mixer):
         self.audio_mixer = mixer
 
@@ -87,11 +94,12 @@ class VoiceChangerV2:
             cor_den = torch.sqrt(F.conv1d(conv_input ** 2, self.sola_ones) + 1e-8)
             _ = torch.argmax(cor_nom[0, 0] / cor_den[0, 0])
 
-        needed_out = self.block_frame + self.crossfade_frame
+        out_block_frame = self._compute_out_block_size(self.block_frame)
+        needed_out = out_block_frame + self.crossfade_frame
         if audio.shape[0] < needed_out:
-            mixed = F.pad(audio, (0, needed_out - audio.shape[0]))[: self.block_frame]
+            mixed = F.pad(audio, (0, needed_out - audio.shape[0]))[: out_block_frame]
         else:
-            mixed = audio[: self.block_frame]
+            mixed = audio[: out_block_frame]
         if self.vcmodel is not None and hasattr(self.vcmodel, "formant_filter") and self.vcmodel.formant_filter is not None:
             _ = self.vcmodel.formant_filter.apply_post(mixed)
 
@@ -156,8 +164,8 @@ class VoiceChangerV2:
 
         self.block_frame = self._compute_block_frame()
         self.extra_frame = int(self.settings.extraConvertSize * self.settings.inputSampleRate)
-        self.crossfade_frame = int(self.settings.crossFadeOverlapSize * self.settings.inputSampleRate)
-        self.sola_search_frame = max(1, int(round(0.016 * self.settings.inputSampleRate)))
+        self.crossfade_frame = int(self.settings.crossFadeOverlapSize * self.settings.outputSampleRate)
+        self.sola_search_frame = max(1, int(round(0.016 * self.settings.outputSampleRate)))
         self._generate_strength()
         self._agc.reset()
         self._peak_limiter.reset()
@@ -173,6 +181,8 @@ class VoiceChangerV2:
         if self.settings.recordIO:
             self.io_recorder.open(self.settings.inputSampleRate, self.settings.outputSampleRate)
 
+        self.crossfade_frame = int(self.settings.crossFadeOverlapSize * self.settings.outputSampleRate)
+        self.sola_search_frame = max(1, int(round(0.016 * self.settings.outputSampleRate)))
         self._generate_strength()
         self._agc.reset()
         self._peak_limiter.reset()
@@ -181,6 +191,7 @@ class VoiceChangerV2:
         self._pt_resampler = None
         if self.vcmodel is not None:
             self.vcmodel.set_sampling_rate(self.settings.inputSampleRate, self.settings.outputSampleRate)
+            self.vcmodel.realloc(self.block_frame, self.extra_frame, self.crossfade_frame, self.sola_search_frame)
 
     def get_info(self):
         if self.vcmodel is not None:
@@ -199,7 +210,7 @@ class VoiceChangerV2:
         elif key == 'extraConvertSize':
             self.extra_frame = int(val * self.settings.inputSampleRate)
         elif key == 'crossFadeOverlapSize':
-            self.crossfade_frame = int(val * self.settings.inputSampleRate)
+            self.crossfade_frame = int(val * self.settings.outputSampleRate)
             self._generate_strength()
         elif key == 'recordIO':
             enable = int(val)
@@ -435,10 +446,11 @@ class VoiceChangerV2:
             )
 
         audio, vol = self.vcmodel.inference(audio_in)
+        out_block_size = self._compute_out_block_size(block_size)
 
         if audio is None:
-            mixed_np = self._flush_silence_sola_np(block_size)
-            mixed_np = self._apply_post_cpu_chain(mixed_np, block_size)
+            mixed_np = self._flush_silence_sola_np(out_block_size)
+            mixed_np = self._apply_post_cpu_chain(mixed_np, out_block_size)
             return mixed_np, vol
 
         # Single-sync SOLA alignment
@@ -463,7 +475,7 @@ class VoiceChangerV2:
             sola_offset = 0 if is_cold_start else int(best_offset_val)
 
         audio = audio[sola_offset:]
-        needed = block_size + self.crossfade_frame
+        needed = out_block_size + self.crossfade_frame
         if audio.shape[0] < needed:
             audio = F.pad(audio, (0, needed - audio.shape[0]))
 
@@ -489,10 +501,10 @@ class VoiceChangerV2:
             audio[: self.crossfade_frame] *= win_in
             audio[: self.crossfade_frame] += self.sola_buffer * win_out
 
-        self.sola_buffer[:] = audio[block_size : block_size + self.crossfade_frame]
+        self.sola_buffer[:] = audio[out_block_size : out_block_size + self.crossfade_frame]
         self._was_voiced = True
 
-        mixed = audio[: block_size]
+        mixed = audio[: out_block_size]
 
         # Post-filter (minimum-phase formant filter) on SOLA-stitched continuous stream
         if hasattr(self.vcmodel, "formant_filter") and self.vcmodel.formant_filter is not None:
@@ -500,7 +512,7 @@ class VoiceChangerV2:
 
         # Single GPU->CPU transfer for the entire pipeline
         mixed_np = mixed.detach().cpu().numpy().astype(np.float32, copy=False)
-        mixed_np = self._apply_post_cpu_chain(mixed_np, block_size)
+        mixed_np = self._apply_post_cpu_chain(mixed_np, out_block_size)
         return mixed_np, vol
 
     def skip_audio(self, audio_in: AudioInOutFloat) -> tuple[AudioInOutFloat, float]:
@@ -514,8 +526,9 @@ class VoiceChangerV2:
         if hasattr(self.vcmodel, "feed_context"):
             self.vcmodel.feed_context(audio_in)
 
-        mixed_np = self._flush_silence_sola_np(block_size)
-        mixed_np = self._apply_post_cpu_chain(mixed_np, block_size)
+        out_block_size = self._compute_out_block_size(block_size)
+        mixed_np = self._flush_silence_sola_np(out_block_size)
+        mixed_np = self._apply_post_cpu_chain(mixed_np, out_block_size)
         vol = float(np.sqrt(np.mean(np.square(audio_in, dtype=np.float32)))) if audio_in.size > 0 else 0.0
         return mixed_np, vol
 

@@ -340,12 +340,23 @@ class VoiceChangerWorkletProcessor extends AudioWorkletProcessor {
             const lastValid = avail - 1;
             for (let i = 0; i < blockFrames; i++) {
                 const idx0 = Math.floor(pos);
-                const frac = pos - idx0;
+                const f = pos - idx0;
+                const cm1 = idx0 > 0 ? idx0 - 1 : 0;
                 const c0 = idx0 < lastValid ? idx0 : lastValid;
                 const c1 = idx0 + 1 < lastValid ? idx0 + 1 : lastValid;
+                const c2 = idx0 + 2 < lastValid ? idx0 + 2 : lastValid;
+                const sm1 = this.ringBuffer[(baseIdx + cm1) % RING_BUFFER_SIZE];
                 const s0 = this.ringBuffer[(baseIdx + c0) % RING_BUFFER_SIZE];
                 const s1 = this.ringBuffer[(baseIdx + c1) % RING_BUFFER_SIZE];
-                let s = s0 + (s1 - s0) * frac;
+                const s2 = this.ringBuffer[(baseIdx + c2) % RING_BUFFER_SIZE];
+                const f2 = f * f;
+                const f3 = f2 * f;
+                let s =
+                    0.5 *
+                    (2.0 * s0 +
+                        (-sm1 + s1) * f +
+                        (2.0 * sm1 - 5.0 * s0 + 4.0 * s1 - s2) * f2 +
+                        (-sm1 + 3.0 * s0 - 3.0 * s1 + s2) * f3);
                 if (fadeIn) {
                     s *= (i + 1) / blockFrames;
                 }

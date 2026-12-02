@@ -9,6 +9,7 @@ from scipy import signal as scipy_signal
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torchaudio import transforms as tat
 
 
 class CausalPolyphaseResampler(nn.Module):
@@ -26,8 +27,8 @@ class CausalPolyphaseResampler(nn.Module):
         self,
         orig_freq: int,
         new_freq: int,
-        lowpass_filter_width: int = 8,
-        rolloff: float = 0.945,
+        lowpass_filter_width: int = 24,
+        rolloff: float = 0.935,
         beta: float = 10.0,
     ):
         super().__init__()
@@ -134,6 +135,80 @@ class CausalPolyphaseResampler(nn.Module):
 
         self._next_pos_num = self._next_pos_num + m * self.q - total_num
         self.history = buf[-hist_len:].detach().clone()
+        return out
+
+
+class ReflectKaiserResampler(nn.Module):
+    """High-stopband Kaiser-sinc resampler with symmetric reflection padding to prevent chunk-edge ringing."""
+
+    def __init__(
+        self,
+        orig_freq: int,
+        new_freq: int,
+        lowpass_filter_width: int = 32,
+        rolloff: float = 0.96,
+        beta: float = 10.0,
+    ):
+        super().__init__()
+        self.orig_freq = max(1, int(orig_freq))
+        self.new_freq = max(1, int(new_freq))
+        g = math.gcd(self.orig_freq, self.new_freq)
+        self.q = self.orig_freq // g
+        self.p = self.new_freq // g
+        self.is_bypass = self.p == self.q
+
+        if self.is_bypass:
+            self._kernel_half = 0
+            self.resampler = None
+        else:
+            base_freq = min(self.p, self.q) * float(rolloff)
+            self._kernel_half = max(1, math.ceil(lowpass_filter_width * self.q / base_freq))
+            self.resampler = tat.Resample(
+                orig_freq=self.q,
+                new_freq=self.p,
+                lowpass_filter_width=lowpass_filter_width,
+                rolloff=rolloff,
+                resampling_method="sinc_interp_kaiser",
+                beta=beta,
+                dtype=torch.float32,
+            )
+
+    @torch.no_grad()
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.numel() == 0:
+            return x.reshape(-1).float()
+        x_f32 = x.reshape(-1).float()
+        if self.is_bypass or self.resampler is None:
+            return x_f32
+
+        n_in = int(x_f32.shape[0])
+        target_len = max(1, int(round(n_in * self.p / float(self.q))))
+        desired_pad = max(64, 2 * self._kernel_half)
+        max_pad = min(desired_pad, max(0, n_in - 1))
+
+        if 0 < self.q <= max_pad:
+            pad_in = (max_pad // self.q) * self.q
+            pad_out = (pad_in // self.q) * self.p
+        elif 0 < self.q <= min(512, n_in - 1):
+            pad_in = self.q
+            pad_out = self.p
+        else:
+            pad_in = max_pad
+            pad_out = int(round(pad_in * self.p / float(self.q)))
+
+        if pad_in > 0:
+            padded = F.pad(x_f32.unsqueeze(0), (pad_in, pad_in), mode="reflect").squeeze(0)
+            y = self.resampler(padded)
+            end_idx = min(int(y.shape[0]), pad_out + target_len)
+            out = y[pad_out:end_idx]
+            if out.shape[0] < target_len:
+                out = F.pad(out, (0, target_len - out.shape[0]))
+            return out
+        out = self.resampler(x_f32)
+        if out.shape[0] > target_len:
+            out = out[:target_len]
+        elif out.shape[0] < target_len:
+            out = F.pad(out, (0, target_len - out.shape[0]))
         return out
 
 

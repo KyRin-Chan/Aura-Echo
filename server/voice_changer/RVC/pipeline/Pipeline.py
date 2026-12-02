@@ -8,11 +8,10 @@ from faiss import IndexIVFFlat
 import faiss.contrib.torch_utils
 import torch
 import torch.nn.functional as F
-from torchaudio import transforms as tat
 
 from const import F0_MEL_MIN, F0_MEL_MAX, HUBERT_SAMPLE_RATE, WINDOW_SIZE
 from voice_changer.audio_effects.AudioEffectsManager import AudioEffectsManager
-from voice_changer.common.AudioDSP import map_f0_distribution
+from voice_changer.common.AudioDSP import ReflectKaiserResampler, map_f0_distribution
 from voice_changer.common.TorchUtils import circular_write
 from voice_changer.common.deviceManager.DeviceManager import DeviceManager
 from voice_changer.embedder.Embedder import Embedder
@@ -124,7 +123,7 @@ class Pipeline:
         self._cached_plen_tensor: Optional[torch.Tensor] = None
         self._cached_sid_val: Optional[int] = None
         self._cached_sid_tensor: Optional[torch.Tensor] = None
-        self._formant_resamplers: dict[tuple[int, int], tat.Resample] = {}
+        self._formant_resamplers: dict[tuple[int, int], ReflectKaiserResampler] = {}
 
     def __del__(self):
         executor = getattr(self, "_executor", None)
@@ -537,6 +536,7 @@ class Pipeline:
         voicing_conf: Optional[torch.Tensor] = None,
         voicing_conf_scratch: Optional[torch.Tensor] = None,
         tail_frames: int = 0,
+        output_sr: Optional[int] = None,
     ) -> torch.Tensor:
         with Timer2("Pipeline-Exec", False) as t:
             assert audio.dim() == 1, audio.dim()
@@ -688,22 +688,29 @@ class Pipeline:
             ).float()
             t.record("infer")
 
-            if scaled_window != self.model_window and return_length > 0 and out_audio.numel() > 0:
-                resampler_key = (scaled_window, self.model_window)
+            target_sr = int(output_sr) if (output_sr is not None and int(output_sr) > 0) else int(self.model_sr)
+            orig_num = int(scaled_window) * int(self.model_sr)
+            new_num = int(self.model_window) * int(target_sr)
+            g = math.gcd(orig_num, new_num)
+            orig_r, new_r = orig_num // g, new_num // g
+
+            if orig_r != new_r and return_length > 0 and out_audio.numel() > 0:
+                resampler_key = (orig_r, new_r)
                 resampler = self._formant_resamplers.get(resampler_key)
                 if resampler is None:
-                    resampler = tat.Resample(
-                        orig_freq=scaled_window,
-                        new_freq=self.model_window,
-                        lowpass_filter_width=16,
-                        rolloff=0.94,
-                        resampling_method="sinc_interp_kaiser",
-                        dtype=torch.float32,
+                    if len(self._formant_resamplers) >= 32:
+                        self._formant_resamplers.clear()
+                    resampler = ReflectKaiserResampler(
+                        orig_freq=orig_r,
+                        new_freq=new_r,
                     ).to(self.device)
                     self._formant_resamplers[resampler_key] = resampler
-                slice_len = min(out_audio.shape[-1], return_length * scaled_window)
-                out_audio = resampler(out_audio[:slice_len])
-                target_len = return_length * self.model_window
+                if scaled_window != self.model_window:
+                    slice_len = min(out_audio.shape[-1], return_length * scaled_window)
+                    out_audio = resampler(out_audio[:slice_len])
+                else:
+                    out_audio = resampler(out_audio)
+                target_len = max(1, int(round(return_length * (self.model_window / float(self.model_sr)) * target_sr)))
                 if out_audio.shape[-1] > target_len:
                     out_audio = out_audio[:target_len]
                 elif out_audio.shape[-1] < target_len:
