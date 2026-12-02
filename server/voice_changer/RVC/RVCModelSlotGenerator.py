@@ -182,6 +182,12 @@ class RVCModelSlotGenerator(ModelSlotGenerator):
         
         return slotInfo
 
+    @staticmethod
+    def _normalize_author(value) -> str:
+        if value is None:
+            return ""
+        return str(value).strip()
+
     @classmethod
     def _setInfoByPytorch(cls, modelPath: str, slot: RVCModelSlot):
         is_legacy_sf = False
@@ -206,6 +212,9 @@ class RVCModelSlotGenerator(ModelSlotGenerator):
             state_dict = cpt.get("weight", cpt.get("model", {})) if isinstance(cpt, dict) else None
             slot.vocoder = resolve_vocoder_type(raw_vocoder, state_dict)
         logger.info(f"Model checkpoint vocoder detected: '{raw_vocoder}' -> set slot.vocoder to '{slot.vocoder}'")
+
+        raw_author = cpt.get("author", "") if isinstance(cpt, dict) else ""
+        slot.author = cls._normalize_author(raw_author)
 
         slot = RVCModelSlot(**asdict(slot))
         slot.f0 = True if cpt["f0"] == 1 else False
@@ -266,9 +275,22 @@ class RVCModelSlotGenerator(ModelSlotGenerator):
         so.log_severity_level = 3
         tmp_onnx_session = onnxruntime.InferenceSession(modelPath, sess_options=so, providers=["CPUExecutionProvider"])
         modelmeta = tmp_onnx_session.get_modelmeta()
+        custom_meta = modelmeta.custom_metadata_map or {}
+        slot = RVCModelSlot(**asdict(slot))
+
+        raw_model_info = custom_meta.get("model_info")
+        if raw_model_info:
+            try:
+                model_info = json.loads(raw_model_info)
+                if isinstance(model_info, dict):
+                    slot.author = cls._normalize_author(model_info.get("author", ""))
+            except Exception as e:
+                logger.warning(f"Failed to parse ONNX model_info metadata: {e}")
+
         try:
-            slot = RVCModelSlot(**asdict(slot))
-            metadata = json.loads(modelmeta.custom_metadata_map["metadata"])
+            metadata = json.loads(custom_meta["metadata"])
+            if not slot.author and isinstance(metadata, dict):
+                slot.author = cls._normalize_author(metadata.get("author", ""))
 
             # slot.modelType = metadata["modelType"]
             slot.embChannels = metadata["embChannels"]

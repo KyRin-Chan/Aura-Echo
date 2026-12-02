@@ -1,6 +1,6 @@
 import { RVCModelSlot } from "@dannadori/voice-changer-client-js";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
-import { faPen } from "@fortawesome/free-solid-svg-icons";
+import { faCopyright, faPen } from "@fortawesome/free-solid-svg-icons";
 import { useState } from "react";
 import EditModelModal from "../LeftSideBar/Modals/EditModelModal";
 import { t } from '../../locales';
@@ -23,6 +23,7 @@ function ModelInfo({ model, icon }: ModelInfoProps) {
   const modelTypeDisplay = isONNX
     ? model?.modelTypeOnnx || model?.modelType
     : model?.modelType;
+  const authorDisplay = (model?.author || "").trim();
 
   // ---------------- Render ----------------
 
@@ -45,16 +46,27 @@ function ModelInfo({ model, icon }: ModelInfoProps) {
                 alt={model.name}
                 className="w-28 h-28 rounded-full object-cover shadow-elevation-2 mb-3 mr-4 flex-shrink-0 border-4 border-outline-variant"
               />
-              <div className="flex-grow text-left">
-                <div className="flex items-center mb-1">
-                  <h3 className="text-xl font-bold break-words mr-2 text-on-surface">{model.name}</h3>
-                  <button
-                    onClick={() => setShowEdit(true)}
-                    className="p-1.5 rounded-full focus:outline-none focus:ring-2 focus:ring-primary text-primary hover:bg-primary/10 transition-all"
-                    title={t('editModelTooltip')}
-                  >
-                    <FontAwesomeIcon icon={faPen} className="h-4 w-4" />
-                  </button>
+              <div className="flex-grow min-w-0 text-left">
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <div className="flex items-center min-w-0">
+                    <h3 className="text-xl font-bold break-words mr-2 text-on-surface">{model.name}</h3>
+                    <button
+                      onClick={() => setShowEdit(true)}
+                      className="p-1.5 rounded-full focus:outline-none focus:ring-2 focus:ring-primary text-primary hover:bg-primary/10 transition-all flex-shrink-0"
+                      title={t('editModelTooltip')}
+                    >
+                      <FontAwesomeIcon icon={faPen} className="h-4 w-4" />
+                    </button>
+                  </div>
+                  {authorDisplay && (
+                    <span
+                      className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-primary/10 text-primary border border-primary/25 max-w-[160px] flex-shrink-0"
+                      title={`${t('authorLabel')}: ${authorDisplay}`}
+                    >
+                      <FontAwesomeIcon icon={faCopyright} className="h-3 w-3 flex-shrink-0" />
+                      <span className="truncate">{authorDisplay}</span>
+                    </span>
+                  )}
                 </div>
                 <div className="space-y-1">
                   <div className="text-xs text-on-surface-variant">

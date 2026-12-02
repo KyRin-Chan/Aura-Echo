@@ -361,6 +361,7 @@ export type RVCModelSlot = ModelSlot & {
     embedder: string;
     version: string;
     vocoder?: string;
+    author?: string;
     embChannels: number;
     f0: boolean;
     samplingRate: number;

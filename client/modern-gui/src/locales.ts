@@ -138,6 +138,7 @@ export const locales = {
         f0DetectorLabel: "Pitch Extraction Algorithm",
         noPitchExtractors: "No downloaded pitch extractors available",
         vocoderLabel: "Vocoder",
+        authorLabel: "Author",
 
         // New Voice Analyzer & General Translations
         selectModelFirst: "Select a voice model first",
@@ -606,6 +607,7 @@ export const locales = {
         f0DetectorLabel: "音高提取算法",
         noPitchExtractors: "无已下载的音高提取算法可用",
         vocoderLabel: "声码器",
+        authorLabel: "作者",
 
         // New Voice Analyzer & General Translations
         selectModelFirst: "请先选择声线模型",
@@ -1074,6 +1076,7 @@ export const locales = {
         f0DetectorLabel: "ピッチ抽出アルゴリズム",
         noPitchExtractors: "ダウンロード済みのピッチ抽出アルゴリズムがありません",
         vocoderLabel: "ボコーダー",
+        authorLabel: "作者",
 
         // New Voice Analyzer & General Translations
         selectModelFirst: "最初にボイスモデルを選択してください",

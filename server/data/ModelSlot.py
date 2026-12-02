@@ -17,6 +17,7 @@ class ModelSlot:
     name: str = ""
     description: str = ""
     credit: str = ""
+    author: str = ""
     termsOfUseUrl: str = ""
     iconFile: str = ""
     speakers: dict = field(default_factory=lambda: {})

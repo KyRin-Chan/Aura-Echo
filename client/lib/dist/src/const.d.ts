@@ -23,9 +23,15 @@ export declare const F0Detector: {
     readonly crepe_tiny_onnx: "crepe_tiny_onnx";
     readonly rmvpe: "rmvpe";
     readonly rmvpe_onnx: "rmvpe_onnx";
+    readonly hpa_rmvpe: "hpa_rmvpe";
+    readonly hpa_rmvpe_onnx: "hpa_rmvpe_onnx";
+    readonly djcm: "djcm";
+    readonly djcm_onnx: "djcm_onnx";
+    readonly swiftf0_onnx: "swiftf0_onnx";
     readonly fcpe: "fcpe";
     readonly fcpe_onnx: "fcpe_onnx";
     readonly rmvpe_fcpe: "rmvpe_fcpe";
+    readonly hpa_rmvpe_fcpe: "hpa_rmvpe_fcpe";
 };
 export type F0Detector = (typeof F0Detector)[keyof typeof F0Detector];
 export declare const DiffMethod: {
@@ -150,8 +156,6 @@ export declare const ServerSettingKey: {
     readonly formantProfileFormantShift: "formantProfileFormantShift";
     readonly embedders: "embedders";
     readonly pitchExtractors: "pitchExtractors";
-    readonly vocoders: "vocoders";
-    readonly vocoderType: "vocoderType";
 };
 export type ServerSettingKey = (typeof ServerSettingKey)[keyof typeof ServerSettingKey];
 export type BackgroundTrackMode = 'loop' | 'random';
@@ -235,8 +239,6 @@ export type VoiceChangerServerSetting = {
     formantProfileFormantShift: number;
     embedders: ModelInfoDict;
     pitchExtractors: ModelInfoDict;
-    vocoders: ModelInfoDict;
-    vocoderType: string;
 };
 export interface ModelInfo {
     name: string;
@@ -269,7 +271,6 @@ export interface TensorRTStatus {
 }
 export declare const embedders: ModelInfoDict;
 export declare const pitchExtractors: ModelInfoDict;
-export declare const vocoders: ModelInfoDict;
 type ModelSlot = {
     slotIndex: number;
     voiceChangerType: VoiceChangerType;
@@ -296,6 +297,7 @@ export type RVCModelSlot = ModelSlot & {
     embedder: string;
     version: string;
     vocoder?: string;
+    author?: string;
     embChannels: number;
     f0: boolean;
     samplingRate: number;

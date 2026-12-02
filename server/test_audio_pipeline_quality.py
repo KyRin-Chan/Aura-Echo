@@ -4055,6 +4055,138 @@ class TestAudioPipelineQuality(unittest.TestCase):
         self.assertEqual(len(out2), expected_out_block)
         self.assertGreater(float(np.max(np.abs(out2))), 0.1)
 
+    def test_model_author_metadata_extraction_and_persistence(self):
+        import json
+        import tempfile
+        from types import SimpleNamespace
+        from data.ModelSlot import loadSlotInfo, saveSlotInfo
+        from voice_changer.RVC.RVCModelSlotGenerator import RVCModelSlotGenerator
+        from voice_changer.utils.LoadModelParams import LoadModelParamFile, LoadModelParams
+
+        config = [
+            1025, 32, 192, 64, 128, 2, 2, 3, 0.0,
+            "1", [3, 7, 11], [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
+            [10, 10, 2, 2], 512, [16, 16, 4, 4], 109, 256, 40000,
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            slot_dir = Path(tmpdir) / "0"
+            slot_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1. .pth with author -> converted to .safetensors and preserved
+            pth_with_author = slot_dir / "with_author.pth"
+            torch.save(
+                {
+                    "config": config,
+                    "f0": 1,
+                    "version": "v2",
+                    "author": "  Alice  ",
+                    "weight": {"emb_g.weight": torch.zeros(109, 256)},
+                },
+                str(pth_with_author),
+            )
+            props = LoadModelParams(
+                voiceChangerType="RVC",
+                slot=0,
+                files=[LoadModelParamFile(name="with_author.pth", kind="rvcModel", dir="")],
+                params={},
+            )
+            with patch(
+                "voice_changer.RVC.RVCModelSlotGenerator.get_settings",
+                return_value=SimpleNamespace(model_dir=tmpdir),
+            ):
+                slot_pth = RVCModelSlotGenerator.load_model(props)
+                self.assertEqual(slot_pth.author, "Alice")
+                self.assertEqual(slot_pth.modelFile, "with_author.safetensors")
+
+                # Reload converted .safetensors directly
+                props_sf = LoadModelParams(
+                    voiceChangerType="RVC",
+                    slot=0,
+                    files=[LoadModelParamFile(name="with_author.safetensors", kind="rvcModel", dir="")],
+                    params={},
+                )
+                slot_sf = RVCModelSlotGenerator.load_model(props_sf)
+                self.assertEqual(slot_sf.author, "Alice")
+
+            # 2. .pth without author -> ""
+            pth_no_author = slot_dir / "no_author.pth"
+            torch.save(
+                {
+                    "config": config,
+                    "f0": 1,
+                    "version": "v2",
+                    "weight": {"emb_g.weight": torch.zeros(109, 256)},
+                },
+                str(pth_no_author),
+            )
+            props_no_author = LoadModelParams(
+                voiceChangerType="RVC",
+                slot=0,
+                files=[LoadModelParamFile(name="no_author.pth", kind="rvcModel", dir="")],
+                params={},
+            )
+            with patch(
+                "voice_changer.RVC.RVCModelSlotGenerator.get_settings",
+                return_value=SimpleNamespace(model_dir=tmpdir),
+            ):
+                slot_empty = RVCModelSlotGenerator.load_model(props_no_author)
+                self.assertEqual(slot_empty.author, "")
+
+            # 3. ONNX metadata cases
+            base_onnx_meta = {
+                "embChannels": 768,
+                "embOutputLayer": 12,
+                "useFinalProj": False,
+                "f0": True,
+                "samplingRate": 40000,
+                "version": "2",
+            }
+            onnx_cases = [
+                (
+                    {
+                        "metadata": json.dumps(base_onnx_meta),
+                        "model_info": json.dumps({"author": "Bob"}),
+                    },
+                    "Bob",
+                ),
+                (
+                    {
+                        "metadata": json.dumps({**base_onnx_meta, "author": "Carol"}),
+                    },
+                    "Carol",
+                ),
+                (
+                    {
+                        "metadata": json.dumps(base_onnx_meta),
+                    },
+                    "",
+                ),
+            ]
+            dummy_onnx = slot_dir / "dummy.onnx"
+            dummy_onnx.write_bytes(b"")
+            for custom_map, expected_author in onnx_cases:
+                fake_session = SimpleNamespace(
+                    get_modelmeta=lambda m=custom_map: SimpleNamespace(custom_metadata_map=m)
+                )
+                with patch(
+                    "voice_changer.RVC.RVCModelSlotGenerator.onnxruntime.InferenceSession",
+                    return_value=fake_session,
+                ):
+                    slot_onnx = RVCModelSlotGenerator._setInfoByONNX(str(dummy_onnx), RVCModelSlot(samplingRate=40000))
+                self.assertEqual(slot_onnx.author, expected_author)
+
+            # 4. saveSlotInfo / loadSlotInfo round-trip & legacy params.json fallback
+            saveSlotInfo(tmpdir, 0, slot_pth)
+            loaded = loadSlotInfo(tmpdir, 0)
+            self.assertEqual(loaded.author, "Alice")
+
+            params_path = slot_dir / "params.json"
+            legacy_data = json.loads(params_path.read_text(encoding="utf-8"))
+            legacy_data.pop("author", None)
+            params_path.write_text(json.dumps(legacy_data), encoding="utf-8")
+            loaded_legacy = loadSlotInfo(tmpdir, 0)
+            self.assertEqual(loaded_legacy.author, "")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -32,6 +32,8 @@ def export2onnx(modelSlot: RVCModelSlot) -> str:
         "embOutputLayer": modelSlot.embOutputLayer,
         "useFinalProj": modelSlot.useFinalProj,
     }
+    if modelSlot.author and modelSlot.author.strip():
+        metadata["author"] = modelSlot.author.strip()
 
     logger.info("Exporting onnx...")
     _export2onnx(modelFile, output_path, metadata)
@@ -147,5 +149,9 @@ def _export2onnx(input_model: str, output_model_simple: str, metadata: dict):
 
     meta = onnx_model.metadata_props.add()
     meta.key = "metadata"
-    meta.value = json.dumps(metadata)
+    meta.value = json.dumps(metadata, ensure_ascii=False)
+    if metadata.get("author"):
+        model_info_meta = onnx_model.metadata_props.add()
+        model_info_meta.key = "model_info"
+        model_info_meta.value = json.dumps({"author": metadata["author"]}, ensure_ascii=False)
     onnx.save(onnx_model, output_model_simple)
