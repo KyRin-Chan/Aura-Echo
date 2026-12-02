@@ -1,5 +1,5 @@
 from typing import TypeAlias, Union
-from const import MAX_SLOT_NUM, EnumInferenceTypes, EmbedderType, VoiceChangerType
+from const import EnumInferenceTypes, EmbedderType, VoiceChangerType
 
 from dataclasses import dataclass, asdict, field
 
@@ -10,9 +10,21 @@ logger = logging.getLogger(__name__)
 
 from voice_changer.utils.ZipUtils import sanitize_filename
 
+MODEL_ORDER_FILENAME = "model_order.json"
+
+
+def _validate_model_id(model_id: str) -> str:
+    if not isinstance(model_id, str):
+        raise ValueError("modelId must be a string")
+    cleaned = model_id.strip()
+    if not cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned or cleaned in (".", ".."):
+        raise ValueError(f"Invalid modelId: {model_id!r}")
+    return cleaned
+
+
 @dataclass
 class ModelSlot:
-    slotIndex: int = -1
+    modelId: str = ""
     voiceChangerType: VoiceChangerType | None = None
     name: str = ""
     description: str = ""
@@ -61,8 +73,9 @@ ModelSlots: TypeAlias = Union[
 ]
 
 
-def loadSlotInfo(model_dir: str, slotIndex: int) -> ModelSlots:
-    slotDir = os.path.join(model_dir, str(slotIndex))
+def loadSlotInfo(model_dir: str, model_id: str) -> ModelSlots:
+    model_id = _validate_model_id(model_id)
+    slotDir = os.path.join(model_dir, model_id)
     jsonFile = os.path.join(slotDir, "params.json")
     if not os.path.exists(jsonFile):
         return ModelSlot()
@@ -72,7 +85,9 @@ def loadSlotInfo(model_dir: str, slotIndex: int) -> ModelSlots:
     slotInfo = ModelSlot(**{k: v for k, v in jsonDict.items() if k in slotInfoKey})
     if slotInfo.voiceChangerType == "RVC":
         slotInfoKey.extend(list(RVCModelSlot.__annotations__.keys()))
-        return RVCModelSlot(**{k: v for k, v in jsonDict.items() if k in slotInfoKey})
+        loaded = RVCModelSlot(**{k: v for k, v in jsonDict.items() if k in slotInfoKey})
+        loaded.modelId = model_id
+        return loaded
     else:
         return ModelSlot()
 
@@ -80,14 +95,14 @@ def loadSlotInfo(model_dir: str, slotIndex: int) -> ModelSlots:
 def sanitize_and_rename_slot_files(model_dir: str, slotInfo: ModelSlots):
     if not isinstance(slotInfo, RVCModelSlot):
         return
-    
-    slot_index = slotInfo.slotIndex
-    slotDir = os.path.join(model_dir, str(slot_index))
+
+    model_id = _validate_model_id(slotInfo.modelId)
+    slotDir = os.path.join(model_dir, model_id)
     if not os.path.exists(slotDir):
         return
-        
+
     changed = False
-    
+
     # Check modelFile
     if slotInfo.modelFile:
         sanitized = sanitize_filename(slotInfo.modelFile)
@@ -108,7 +123,7 @@ def sanitize_and_rename_slot_files(model_dir: str, slotInfo: ModelSlots):
                 if os.path.exists(dst_path):
                     slotInfo.modelFile = sanitized
                     changed = True
-                    
+
     # Check modelFileOnnx
     if slotInfo.modelFileOnnx:
         sanitized = sanitize_filename(slotInfo.modelFileOnnx)
@@ -173,23 +188,101 @@ def sanitize_and_rename_slot_files(model_dir: str, slotInfo: ModelSlots):
                     changed = True
 
     if changed:
-        saveSlotInfo(model_dir, slot_index, slotInfo)
+        saveSlotInfo(model_dir, model_id, slotInfo)
 
 
-def loadAllSlotInfo(model_dir: str):
-    slotInfos: list[ModelSlots] = []
-    for slotIndex in range(MAX_SLOT_NUM):
-        slotInfo = loadSlotInfo(model_dir, slotIndex)
-        slotInfo.slotIndex = slotIndex  # スロットインデックスは動的に注入
-        # Self-healing: sanitize and rename existing files if they contain unsafe characters
+def loadModelOrder(model_dir: str) -> list[str]:
+    order_file = os.path.join(model_dir, MODEL_ORDER_FILENAME)
+    if not os.path.exists(order_file):
+        return []
+    try:
+        with open(order_file, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, list):
+            return []
+        result: list[str] = []
+        seen: set[str] = set()
+        for item in data:
+            if isinstance(item, str):
+                cleaned = item.strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    result.append(cleaned)
+        return result
+    except Exception as e:
+        logger.warning(f"Failed to load {MODEL_ORDER_FILENAME}: {e}")
+        return []
+
+
+def saveModelOrder(model_dir: str, order: list[str]) -> None:
+    os.makedirs(model_dir, exist_ok=True)
+    order_file = os.path.join(model_dir, MODEL_ORDER_FILENAME)
+    seen: set[str] = set()
+    cleaned_order: list[str] = []
+    for item in order:
+        if isinstance(item, str):
+            cleaned = item.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                cleaned_order.append(cleaned)
+    with open(order_file, "w", encoding="utf-8") as f:
+        json.dump(cleaned_order, f, indent=4, ensure_ascii=False)
+
+
+def _natural_model_id_key(model_id: str) -> tuple[int, int | str]:
+    if model_id.isdigit():
+        return (0, int(model_id))
+    return (1, model_id)
+
+
+def loadAllSlotInfo(model_dir: str) -> list[ModelSlots]:
+    if not os.path.exists(model_dir):
+        return []
+
+    slots_by_id: dict[str, ModelSlots] = {}
+    for entry in os.listdir(model_dir):
+        slotDir = os.path.join(model_dir, entry)
+        if not os.path.isdir(slotDir):
+            continue
+        params_path = os.path.join(slotDir, "params.json")
+        if not os.path.isfile(params_path):
+            continue
+        try:
+            slotInfo = loadSlotInfo(model_dir, entry)
+        except Exception as e:
+            logger.warning(f"Failed to load model slot {entry}: {e}")
+            continue
+        if slotInfo.voiceChangerType is None:
+            continue
+        slotInfo.modelId = entry
         sanitize_and_rename_slot_files(model_dir, slotInfo)
-        slotInfos.append(slotInfo)
-    return slotInfos
+        slots_by_id[entry] = slotInfo
+
+    saved_order = loadModelOrder(model_dir)
+    ordered: list[ModelSlots] = []
+    seen: set[str] = set()
+
+    for model_id in saved_order:
+        if model_id in slots_by_id and model_id not in seen:
+            ordered.append(slots_by_id[model_id])
+            seen.add(model_id)
+
+    remaining_ids = sorted(
+        (mid for mid in slots_by_id.keys() if mid not in seen),
+        key=_natural_model_id_key,
+    )
+    for model_id in remaining_ids:
+        ordered.append(slots_by_id[model_id])
+
+    return ordered
 
 
-def saveSlotInfo(model_dir: str, slotIndex: int, slotInfo: ModelSlots):
-    slotDir = os.path.join(model_dir, str(slotIndex))
+def saveSlotInfo(model_dir: str, model_id: str, slotInfo: ModelSlots):
+    model_id = _validate_model_id(model_id)
+    slotInfo.modelId = model_id
+    slotDir = os.path.join(model_dir, model_id)
+    os.makedirs(slotDir, exist_ok=True)
     logger.info(f"SlotInfo::: {slotInfo}")
     slotInfoDict = asdict(slotInfo)
-    with open(os.path.join(slotDir, "params.json"), "w") as f:
-        json.dump(slotInfoDict, f, indent=4)
+    with open(os.path.join(slotDir, "params.json"), "w", encoding="utf-8") as f:
+        json.dump(slotInfoDict, f, indent=4, ensure_ascii=False)

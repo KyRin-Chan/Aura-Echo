@@ -50,10 +50,10 @@ function EditModelModal({ model, showModal, setShowEdit, modelDir, icon }: EditM
     let currentIcon = icon || '';
     if (!currentIcon && model.iconFile && model.iconFile.length > 0) {
       const last = model.iconFile.split(/[\\/\\]/).pop() as string;
-      currentIcon = withCacheBuster(`/model_dir/${model.slotIndex}/${last}`, guiState.assetVersion);
+      currentIcon = withCacheBuster(`/model_dir/${model.modelId}/${last}`, guiState.assetVersion);
     }
     setThumbnailPreview(currentIcon || null);
-  }, [showModal, icon, model.iconFile, model.slotIndex, guiState.assetVersion]);
+  }, [showModal, icon, model.iconFile, model.modelId, guiState.assetVersion]);
 
   // ---------------- Handlers ----------------
   const handleCancel = () => {
@@ -92,19 +92,19 @@ function EditModelModal({ model, showModal, setShowEdit, modelDir, icon }: EditM
         const extOnly = dotPos >= 0 ? thumb.name.substring(dotPos + 1) : '';
         const thumbName = extOnly ? `thumbnail.${extOnly}` : 'thumbnail';
         const renamedThumb = new File([thumb], thumbName, { type: thumb.type, lastModified: thumb.lastModified });
-        await appState.serverSetting.uploadAssets(model.slotIndex, 'iconFile', renamedThumb);
+        await appState.serverSetting.uploadAssets(model.modelId, 'iconFile', renamedThumb);
       }
     } catch (e) {
       console.warn('Thumbnail upload failed (continuing):', e);
     }
 
     try {
-      await appState.serverSetting.updateModelInfo(model.slotIndex, 'name', trimmedName);
+      await appState.serverSetting.updateModelInfo(model.modelId, 'name', trimmedName);
     } catch (e) {
       console.warn('Name update failed (continuing):', e);
     }
     try {
-      await appState.serverSetting.updateModelInfo(model.slotIndex, 'embedder', form.embedder);
+      await appState.serverSetting.updateModelInfo(model.modelId, 'embedder', form.embedder);
     } catch (e) {
       console.warn('Embedder update failed (continuing):', e);
     }
@@ -131,7 +131,7 @@ function EditModelModal({ model, showModal, setShowEdit, modelDir, icon }: EditM
     <GenericModal
       isOpen={showModal}
       onClose={handleCancel}
-      title={`${t('editModelTooltip')} - ${t('slotPrefixLabel')} ${model.slotIndex}`}
+      title={`${t('editModelTooltip')} - ${model.name}`}
       closeOnOutsideClick={false}
       primaryButton={{
         text: `${

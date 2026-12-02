@@ -16,7 +16,7 @@ export type ModelFile = {
 };
 export type ModelUploadSetting = {
     voiceChangerType: VoiceChangerType;
-    slot: number;
+    modelId?: string;
     files: ModelFile[];
     embedder: string;
     params: any;
@@ -56,16 +56,17 @@ export type ServerSettingState = {
     reloadServerInfo: () => Promise<any>;
     uploadBackgroundSound: (setting: BackgroundSoundsUploadSetting) => Promise<void>;
     uploadModel: (setting: ModelUploadSetting) => Promise<ServerInfo>;
-    deleteModel: (slot: number) => Promise<void>;
+    deleteModel: (modelId: string) => Promise<void>;
+    reorderModels: (order: string[]) => Promise<ServerInfo>;
     uploadProgress: number;
     isUploading: boolean;
     getOnnx: () => Promise<OnnxExporterInfo>;
     mergeModel: (request: MergeModelRequest) => Promise<ServerInfo>;
     updateModelDefault: () => Promise<ServerInfo>;
-    updateModelInfo: (slot: number, key: string, val: string) => Promise<ServerInfo>;
+    updateModelInfo: (modelId: string, key: string, val: string) => Promise<ServerInfo>;
     updateSoundInfo: (slot: string, key: string, val: string) => Promise<ServerInfo>;
     deleteSound: (soundId: string) => Promise<ServerInfo>;
-    uploadAssets: (slot: number, name: ModelAssetName, file: File) => Promise<void>;
+    uploadAssets: (modelId: string, name: ModelAssetName, file: File) => Promise<void>;
     downloadPretrained: (model_key: string) => Promise<ServerInfo>;
     deletePretrained: (model_key: string) => Promise<ServerInfo>;
     getTensorRTStatus: () => Promise<TensorRTStatus>;

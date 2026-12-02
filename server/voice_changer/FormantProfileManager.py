@@ -78,19 +78,19 @@ class FormantProfileManager:
                 logger.error(f"Error deleting profile {profile_id}: {e}")
                 return False
 
-        # Remove profile reference from model slot params.json
+        # Remove profile reference from model params.json
         bindings = self.get_all_bindings()
-        for slot_index, binding in bindings.items():
+        for model_id, binding in bindings.items():
             if binding.get("inputProfileId") == profile_id or binding.get("targetProfileId") == profile_id:
                 if binding.get("inputProfileId") == profile_id:
                     binding["inputProfileId"] = ""
                 if binding.get("targetProfileId") == profile_id:
                     binding["targetProfileId"] = ""
                 binding["active"] = False
-                self.save_binding(slot_index, binding)
+                self.save_binding(model_id, binding)
         return True
 
-    # ---------------- Slot Bindings (Saved directly in model_dir/<slotIndex>/params.json) ----------------
+    # ---------------- Model Bindings (Saved directly in model_dir/<modelId>/params.json) ----------------
 
     def get_all_bindings(self) -> Dict[str, Dict[str, Any]]:
         bindings = {}
@@ -101,8 +101,8 @@ class FormantProfileManager:
         try:
             slot_infos = slot_mgr.getAllSlotInfo()
             for slot_info in slot_infos:
-                slot_index = getattr(slot_info, "slotIndex", -1)
-                if slot_index == -1:
+                model_id = str(getattr(slot_info, "modelId", "") or "").strip()
+                if not model_id:
                     continue
                 input_id = getattr(slot_info, "formantInputProfileId", "")
                 target_id = getattr(slot_info, "formantTargetProfileId", "")
@@ -114,8 +114,8 @@ class FormantProfileManager:
                 formant_shift = getattr(slot_info, "formantProfileFormantShift", 0.0)
 
                 if input_id or target_id or active:
-                    bindings[str(slot_index)] = {
-                        "slotIndex": slot_index,
+                    bindings[model_id] = {
+                        "modelId": model_id,
                         "inputProfileId": input_id,
                         "targetProfileId": target_id,
                         "active": active,
@@ -126,18 +126,21 @@ class FormantProfileManager:
                         "formantShift": formant_shift,
                     }
         except Exception as e:
-            logger.error(f"Error getting slot bindings from model params.json: {e}")
+            logger.error(f"Error getting model bindings from params.json: {e}")
         return bindings
 
-    def get_binding(self, slot_index: Any) -> Optional[Dict[str, Any]]:
+    def get_binding(self, model_id: Any) -> Optional[Dict[str, Any]]:
         slot_mgr = self._get_slot_manager()
         if not slot_mgr:
             return None
         try:
-            slot_info = slot_mgr.get_slot_info(int(slot_index))
+            mid = str(model_id or "").strip()
+            if not mid:
+                return None
+            slot_info = slot_mgr.get_slot_info(mid)
             if slot_info:
                 return {
-                    "slotIndex": slot_index,
+                    "modelId": mid,
                     "inputProfileId": getattr(slot_info, "formantInputProfileId", ""),
                     "targetProfileId": getattr(slot_info, "formantTargetProfileId", ""),
                     "active": getattr(slot_info, "formantProfileActive", False),
@@ -148,17 +151,19 @@ class FormantProfileManager:
                     "formantShift": getattr(slot_info, "formantProfileFormantShift", 0.0),
                 }
         except Exception as e:
-            logger.error(f"Error reading binding for slot {slot_index}: {e}")
+            logger.error(f"Error reading binding for model {model_id}: {e}")
         return None
 
-    def save_binding(self, slot_index: Any, binding_data: Dict[str, Any]) -> Dict[str, Any]:
+    def save_binding(self, model_id: Any, binding_data: Dict[str, Any]) -> Dict[str, Any]:
         slot_mgr = self._get_slot_manager()
         if not slot_mgr:
             return binding_data
         
         try:
-            idx = int(slot_index)
-            slot_info = slot_mgr.get_slot_info(idx)
+            mid = str(model_id or "").strip()
+            if not mid:
+                return binding_data
+            slot_info = slot_mgr.get_slot_info(mid)
             if slot_info:
                 if "inputProfileId" in binding_data:
                     slot_info.formantInputProfileId = binding_data["inputProfileId"]
@@ -179,19 +184,21 @@ class FormantProfileManager:
                 if "formantShift" in binding_data:
                     slot_info.formantProfileFormantShift = max(-3.0, min(3.0, float(binding_data["formantShift"])))
 
-                slot_mgr.save_model_slot(idx, slot_info)
-                logger.info(f"Saved formant binding directly into model params.json for slot {idx}")
+                slot_mgr.save_model_slot(mid, slot_info)
+                logger.info(f"Saved formant binding directly into params.json for model {mid}")
         except Exception as e:
-            logger.error(f"Error saving binding for slot {slot_index} into params.json: {e}")
+            logger.error(f"Error saving binding for model {model_id} into params.json: {e}")
         return binding_data
 
-    def delete_binding(self, slot_index: Any) -> bool:
+    def delete_binding(self, model_id: Any) -> bool:
         slot_mgr = self._get_slot_manager()
         if not slot_mgr:
             return False
         try:
-            idx = int(slot_index)
-            slot_info = slot_mgr.get_slot_info(idx)
+            mid = str(model_id or "").strip()
+            if not mid:
+                return False
+            slot_info = slot_mgr.get_slot_info(mid)
             if slot_info:
                 slot_info.formantInputProfileId = ""
                 slot_info.formantTargetProfileId = ""
@@ -200,10 +207,10 @@ class FormantProfileManager:
                 slot_info.formantProfilePitchOffset = 0.0
                 slot_info.formantProfilePitchMode = "speech"
                 slot_info.formantProfileFormantShift = 0.0
-                slot_mgr.save_model_slot(idx, slot_info)
-                logger.info(f"Reset formant binding in params.json for slot {idx}")
+                slot_mgr.save_model_slot(mid, slot_info)
+                logger.info(f"Reset formant binding in params.json for model {mid}")
                 return True
         except Exception as e:
-            logger.error(f"Error deleting binding for slot {slot_index}: {e}")
+            logger.error(f"Error deleting binding for model {model_id}: {e}")
             return False
         return True

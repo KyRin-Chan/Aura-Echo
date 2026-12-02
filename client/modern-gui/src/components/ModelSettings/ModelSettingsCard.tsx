@@ -24,15 +24,19 @@ function ModelSettingsCard({ dndAttributes, dndListeners }: ModelSettingsCardPro
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [model, setModel] = useState<RVCModelSlot>();
 
-  const icon = (model?.iconFile && model?.iconFile.length > 0) ? withCacheBuster("/model_dir/" + model.slotIndex + "/" + model.iconFile.split(/[\/\\]/).pop(), uiContext.assetVersion) : "";
+  const icon = (model?.iconFile && model?.iconFile.length > 0) ? withCacheBuster("/model_dir/" + model.modelId + "/" + model.iconFile.split(/[\/\\]/).pop(), uiContext.assetVersion) : "";
   const placeholder = useInitialPlaceholder(model?.name || "");
 
   // ---------------- Hooks ----------------
 
-  // Update model state when modelSlotIndex or model_dir changes
+  // Update model state when activeModelId or modelSlots changes
   useEffect(() => {
-    setModel(appState.serverSetting.serverSetting.modelSlots[appState.serverSetting.serverSetting.modelSlotIndex]);
-  }, [appState.serverSetting?.serverSetting?.modelSlotIndex, appState.serverSetting?.serverSetting?.modelSlots]);
+    const activeId = appState.serverSetting.serverSetting.activeModelId;
+    const found = activeId
+      ? appState.serverSetting.serverSetting.modelSlots.find((m) => m.modelId === activeId)
+      : undefined;
+    setModel(found);
+  }, [appState.serverSetting?.serverSetting?.activeModelId, appState.serverSetting?.serverSetting?.modelSlots]);
 
   // ---------------- Handler ----------------
 
@@ -95,6 +99,7 @@ function ModelSettingsCard({ dndAttributes, dndListeners }: ModelSettingsCardPro
             <ModelInfo
               model={model}
               icon={icon || placeholder}
+              fallbackIcon={placeholder}
             />
           ) : (
             <div className="flex items-center justify-center mb-6 p-8 rounded-md bg-surface-container min-h-[160px]">

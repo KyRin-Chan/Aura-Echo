@@ -32,12 +32,16 @@ export class ServerConfigurator {
         return this.restClient.concatUploadedFile(filename, chunkNum);
     };
 
-    loadModel = async (slot: number, isHalf: boolean, params: string = "{}") => {
-        return this.restClient.loadModel(slot, isHalf, params);
+    loadModel = async (isHalf: boolean, params: string = "{}") => {
+        return this.restClient.loadModel(isHalf, params);
     };
 
-    deleteModel = async (slot: number) => {
-        return this.restClient.deleteModel(slot);
+    deleteModel = async (modelId: string) => {
+        return this.restClient.deleteModel(modelId);
+    };
+
+    reorderModels = async (order: string[]) => {
+        return this.restClient.reorderModels(order);
     };
 
     uploadAssets = async (params: string) => {
@@ -73,8 +77,8 @@ export class ServerConfigurator {
         return this.restClient.updateModelDefault();
     };
 
-    updateModelInfo = async (slot: number, key: string, val: string) => {
-        return this.restClient.updateModelInfo(slot, key, val);
+    updateModelInfo = async (modelId: string, key: string, val: string) => {
+        return this.restClient.updateModelInfo(modelId, key, val);
     };
 
     //-------------- Pretrained Models --------------

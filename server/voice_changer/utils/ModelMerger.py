@@ -6,7 +6,7 @@ from settings import ServerSettings
 
 @dataclass
 class MergeElement:
-    slotIndex: int
+    modelId: str
     strength: int
 
 
@@ -19,5 +19,5 @@ class ModelMergerRequest:
 
 class ModelMerger(Protocol):
     @classmethod
-    def merge_models(cls, params: ServerSettings, request: ModelMergerRequest, store_slot: int) -> str:
+    def merge_models(cls, params: ServerSettings, request: ModelMergerRequest) -> str:
         ...

@@ -40,11 +40,11 @@ def createPipeline(
 
     if useONNX:
         inferencer_type = modelSlot.modelTypeOnnx
-        model_path = os.path.join(model_dir, str(modelSlot.slotIndex), os.path.basename(modelSlot.modelFileOnnx))
+        model_path = os.path.join(model_dir, str(modelSlot.modelId), os.path.basename(modelSlot.modelFileOnnx))
     else:
         inferencer_type = modelSlot.modelType
-        model_path = os.path.join(model_dir, str(modelSlot.slotIndex), os.path.basename(modelSlot.modelFile))
-    index_path = os.path.join(model_dir, str(modelSlot.slotIndex), os.path.basename(modelSlot.indexFile))
+        model_path = os.path.join(model_dir, str(modelSlot.modelId), os.path.basename(modelSlot.modelFile))
+    index_path = os.path.join(model_dir, str(modelSlot.modelId), os.path.basename(modelSlot.indexFile))
 
     _report(1, "Loading voice model, embedder, pitch extractor & index...")
 

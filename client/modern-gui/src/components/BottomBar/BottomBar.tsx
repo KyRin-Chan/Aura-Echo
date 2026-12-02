@@ -67,7 +67,7 @@ function BottomBar(): JSX.Element {
   // Handle start convert
   const handleStart = async () => {
     // Check if model is selected
-    if (appState.serverSetting.serverSetting.modelSlotIndex === -1) {
+    if (!appState.serverSetting.serverSetting.activeModelId) {
       uiContext.showError(t('selectModelFirst'), 'Warning');
       return;
     }

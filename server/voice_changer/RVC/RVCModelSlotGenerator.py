@@ -27,13 +27,13 @@ class RVCModelSlotGenerator(ModelSlotGenerator):
     @classmethod
     def load_model(cls, props: LoadModelParams):
         model_dir = get_settings().model_dir
-        slot_dir = os.path.join(model_dir, str(props.slot))
+        slot_dir = os.path.join(model_dir, str(props.modelId))
         
-        slotInfo: RVCModelSlot = RVCModelSlot()
+        slotInfo: RVCModelSlot = RVCModelSlot(modelId=props.modelId)
         
         # If no files are provided, this might be a delete operation
         if not props.files or len(props.files) == 0:
-            logger.info(f"No files provided in load_model, this might be a delete operation for slot {props.slot}")
+            logger.info(f"No files provided in load_model for modelId {props.modelId}")
             return None
             
         model_zip_path = None

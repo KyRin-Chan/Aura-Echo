@@ -378,14 +378,17 @@ export class VoiceChangerClient {
     updateModelDefault = async () => {
         return this.configurator.updateModelDefault();
     };
-    updateModelInfo = async (slot: number, key: string, val: string) => {
-        return this.configurator.updateModelInfo(slot, key, val);
+    updateModelInfo = async (modelId: string, key: string, val: string) => {
+        return this.configurator.updateModelInfo(modelId, key, val);
     };
-    loadModel = (slot: number, isHalf: boolean, params: string) => {
-        return this.configurator.loadModel(slot, isHalf, params);
+    loadModel = (isHalf: boolean, params: string) => {
+        return this.configurator.loadModel(isHalf, params);
     };
-    deleteModel = async (slot: number) => {
-        return this.configurator.deleteModel(slot);
+    deleteModel = async (modelId: string) => {
+        return this.configurator.deleteModel(modelId);
+    };
+    reorderModels = async (order: string[]) => {
+        return this.configurator.reorderModels(order);
     };
 
     updateServerSettings = (key: ServerSettingKey, val: string) => {

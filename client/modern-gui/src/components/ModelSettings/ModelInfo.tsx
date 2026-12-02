@@ -14,8 +14,9 @@ import {
 interface ModelInfoProps {
   model: RVCModelSlot;
   icon: string;
+  fallbackIcon?: string;
 }
-function ModelInfo({ model, icon }: ModelInfoProps) {
+function ModelInfo({ model, icon, fallbackIcon }: ModelInfoProps) {
   // ---------------- State ----------------
   const [showEdit, setShowEdit] = useState<boolean>(false);
 
@@ -44,6 +45,11 @@ function ModelInfo({ model, icon }: ModelInfoProps) {
               <img
                 src={icon}
                 alt={model.name}
+                onError={(e) => {
+                  if (fallbackIcon && e.currentTarget.src !== fallbackIcon) {
+                    e.currentTarget.src = fallbackIcon;
+                  }
+                }}
                 className="w-28 h-28 rounded-full object-cover shadow-elevation-2 mb-3 mr-4 flex-shrink-0 border-4 border-outline-variant"
               />
               <div className="flex-grow min-w-0 text-left">

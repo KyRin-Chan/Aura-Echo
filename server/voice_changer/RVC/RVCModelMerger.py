@@ -10,7 +10,7 @@ logger = logging.getLogger(__name__)
 
 class RVCModelMerger(ModelMerger):
     @classmethod
-    def merge_models(cls, params: ServerSettings, request: ModelMergerRequest, store_slot: int) -> str:
+    def merge_models(cls, params: ServerSettings, request: ModelMergerRequest) -> str:
         model = merge_model(params, request)
 
         # いったんは、アップロードフォルダに格納する。（歴史的経緯）

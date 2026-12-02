@@ -18,7 +18,7 @@ export interface FormantProfile {
   f0P10?: number;
   f0P90?: number;
   centroid?: number;
-  modelSlotIndex?: number;
+  activeModelId?: string;
   calibratedTran?: number;
   calibratedFormantShift?: number;
   rmsResidualDb?: number;
@@ -56,7 +56,7 @@ export const serializePitchStats = (
 };
 
 export interface ModelFormantBinding {
-  slotIndex: number | string;
+  modelId: string;
   inputProfileId?: string;
   targetProfileId?: string;
   active?: boolean;
@@ -176,7 +176,7 @@ export const deleteFormantProfile = (id: string): void => {
 
 // ---------------- Binding Storage ----------------
 
-export const getFormantBindingList = (): (number | string)[] => {
+export const getFormantBindingList = (): string[] => {
   try {
     const raw = localStorage.getItem(BINDING_LIST_KEY);
     return raw ? JSON.parse(raw) : [];
@@ -186,51 +186,51 @@ export const getFormantBindingList = (): (number | string)[] => {
   }
 };
 
-export const getFormantBinding = (slotIndex: number | string): ModelFormantBinding | null => {
+export const getFormantBinding = (modelId: string): ModelFormantBinding | null => {
   try {
-    const raw = localStorage.getItem(`${BINDING_KEY_PREFIX}${slotIndex}`);
+    const raw = localStorage.getItem(`${BINDING_KEY_PREFIX}${modelId}`);
     return raw ? JSON.parse(raw) : null;
   } catch (e) {
-    console.error(`Error reading formant binding for slot ${slotIndex}:`, e);
+    console.error(`Error reading formant binding for model ${modelId}:`, e);
     return null;
   }
 };
 
-export const getAllFormantBindings = (): Record<string | number, ModelFormantBinding> => {
-  const slots = getFormantBindingList();
-  const bindings: Record<string | number, ModelFormantBinding> = {};
-  for (const slotIndex of slots) {
-    const binding = getFormantBinding(slotIndex);
-    if (binding) bindings[slotIndex] = binding;
+export const getAllFormantBindings = (): Record<string, ModelFormantBinding> => {
+  const modelIds = getFormantBindingList();
+  const bindings: Record<string, ModelFormantBinding> = {};
+  for (const modelId of modelIds) {
+    const binding = getFormantBinding(modelId);
+    if (binding) bindings[modelId] = binding;
   }
   return bindings;
 };
 
-export const syncBindingsFromServer = async (): Promise<Record<string | number, ModelFormantBinding>> => {
+export const syncBindingsFromServer = async (): Promise<Record<string, ModelFormantBinding>> => {
   try {
     const res = await fetchNoCache('/formant_bindings');
     if (res.ok) {
       const serverBindings: Record<string, ModelFormantBinding> = await res.json();
       if (serverBindings && typeof serverBindings === 'object') {
-        const slots: (string | number)[] = [];
-        const validSlots = new Set<string>();
-        for (const [slotKey, b] of Object.entries(serverBindings)) {
-          if (b && b.slotIndex !== undefined) {
-            localStorage.setItem(`${BINDING_KEY_PREFIX}${b.slotIndex}`, JSON.stringify(b));
-            slots.push(b.slotIndex);
-            validSlots.add(String(b.slotIndex));
+        const modelIds: string[] = [];
+        const validIds = new Set<string>();
+        for (const [, b] of Object.entries(serverBindings)) {
+          if (b && b.modelId) {
+            localStorage.setItem(`${BINDING_KEY_PREFIX}${b.modelId}`, JSON.stringify(b));
+            modelIds.push(b.modelId);
+            validIds.add(b.modelId);
           }
         }
         for (let i = localStorage.length - 1; i >= 0; i--) {
           const key = localStorage.key(i);
           if (key && key.startsWith(BINDING_KEY_PREFIX)) {
-            const slotStr = key.slice(BINDING_KEY_PREFIX.length);
-            if (!validSlots.has(slotStr)) {
+            const idStr = key.slice(BINDING_KEY_PREFIX.length);
+            if (!validIds.has(idStr)) {
               localStorage.removeItem(key);
             }
           }
         }
-        localStorage.setItem(BINDING_LIST_KEY, JSON.stringify(slots));
+        localStorage.setItem(BINDING_LIST_KEY, JSON.stringify(modelIds));
         return serverBindings;
       }
     }
@@ -259,22 +259,22 @@ export const clearLocalFormantCache = (): void => {
 };
 
 export const saveFormantBinding = (
-  slotIndex: number | string,
+  modelId: string,
   partialBinding: Partial<ModelFormantBinding>
 ): void => {
   try {
-    const existing = getFormantBinding(slotIndex) || { slotIndex };
+    const existing = getFormantBinding(modelId) || { modelId };
     const updated: ModelFormantBinding = {
       ...existing,
       ...partialBinding,
-      slotIndex
+      modelId
     };
-    localStorage.setItem(`${BINDING_KEY_PREFIX}${slotIndex}`, JSON.stringify(updated));
+    localStorage.setItem(`${BINDING_KEY_PREFIX}${modelId}`, JSON.stringify(updated));
 
-    const slots = getFormantBindingList();
-    if (!slots.includes(slotIndex)) {
-      slots.push(slotIndex);
-      localStorage.setItem(BINDING_LIST_KEY, JSON.stringify(slots));
+    const modelIds = getFormantBindingList();
+    if (!modelIds.includes(modelId)) {
+      modelIds.push(modelId);
+      localStorage.setItem(BINDING_LIST_KEY, JSON.stringify(modelIds));
     }
 
     // Sync to server asynchronously
@@ -284,21 +284,21 @@ export const saveFormantBinding = (
       body: JSON.stringify(updated)
     }).catch((e) => console.warn('Failed to save binding to server:', e));
   } catch (e) {
-    console.error(`Error saving formant binding for slot ${slotIndex}:`, e);
+    console.error(`Error saving formant binding for model ${modelId}:`, e);
   }
 };
 
-export const deleteFormantBinding = (slotIndex: number | string): void => {
+export const deleteFormantBinding = (modelId: string): void => {
   try {
-    localStorage.removeItem(`${BINDING_KEY_PREFIX}${slotIndex}`);
-    const slots = getFormantBindingList().filter((s) => s !== slotIndex);
-    localStorage.setItem(BINDING_LIST_KEY, JSON.stringify(slots));
+    localStorage.removeItem(`${BINDING_KEY_PREFIX}${modelId}`);
+    const modelIds = getFormantBindingList().filter((s) => s !== modelId);
+    localStorage.setItem(BINDING_LIST_KEY, JSON.stringify(modelIds));
 
     // Sync to server asynchronously
-    fetch(`/formant_bindings/${encodeURIComponent(String(slotIndex))}`, {
+    fetch(`/formant_bindings/${encodeURIComponent(modelId)}`, {
       method: 'DELETE'
     }).catch((e) => console.warn('Failed to delete binding from server:', e));
   } catch (e) {
-    console.error(`Error deleting formant binding for slot ${slotIndex}:`, e);
+    console.error(`Error deleting formant binding for model ${modelId}:`, e);
   }
 };

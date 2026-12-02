@@ -5,6 +5,7 @@ import MD3Slider from '../../../Helpers/MD3Slider';
 import { t } from '../../../../locales';
 import { useUIContext } from '../../../../context/UIContext';
 import { withCacheBuster } from '../../../../utils/cacheBuster';
+import { generateInitialPlaceholder } from '../../../../scripts/usePlaceholder';
 import {
   formatEmbedderName,
   formatSampleRate,
@@ -20,7 +21,7 @@ interface MergeModelListProps {
   models: RVCModelSlot[];
   selectedModels: ModelMergeInfo[];
   onModelToggle: (slot: RVCModelSlot) => void;
-  onPercentageChange: (slotIndex: number, percentage: number) => void;
+  onPercentageChange: (modelId: string, percentage: number) => void;
   modelDir: string;
 }
 
@@ -37,42 +38,13 @@ function MergeModelList({
 
   // Check if a model is selected
   const isModelSelected = (slot: RVCModelSlot) => {
-    return selectedModels.some((m) => m.slot.slotIndex === slot.slotIndex);
+    return selectedModels.some((m) => m.slot.modelId === slot.modelId);
   };
 
   // Get model percentage
   const getModelPercentage = (slot: RVCModelSlot) => {
-    const found = selectedModels.find((m) => m.slot.slotIndex === slot.slotIndex);
+    const found = selectedModels.find((m) => m.slot.modelId === slot.modelId);
     return found ? found.percentage : 50;
-  };
-
-  // Generate placeholder (inline SVG generation)
-  const generatePlaceholder = (name: string): string => {
-    const initial = name.charAt(0).toUpperCase();
-    const hash = name.split('').reduce((a, b) => {
-      a = (a << 5) - a + b.charCodeAt(0);
-      return a & a;
-    }, 0);
-    const colors = [
-      '#6750A4', // MD3 Purple
-      '#625B71', // MD3 Secondary
-      '#7D5260', // MD3 Tertiary
-      '#386A20', // MD3 Green
-      '#00639B', // MD3 Blue
-      '#9C423E', // MD3 Red
-      '#8F4E00', // MD3 Orange
-      '#7F5600'  // MD3 Yellow
-    ];
-    const bgColor = colors[Math.abs(hash) % colors.length];
-
-    const svgString = `
-      <svg width="32" height="32" xmlns="http://www.w3.org/2000/svg">
-        <rect width="100%" height="100%" fill="${bgColor}" rx="6"/>
-        <text x="50%" y="55%" font-family="system-ui, sans-serif" font-weight="bold" font-size="14" 
-              fill="#ffffff" text-anchor="middle" dy=".3em">${initial}</text>
-      </svg>
-    `;
-    return `data:image/svg+xml;base64,${btoa(unescape(encodeURIComponent(svgString.trim())))}`;
   };
 
   // Handle model card click
@@ -100,13 +72,13 @@ function MergeModelList({
             const percentage = getModelPercentage(model);
             const icon =
               model.iconFile.length > 0
-                ? withCacheBuster('/model_dir/' + model.slotIndex + '/' + model.iconFile.split(/[\/\\]/).pop(), assetVersion)
+                ? withCacheBuster('/model_dir/' + model.modelId + '/' + model.iconFile.split(/[\/\\]/).pop(), assetVersion)
                 : '';
-            const placeholder = generatePlaceholder(model.name);
+            const placeholder = generateInitialPlaceholder(model.name, { size: 36 });
 
             return (
               <div
-                key={model.slotIndex}
+                key={model.modelId}
                 className={`p-3 rounded-lg border transition-all duration-150 ${
                   isSelected
                     ? 'bg-primary/8 border-primary shadow-elevation-1'
@@ -122,11 +94,16 @@ function MergeModelList({
                     <img
                       src={icon.length > 0 ? icon : placeholder}
                       alt={model.name}
+                      onError={(e) => {
+                        if (e.currentTarget.src !== placeholder) {
+                          e.currentTarget.src = placeholder;
+                        }
+                      }}
                       className="w-9 h-9 rounded-md object-cover flex-shrink-0 border border-outline-variant/30"
                     />
                     <div>
                       <div className="font-semibold text-on-surface text-sm">
-                        {model.name || `Model ${model.slotIndex}`}
+                        {model.name || `Model ${model.modelId}`}
                       </div>
                       <div className="text-[11px] text-on-surface-variant">
                         {formatEmbedderName(model.embedder)} • {formatSampleRate(model.samplingRate, 'kHz')} •{' '}
@@ -148,7 +125,7 @@ function MergeModelList({
                       max={100}
                       step={1}
                       value={percentage}
-                      onChange={(val) => onPercentageChange(model.slotIndex, val)}
+                      onChange={(val) => onPercentageChange(model.modelId, val)}
                     />
                     <div className="flex justify-between text-[10px] text-on-surface-variant font-semibold mt-1">
                       <span>0%</span>

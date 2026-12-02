@@ -55,7 +55,7 @@ interface AnalysisResult {
 interface CalibrationResult {
   success: boolean;
   calibrated_with_rvc: boolean;
-  model_slot_index: number;
+  active_model_id: string;
   calibrated_tran: number;
   calibrated_formant_shift: number;
   target_f0: number;
@@ -184,7 +184,7 @@ const VoiceAnalyzerModal = ({
 
   // Tab 2: Match EQ Calibration & Profile Manager State
   const [profiles, setProfiles] = useState<FormantProfile[]>([]);
-  const [bindings, setBindings] = useState<Record<string | number, ModelFormantBinding>>({});
+  const [bindings, setBindings] = useState<Record<string, ModelFormantBinding>>({});
   const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState<string>('');
 
@@ -263,11 +263,10 @@ const VoiceAnalyzerModal = ({
     return inputs.length > 0 ? inputs[0].deviceId : '';
   };
 
-  const activeSlotIndex = appState.serverSetting?.serverSetting?.modelSlotIndex ?? -1;
-  const activeSlot =
-    activeSlotIndex >= 0
-      ? appState.serverSetting?.serverSetting?.modelSlots?.[activeSlotIndex]
-      : undefined;
+  const activeModelId = appState.serverSetting?.serverSetting?.activeModelId || "";
+  const activeSlot = activeModelId
+    ? appState.serverSetting?.serverSetting?.modelSlots?.find((m) => m.modelId === activeModelId)
+    : undefined;
   const hasActiveModel = Boolean(activeSlot && activeSlot.voiceChangerType);
 
   // Load profiles and bindings from storage & server
@@ -722,12 +721,11 @@ const VoiceAnalyzerModal = ({
     try {
       deleteFormantProfile(profileId);
       const allBindings = getAllFormantBindings();
-      Object.entries(allBindings).forEach(([slotStr, bind]) => {
-        const slotIndex = Number(slotStr);
+      Object.entries(allBindings).forEach(([modelIdStr, bind]) => {
         if (bind && (bind.targetProfileId === profileId || bind.inputProfileId === profileId)) {
-          deleteFormantBinding(slotIndex);
+          deleteFormantBinding(modelIdStr);
 
-          if (slotIndex === appState.serverSetting.serverSetting.modelSlotIndex) {
+          if (modelIdStr === appState.serverSetting.serverSetting.activeModelId) {
             appState.serverSetting.updateServerSettings({
               ...appState.serverSetting.serverSetting,
               formantProfileActive: false
@@ -808,7 +806,7 @@ const VoiceAnalyzerModal = ({
         f0P10: calData.input_f0_p10,
         f0P90: calData.input_f0_p90,
         centroid: calData.baseline_centroid,
-        modelSlotIndex: calData.model_slot_index,
+        activeModelId: calData.active_model_id,
         calibratedTran: calData.calibrated_tran,
         calibratedFormantShift: calData.calibrated_formant_shift,
         rmsResidualDb: calData.rms_residual_db
@@ -823,8 +821,8 @@ const VoiceAnalyzerModal = ({
       const defaultPitchMode: 'speech' | 'singing' = 'speech';
       const appliedFormantShift = Number(calData.calibrated_formant_shift ?? calFormantShift ?? 0.0);
       const serializedPitchStats = serializePitchStats(baselineProfile, targetProfile);
-      if (activeSlotIndex !== undefined && activeSlotIndex !== -1) {
-        saveFormantBinding(activeSlotIndex, {
+      if (activeModelId) {
+        saveFormantBinding(activeModelId, {
           inputProfileId: baselineProfile.id,
           targetProfileId: targetProfile.id,
           active: true,
@@ -922,7 +920,7 @@ const VoiceAnalyzerModal = ({
     </div>
   );
 
-  const activeBinding = activeSlotIndex >= 0 ? bindings[activeSlotIndex] : undefined;
+  const activeBinding = activeModelId ? bindings[activeModelId] : undefined;
   const activeBoundBase = activeBinding?.inputProfileId
     ? profiles.find((p) => p.id === activeBinding.inputProfileId)
     : undefined;
@@ -1201,7 +1199,7 @@ const VoiceAnalyzerModal = ({
                   {t('matchEqActiveModelLabel')}{' '}
                   <span className="font-bold text-on-surface">
                     {hasActiveModel
-                      ? `${activeSlot?.name || `Slot ${activeSlotIndex}`}`
+                      ? `${activeSlot?.name || activeModelId}`
                       : t('selectModelFirst')}
                   </span>
                 </span>

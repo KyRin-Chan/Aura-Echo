@@ -815,7 +815,7 @@ class RVCr2(VoiceChangerModel):
 
         self.slotInfo.modelFileOnnx = os.path.basename(output_path)
         self.slotInfo.modelTypeOnnx = EnumInferenceTypes.onnxRVC.value if self.slotInfo.f0 else EnumInferenceTypes.onnxRVCNono.value
-        saveSlotInfo(self.params.model_dir, self.slotInfo.slotIndex, self.slotInfo)
+        saveSlotInfo(self.params.model_dir, self.slotInfo.modelId, self.slotInfo)
 
     def get_model_current(self) -> dict:
         return [

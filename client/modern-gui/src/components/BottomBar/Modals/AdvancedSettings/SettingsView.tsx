@@ -64,7 +64,7 @@ function SettingsView(): JSX.Element {
 
   // Handle cross fade overlap size change
   const handleCrossFadeOverlapSizeChange = async (val: number) => {
-    const hasModel = (appState.serverSetting?.serverSetting?.modelSlotIndex ?? -1) !== -1;
+    const hasModel = Boolean(appState.serverSetting?.serverSetting?.activeModelId);
     if (hasModel) uiState.startLoading(t('warmingUpPipeline'));
     try {
       await appState.serverSetting.updateServerSettings({
@@ -79,7 +79,7 @@ function SettingsView(): JSX.Element {
 
   // Handle lookahead buffer size change
   const handleLookaheadSizeChange = async (val: number) => {
-    const hasModel = (appState.serverSetting?.serverSetting?.modelSlotIndex ?? -1) !== -1;
+    const hasModel = Boolean(appState.serverSetting?.serverSetting?.activeModelId);
     if (hasModel) uiState.startLoading(t('warmingUpPipeline'));
     try {
       await appState.serverSetting.updateServerSettings({

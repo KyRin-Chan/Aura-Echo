@@ -64,7 +64,7 @@ function AudioDevicesServer() {
   // Handle Sample Rate Change
   const handleSampleRateChange = async (event: React.ChangeEvent<HTMLSelectElement>) => {
     const sr = parseInt(event.target.value);
-    const hasModel = (appState.serverSetting?.serverSetting?.modelSlotIndex ?? -1) !== -1;
+    const hasModel = Boolean(appState.serverSetting?.serverSetting?.activeModelId);
     if (hasModel) uiState.startLoading(t('warmingUpPipeline'));
     try {
       await appState.serverSetting.updateServerSettings({

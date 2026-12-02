@@ -1,6 +1,8 @@
 import { RVCModelSlot } from "@dannadori/voice-changer-client-js";
-import { faPen, faTrash } from "@fortawesome/free-solid-svg-icons";
+import { faGripVertical, faPen, faTrash } from "@fortawesome/free-solid-svg-icons";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
+import { useSortable } from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
 import { useInitialPlaceholder } from "../../scripts/usePlaceholder";
 import { useState } from "react";
 import DeleteModelModal from "./Modals/DeleteModelModal";
@@ -14,6 +16,7 @@ interface ModelSlotProps {
   model: RVCModelSlot;
   modelDir: string;
   handleSelectModel: (model: RVCModelSlot) => void;
+  isDragSortEnabled: boolean;
 }
 
 function ModelSlot(props: ModelSlotProps) {
@@ -23,8 +26,26 @@ function ModelSlot(props: ModelSlotProps) {
 
   const { assetVersion } = useUIContext();
 
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    transform,
+    transition,
+    isDragging
+  } = useSortable({
+    id: props.model.modelId,
+    disabled: !props.isDragSortEnabled
+  });
+
+  const sortableStyle = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+    opacity: isDragging ? 0.55 : 1
+  };
+
   // Generate icon URL from model directory and icon file path (or placeholder if not existing)
-  const icon = props.model.iconFile.length > 0 ? withCacheBuster("/model_dir/" + props.model.slotIndex + "/" + props.model.iconFile.split(/[\/\\]/).pop(), assetVersion) : "";
+  const icon = props.model.iconFile.length > 0 ? withCacheBuster("/model_dir/" + props.model.modelId + "/" + props.model.iconFile.split(/[\/\\]/).pop(), assetVersion) : "";
   const placeholder = useInitialPlaceholder(props.model.name);
 
   // ---------------- Render ----------------
@@ -47,7 +68,9 @@ function ModelSlot(props: ModelSlotProps) {
       />
       {/* Main model slot container with conditional styling for selection state */}
       <li
-        className={`p-3 text-xs cursor-pointer flex items-center group transition-all duration-150 rounded-full mx-1.5 my-1 ${
+        ref={setNodeRef}
+        style={sortableStyle}
+        className={`relative py-2.5 px-2.5 text-xs cursor-pointer flex items-center group transition-colors duration-150 rounded-full mx-0.5 my-1 ${
           props.selected
             ? 'bg-primary text-on-primary font-bold shadow-elevation-1'
             : 'bg-transparent text-on-surface hover:bg-surface-variant/20'
@@ -56,15 +79,40 @@ function ModelSlot(props: ModelSlotProps) {
           props.handleSelectModel(props.model);
         }}
       >
+        {props.isDragSortEnabled && (
+          <button
+            type="button"
+            {...attributes}
+            {...listeners}
+            onClick={(e) => e.stopPropagation()}
+            className={`mr-1 -ml-0.5 p-0.5 flex-shrink-0 rounded-full cursor-grab active:cursor-grabbing opacity-0 group-hover:opacity-70 hover:!opacity-100 transition-opacity ${
+              props.selected ? 'text-on-primary' : 'text-on-surface-variant'
+            }`}
+            title={t('dragToReorderTooltip')}
+          >
+            <FontAwesomeIcon icon={faGripVertical} className="h-3 w-3" />
+          </button>
+        )}
         {/* Model thumbnail with fallback to generated placeholder */}
         <img
           src={icon.length > 0 ? icon : placeholder}
           alt={props.model.name}
-          className="w-8 h-8 rounded-full mr-2.5 object-cover flex-shrink-0 border border-outline-variant/30"
+          onError={(e) => {
+            if (e.currentTarget.src !== placeholder) {
+              e.currentTarget.src = placeholder;
+            }
+          }}
+          className="w-8 h-8 rounded-full mr-2 object-cover flex-shrink-0 border border-outline-variant/30"
         />
         {/* Model name with text truncation for long names */}
-        <span className="truncate mr-2 flex-grow">{props.model.name}</span>
-        <div className="flex space-x-1 items-center opacity-0 group-hover:opacity-100 transition-opacity">
+        <span className="truncate min-w-0 flex-1 pr-1" title={props.model.name}>
+          {props.model.name}
+        </span>
+        <div
+          className={`absolute right-1.5 top-1/2 -translate-y-1/2 flex space-x-0.5 items-center pl-2 pr-1 py-0.5 rounded-full opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto transition-opacity ${
+            props.selected ? 'bg-primary' : 'bg-surface-container'
+          }`}
+        >
           {/* Edit button - Opens model settings modal */}
           <button
             onClick={(e) => {

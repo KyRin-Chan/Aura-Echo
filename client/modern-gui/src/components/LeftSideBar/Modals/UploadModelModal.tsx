@@ -17,7 +17,6 @@ export interface UploadFinalForm {
   modelName: string;
   thumbnailFile: File | null;
   voiceChangerType: string;
-  slot: number;
   files: { kind: ModelFileKind; file: File; dir: string }[];
   params: any;
   embedder: string;
@@ -36,7 +35,6 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
     modelName: '',
     thumbnailFile: null,
     voiceChangerType: 'RVC',
-    slot: 0,
     files: [],
     params: {},
     embedder: Object.keys(appState.serverSetting?.serverSetting?.embedders || {})[0] || 'hubert_base'
@@ -136,7 +134,6 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
         modelName: '',
         thumbnailFile: null,
         voiceChangerType: 'RVC',
-        slot: 0,
         files: [],
         params: {},
         embedder: Object.keys(appState.serverSetting?.serverSetting?.embedders || {})[0] || 'hubert_base'
@@ -159,20 +156,6 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
     }
 
     try {
-      let emptySlotIndex = -1;
-      const currentModelSlots = appState.serverSetting.serverSetting.modelSlots;
-
-      if (currentModelSlots && currentModelSlots.length > 0) {
-        emptySlotIndex = currentModelSlots.findIndex(
-          (slot: RVCModelSlot) => !slot.name || slot.name.length === 0
-        );
-      }
-
-      if (emptySlotIndex === -1) {
-        guiState.showError(t('modelUploadNoSlot'), 'Error');
-        return;
-      }
-
       const sanitizeBaseName = (name: string) => name.replace(/[\\/:*?"<>|]+/g, '_').trim();
       const baseName = sanitizeBaseName(trimmedModelName);
       const renameWithExt = (f: File, bn: string) => {
@@ -203,7 +186,6 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
 
       const uploadSettingsData: ModelUploadSetting = {
         voiceChangerType: 'RVC',
-        slot: emptySlotIndex,
         files: filesForUpload,
         params: {},
         embedder: uploadSettings.embedder
@@ -212,20 +194,23 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
       console.log('Uploading model with settings:', uploadSettingsData);
       const serverInfo = await appState.serverSetting.uploadModel(uploadSettingsData);
 
-      const uploadedModel = serverInfo?.modelSlots?.[emptySlotIndex];
+      const uploadedModelId = serverInfo?.uploadedModelId;
+      const uploadedModel = uploadedModelId
+        ? serverInfo?.modelSlots?.find((m) => m.modelId === uploadedModelId)
+        : undefined;
       const hasModelFile = uploadedModel && 'modelFile' in uploadedModel && uploadedModel.modelFile;
 
-      if (hasModelFile) {
+      if (uploadedModelId && hasModelFile) {
         console.log('Model uploaded successfully.');
 
         if (uploadSettings.thumbnailFile) {
-          console.log(`Uploading icon to slot ${emptySlotIndex}...`);
+          console.log(`Uploading icon to model ${uploadedModelId}...`);
           const thumb = uploadSettings.thumbnailFile;
           const dotPos = thumb.name.lastIndexOf('.');
           const extOnly = dotPos >= 0 ? thumb.name.substring(dotPos + 1) : '';
           const thumbName = extOnly ? `thumbnail.${extOnly}` : 'thumbnail';
           const renamedThumb = new File([thumb], thumbName, { type: thumb.type, lastModified: thumb.lastModified });
-          await appState.serverSetting.uploadAssets(emptySlotIndex, 'iconFile', renamedThumb);
+          await appState.serverSetting.uploadAssets(uploadedModelId, 'iconFile', renamedThumb);
           console.log('Icon uploaded.');
         }
 
@@ -236,12 +221,12 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
           guiState.startLoading(t('loadingSwappingModel') + uploadSettings.modelName);
           await appState.serverSetting.updateServerSettings({
             ...appState.serverSetting.serverSetting,
-            modelSlotIndex: emptySlotIndex
+            activeModelId: uploadedModelId
           });
           guiState.stopLoading();
         }
       } else {
-        console.error('Model upload failed - no model file found in slot after upload');
+        console.error('Model upload failed - no model file found after upload');
         guiState.showError(t('modelUploadFailed'), 'Error');
         return;
       }

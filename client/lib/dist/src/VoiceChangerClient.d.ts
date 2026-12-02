@@ -41,9 +41,10 @@ export declare class VoiceChangerClient {
     getOnnx: () => Promise<import("./const").OnnxExporterInfo>;
     mergeModel: (req: MergeModelRequest) => Promise<import("./const").ServerInfo>;
     updateModelDefault: () => Promise<import("./const").ServerInfo>;
-    updateModelInfo: (slot: number, key: string, val: string) => Promise<import("./const").ServerInfo>;
-    loadModel: (slot: number, isHalf: boolean, params: string) => Promise<import("./const").ServerInfo>;
-    deleteModel: (slot: number) => Promise<import("./const").ServerInfo>;
+    updateModelInfo: (modelId: string, key: string, val: string) => Promise<import("./const").ServerInfo>;
+    loadModel: (isHalf: boolean, params: string) => Promise<import("./const").ServerInfo>;
+    deleteModel: (modelId: string) => Promise<import("./const").ServerInfo>;
+    reorderModels: (order: string[]) => Promise<import("./const").ServerInfo>;
     updateServerSettings: (key: ServerSettingKey, val: string) => Promise<import("./const").ServerInfo>;
     uploadFile: (buf: ArrayBuffer, filename: string, onprogress: (progress: number, end: boolean) => void) => Promise<number>;
     uploadFile2: (dir: string, file: File, onprogress: (progress: number, end: boolean) => void) => Promise<unknown>;

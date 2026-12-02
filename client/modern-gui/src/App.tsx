@@ -24,10 +24,10 @@ function App(): JSX.Element {
     }
   }, [appState.errorMessage, showError, appState]);
 
-  // Auto-restore formant profile when model slot changes (server-authoritative first)
+  // Auto-restore formant profile when active model changes (server-authoritative first)
   useEffect(() => {
-    const slotIndex = appState.serverSetting?.serverSetting?.modelSlotIndex;
-    if (slotIndex === undefined || slotIndex === -1) return;
+    const activeModelId = appState.serverSetting?.serverSetting?.activeModelId;
+    if (!activeModelId) return;
 
     let cancelled = false;
     const restoreFormantProfile = async () => {
@@ -39,9 +39,8 @@ function App(): JSX.Element {
         if (cancelled) return;
 
         const binding =
-          syncedBindings[slotIndex] ??
-          syncedBindings[String(slotIndex)] ??
-          getFormantBinding(slotIndex);
+          syncedBindings[activeModelId] ??
+          getFormantBinding(activeModelId);
 
         if (binding && binding.targetProfileId && binding.inputProfileId) {
           const targetProfile =
@@ -67,7 +66,7 @@ function App(): JSX.Element {
               formantProfilePitchOffset: binding.pitchOffset !== undefined ? binding.pitchOffset : (currentSetting.formantProfilePitchOffset ?? 0.0),
               formantProfilePitchMode: binding.pitchMode ?? currentSetting.formantProfilePitchMode ?? 'speech'
             });
-            console.log(`Auto-loaded Match EQ profiles for model slot ${slotIndex}, active: ${isActive}`);
+            console.log(`Auto-loaded Match EQ profiles for model ${activeModelId}, active: ${isActive}`);
           } else if (appState.serverSetting?.serverSetting?.formantProfileActive) {
             appState.serverSetting.updateServerSettings({
               ...appState.serverSetting.serverSetting,
@@ -91,7 +90,7 @@ function App(): JSX.Element {
     return () => {
       cancelled = true;
     };
-  }, [appState.serverSetting?.serverSetting?.modelSlotIndex]);
+  }, [appState.serverSetting?.serverSetting?.activeModelId]);
 
   // ---------------- Render ----------------
 

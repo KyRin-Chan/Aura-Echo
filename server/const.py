@@ -138,5 +138,3 @@ def _resolve_version() -> str:
 
 def get_version():
     return _resolve_version()
-
-MAX_SLOT_NUM = 500

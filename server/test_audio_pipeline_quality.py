@@ -1656,7 +1656,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
         from voice_changer.VoiceChangerManager import VoiceChangerManager
 
         slot_info = RVCModelSlot(
-            slotIndex=0,
+            modelId="0",
             voiceChangerType="RVC",
             defaultTune=4.0,
             defaultFormantShift=1.2,
@@ -1693,19 +1693,19 @@ class TestAudioPipelineQuality(unittest.TestCase):
                     saved_data = json.load(f)
                 self.assertAlmostEqual(float(saved_data["protect"]), 0.25, places=6)
 
-                # 2. Initializing a model slot updates per-model defaults without overwriting protect
-                mgr.initialize(0)
+                # 2. Initializing a model updates per-model defaults without overwriting protect
+                mgr.initialize("0")
                 self.assertAlmostEqual(mgr.settings.tran, 4.0, places=6)
                 self.assertAlmostEqual(mgr.settings.formantShift, 1.2, places=6)
                 self.assertAlmostEqual(mgr.settings.indexRatio, 0.6, places=6)
                 self.assertAlmostEqual(mgr.settings.protect, 0.25, places=6)
 
-                # 3. Simulated server restart reloads stored_setting.json and runs initialize(0)
+                # 3. Simulated server restart reloads stored_setting.json and runs initialize("0")
                 restarted_settings = VoiceChangerSettings()
                 with open(stored_path, "r", encoding="utf-8") as f:
                     restarted_settings.set_properties(json.load(f))
                 restarted_mgr = _make_stub_manager(restarted_settings)
-                restarted_mgr.initialize(0)
+                restarted_mgr.initialize("0")
                 self.assertAlmostEqual(restarted_mgr.settings.protect, 0.25, places=6)
 
                 # 4. get_model_current() only exposes per-model defaults, not defaultProtect
@@ -2657,7 +2657,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
             settings.formantProfilePitchScale = 1.0
             settings.formantProfilePitchOffset = 0.0
 
-            slot = RVCModelSlot(slotIndex=0, samplingRate=40000, f0=True, embChannels=768)
+            slot = RVCModelSlot(modelId="0", samplingRate=40000, f0=True, embChannels=768)
             rvc = RVCr2(slot, settings)
             rvc.pipeline = pipe
             rvc.resampler_in = lambda x: x
@@ -3310,7 +3310,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
             settings.formantProfileActive = True
             settings.formantProfileFormantShift = -1.5
 
-            slot = RVCModelSlot(slotIndex=0, samplingRate=40000, f0=True, embChannels=768)
+            slot = RVCModelSlot(modelId="0", samplingRate=40000, f0=True, embChannels=768)
             rvc = RVCr2(slot, settings)
             rvc.pipeline = pipe
             rvc.resampler_in = CausalPolyphaseResampler(16000, 16000)
@@ -4086,7 +4086,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
             )
             props = LoadModelParams(
                 voiceChangerType="RVC",
-                slot=0,
+                modelId="0",
                 files=[LoadModelParamFile(name="with_author.pth", kind="rvcModel", dir="")],
                 params={},
             )
@@ -4101,7 +4101,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
                 # Reload converted .safetensors directly
                 props_sf = LoadModelParams(
                     voiceChangerType="RVC",
-                    slot=0,
+                    modelId="0",
                     files=[LoadModelParamFile(name="with_author.safetensors", kind="rvcModel", dir="")],
                     params={},
                 )
@@ -4121,7 +4121,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
             )
             props_no_author = LoadModelParams(
                 voiceChangerType="RVC",
-                slot=0,
+                modelId="0",
                 files=[LoadModelParamFile(name="no_author.pth", kind="rvcModel", dir="")],
                 params={},
             )
@@ -4176,15 +4176,15 @@ class TestAudioPipelineQuality(unittest.TestCase):
                 self.assertEqual(slot_onnx.author, expected_author)
 
             # 4. saveSlotInfo / loadSlotInfo round-trip & legacy params.json fallback
-            saveSlotInfo(tmpdir, 0, slot_pth)
-            loaded = loadSlotInfo(tmpdir, 0)
+            saveSlotInfo(tmpdir, "0", slot_pth)
+            loaded = loadSlotInfo(tmpdir, "0")
             self.assertEqual(loaded.author, "Alice")
 
             params_path = slot_dir / "params.json"
             legacy_data = json.loads(params_path.read_text(encoding="utf-8"))
             legacy_data.pop("author", None)
             params_path.write_text(json.dumps(legacy_data), encoding="utf-8")
-            loaded_legacy = loadSlotInfo(tmpdir, 0)
+            loaded_legacy = loadSlotInfo(tmpdir, "0")
             self.assertEqual(loaded_legacy.author, "")
 
 

@@ -19,7 +19,7 @@ class LoadModelParamFile:
 @dataclass
 class LoadModelParams:
     voiceChangerType: VoiceChangerType
-    slot: int
     files: list[LoadModelParamFile]
     params: dict
+    modelId: str = ""
     embedder: str | None = None

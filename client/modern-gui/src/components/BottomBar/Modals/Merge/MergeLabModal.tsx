@@ -32,8 +32,7 @@ function MergeLabModal({ appState, guiState, showMerge, setShowMerge }: MergeLab
 
   // Merge configuration state
   const [downloadModel, setDownloadModel] = useState<boolean>(true);
-  const [saveToMergeSlot, setSaveToMergeSlot] = useState<boolean>(false);
-  const [saveToEmptySlot, setSaveToEmptySlot] = useState<boolean>(false);
+  const [saveToModelList, setSaveToModelList] = useState<boolean>(false);
 
   // ---------------- Functions ----------------
 
@@ -56,21 +55,6 @@ function MergeLabModal({ appState, guiState, showMerge, setShowMerge }: MergeLab
     });
   };
 
-  // Get empty slots
-  const getEmptySlots = (): RVCModelSlot[] => {
-    if (!appState.serverSetting.serverSetting.modelSlots) return [];
-
-    return appState.serverSetting.serverSetting.modelSlots.filter((slot: RVCModelSlot) => {
-      return !slot.name || slot.name.length === 0;
-    });
-  };
-
-  // Get first empty slot
-  const getFirstEmptySlot = (): RVCModelSlot | null => {
-    const emptySlots = getEmptySlots();
-    return emptySlots.length > 0 ? emptySlots[0] : null;
-  };
-
   // ---------------- Handlers ----------------
 
   // Handle filter change
@@ -80,19 +64,19 @@ function MergeLabModal({ appState, guiState, showMerge, setShowMerge }: MergeLab
 
   // Handle model toggle
   const handleModelToggle = (slot: RVCModelSlot) => {
-    const isSelected = selectedModels.some(m => m.slot.slotIndex === slot.slotIndex);
+    const isSelected = selectedModels.some(m => m.slot.modelId === slot.modelId);
 
     if (isSelected) {
-      setSelectedModels(selectedModels.filter(m => m.slot.slotIndex !== slot.slotIndex));
+      setSelectedModels(selectedModels.filter(m => m.slot.modelId !== slot.modelId));
     } else {
       setSelectedModels([...selectedModels, { slot, percentage: 50 }]);
     }
   };
 
   // Handle percentage change
-  const handlePercentageChange = (slotIndex: number, percentage: number) => {
+  const handlePercentageChange = (modelId: string, percentage: number) => {
     setSelectedModels(selectedModels.map(m =>
-      m.slot.slotIndex === slotIndex
+      m.slot.modelId === modelId
         ? { ...m, percentage }
         : m
     ));
@@ -108,14 +92,13 @@ function MergeLabModal({ appState, guiState, showMerge, setShowMerge }: MergeLab
     setSampleRate(40000);
     setSearchText('');
     setDownloadModel(true);
-    setSaveToMergeSlot(false);
-    setSaveToEmptySlot(false);
+    setSaveToModelList(false);
   };
 
   // Handle merge
   const handleMerge = async () => {
     try {
-      if (downloadModel || saveToEmptySlot || saveToMergeSlot) {
+      if (downloadModel || saveToModelList) {
         // Handle file operations efficiently - fetch once if needed
         let mergedModelBlob: Blob | null = null;
 
@@ -129,7 +112,7 @@ function MergeLabModal({ appState, guiState, showMerge, setShowMerge }: MergeLab
           voiceChangerType: VoiceChangerType.RVC,
           command: "mix",
           files: validMergeElements.map(x => ({
-            slotIndex: x.slot.slotIndex,
+            modelId: x.slot.modelId,
             strength: x.percentage / 100
           })),
         });
@@ -153,22 +136,13 @@ function MergeLabModal({ appState, guiState, showMerge, setShowMerge }: MergeLab
           guiState.showError(t('modelsDownloadedSuccess'), 'Confirm');
         }
 
-        // Upload to slot if requested
-        if (saveToEmptySlot || saveToMergeSlot) {
-          let slotIndex = saveToEmptySlot ? getFirstEmptySlot() : 499;
-
-          if (saveToEmptySlot && !slotIndex) {
-            guiState.showError(t('noEmptySlotsForSaving'), 'Error');
-            return;
-          }
-
+        // Upload to model list if requested
+        if (saveToModelList) {
           // Create a File object from the already fetched blob
           const mergedModelFile = new File([mergedModelBlob], "merged.pth", { type: "application/octet-stream" });
 
-          // Save the merged model to the specified slot
           const uploadSettingsData: ModelUploadSetting & { embedder: string } = {
             voiceChangerType: VoiceChangerType.RVC,
-            slot: saveToEmptySlot ? getFirstEmptySlot()?.slotIndex! : 499,
             files: [{ kind: "rvcModel" as ModelFileKind, file: mergedModelFile, dir: "" }],
             params: {},
             embedder: selectedEmbedder
@@ -190,7 +164,6 @@ function MergeLabModal({ appState, guiState, showMerge, setShowMerge }: MergeLab
   // ---------------- Render ----------------
 
   const filteredModels = getFilteredModels();
-  const emptySlots = getEmptySlots();
 
   return (
     <GenericModal
@@ -228,11 +201,8 @@ function MergeLabModal({ appState, guiState, showMerge, setShowMerge }: MergeLab
         <MergeConfiguration
           downloadModel={downloadModel}
           setDownloadModel={setDownloadModel}
-          saveToMergeSlot={saveToMergeSlot}
-          setSaveToMergeSlot={setSaveToMergeSlot}
-          saveToEmptySlot={saveToEmptySlot}
-          setSaveToEmptySlot={setSaveToEmptySlot}
-          emptySlots={emptySlots}
+          saveToModelList={saveToModelList}
+          setSaveToModelList={setSaveToModelList}
         />
 
         <MergeModelList

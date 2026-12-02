@@ -3,8 +3,10 @@ import os
 import sys
 import shutil
 import threading
+import uuid
 import numpy as np
 import logging
+from data.ModelSlot import _validate_model_id
 from voice_changer.Local.ServerAudio import ServerAudio, ServerAudioCallbacks
 from voice_changer.ModelSlotManager import ModelSlotManager
 from const import STORED_SETTING_FILE, UPLOAD_DIR
@@ -152,7 +154,7 @@ class VoiceChangerManager(ServerAudioCallbacks):
 
         if not defer_model_init:
             # Initialize the voice changer
-            self.initialize(self.settings.modelSlotIndex)
+            self.initialize(self.settings.activeModelId)
             # Initialize mixer tracks from existing sound slots
             try:
                 self._refresh_audio_mixer()
@@ -167,7 +169,7 @@ class VoiceChangerManager(ServerAudioCallbacks):
 
             def _run_init():
                 try:
-                    self.initialize(self.settings.modelSlotIndex)
+                    self.initialize(self.settings.activeModelId)
                 except Exception as e:
                     logger.exception(f"Deferred model initialization failed: {e}")
                 try:
@@ -192,10 +194,12 @@ class VoiceChangerManager(ServerAudioCallbacks):
             cls._instance = cls(defer_model_init=defer_model_init)
         return cls._instance
 
-    async def load_model(self, params: LoadModelParams):
+    async def load_model(self, params: LoadModelParams) -> str | None:
+        model_id = _validate_model_id(params.modelId) if params.modelId else uuid.uuid4().hex[:12]
+        params.modelId = model_id
         slotDir = os.path.join(
             self.params.model_dir,
-            str(params.slot),
+            model_id,
         )
         if os.path.isdir(slotDir):
             shutil.rmtree(slotDir)
@@ -206,7 +210,7 @@ class VoiceChangerManager(ServerAudioCallbacks):
             srcPath = os.path.join(UPLOAD_DIR, file.dir, file.name)
             dstDir = os.path.join(
                 self.params.model_dir,
-                str(params.slot),
+                model_id,
                 file.dir,
             )
             dstPath = os.path.join(dstDir, sanitized_name)
@@ -221,11 +225,12 @@ class VoiceChangerManager(ServerAudioCallbacks):
             slotInfo = RVCModelSlotGenerator.load_model(params)
             if slotInfo is None:
                 logger.info("Failed to load model, skipping save")
-                return False
-            self.modelSlotManager.save_model_slot(params.slot, slotInfo)
+                return None
+            self.modelSlotManager.save_model_slot(model_id, slotInfo)
+            self.modelSlotManager.append_to_order(model_id)
 
         logger.info(f"params, {params}")
-        return True
+        return model_id
 
     def get_info(self):
         data = self.settings.to_dict()
@@ -267,12 +272,14 @@ class VoiceChangerManager(ServerAudioCallbacks):
 
         return data
 
-    def initialize(self, val: int):
+    def initialize(self, model_id: str):
+        if not model_id:
+            return
         try:
             with self.device_manager.lock:
-                slotInfo = self.modelSlotManager.get_slot_info(val)
+                slotInfo = self.modelSlotManager.get_slot_info(model_id)
                 if slotInfo is None or slotInfo.voiceChangerType is None:
-                    logger.warning(f"Model slot is not found {val}")
+                    logger.warning(f"Model is not found {model_id}")
                     return
 
                 self.settings.set_properties({
@@ -347,8 +354,8 @@ class VoiceChangerManager(ServerAudioCallbacks):
                 logger.warning(f"Failed to prebuild audioEffects: {e}")
 
         with self.device_manager.lock:
-            if key == "modelSlotIndex":
-                logger.info(f"Model slot is changed {old_value} -> {val}")
+            if key == "activeModelId":
+                logger.info(f"Active model is changed {old_value} -> {val}")
                 self.initialize(val)
             elif key == 'gpu':
                 self.device_manager.set_device(val)
@@ -456,8 +463,8 @@ class VoiceChangerManager(ServerAudioCallbacks):
                         torch.cuda.empty_cache()
                     except Exception as cache_err:
                         logger.debug(f"CUDA empty_cache during recovery failed: {cache_err}")
-                    # Force re-initialize of the active slot to rebuild pipeline
-                    self.initialize(self.settings.modelSlotIndex)
+                    # Force re-initialize of the active model to rebuild pipeline
+                    self.initialize(self.settings.activeModelId)
                 except Exception as reinit_err:
                     logger.error(f"Failed to auto-recover CUDA context: {reinit_err}")
             return np.zeros(1, dtype=np.float32), 0, [0, 0, 0], ('Exception', format_exc())
@@ -492,11 +499,9 @@ class VoiceChangerManager(ServerAudioCallbacks):
         req = json.loads(request)
         req = ModelMergerRequest(**req)
         req.files = [MergeElement(**f) for f in req.files]
-        # Slots range is 0-499
-        slot = len(self.modelSlotManager.getAllSlotInfo()) - 1
         if req.voiceChangerType == "RVC":
             from voice_changer.RVC.RVCModelMerger import RVCModelMerger
-            RVCModelMerger.merge_models(self.params, req, slot)
+            RVCModelMerger.merge_models(self.params, req)
         return self.get_info()
 
     def setEmitTo(self, emitTo: Callable[[Any], None]):
@@ -508,31 +513,29 @@ class VoiceChangerManager(ServerAudioCallbacks):
             self.progressEmitFuncs.append(fn)
 
     def update_model_default(self):
-        # self.vc.update_model_default()
+        if not self.settings.activeModelId:
+            return self.get_info()
         current_settings = self.vc.get_current_model_settings()
         for setting in current_settings:
-            self.modelSlotManager.update_model_info(self.settings.modelSlotIndex, **setting)
+            self.modelSlotManager.update_model_info(self.settings.activeModelId, **setting)
         return self.get_info()
 
     def update_model_info(self, newData: str):
-        # Accept JSON string with keys: slot, key, val
+        # Accept JSON string with keys: modelId, key, val
         try:
             data = json.loads(newData) if isinstance(newData, str) else newData
         except Exception:
             data = newData
 
-        # Backward compatibility: allow passing dict directly or list of settings
         if isinstance(data, list):
             for setting in data:
-                # expected: {"key": "...", "val": any}
-                self.modelSlotManager.update_model_info(self.settings.modelSlotIndex, setting.get("key"), setting.get("val"))
+                self.modelSlotManager.update_model_info(self.settings.activeModelId, setting.get("key"), setting.get("val"))
         elif isinstance(data, dict):
-            slot = int(data.get("slot", self.settings.modelSlotIndex))
+            model_id = str(data.get("modelId", self.settings.activeModelId))
             key = data.get("key")
             val = data.get("val")
-            self.modelSlotManager.update_model_info(slot, key, val)
+            self.modelSlotManager.update_model_info(model_id, key, val)
         else:
-            # If an unexpected payload arrives, do nothing graceful
             logger.warning(f"update_model_info received unsupported payload: {type(data)}")
 
         return self.get_info()
@@ -542,21 +545,29 @@ class VoiceChangerManager(ServerAudioCallbacks):
         self.modelSlotManager.store_model_assets(params_dict)
         return self.get_info()
 
-    def delete_model(self, slot: int) -> dict:
+    def delete_model(self, model_id: str) -> dict:
         try:
-            slot_dir = os.path.join(self.params.model_dir, str(slot))
+            clean_id = _validate_model_id(model_id)
+            slot_dir = os.path.join(self.params.model_dir, clean_id)
             if os.path.exists(slot_dir):
-                logger.info(f"Deleting model slot {slot} from {slot_dir}")
+                logger.info(f"Deleting model {clean_id} from {slot_dir}")
                 shutil.rmtree(slot_dir)
-                logger.info(f"Successfully deleted model slot {slot}")
-                return self.get_info()
+                logger.info(f"Successfully deleted model {clean_id}")
             else:
-                logger.warning(f"Attempted to delete non-existent model slot {slot}")
-                return self.get_info()
+                logger.warning(f"Attempted to delete non-existent model {clean_id}")
+            self.modelSlotManager.remove_from_order(clean_id)
+            if self.settings.activeModelId == clean_id:
+                self.settings.activeModelId = ""
+                self.store_setting()
+            return self.get_info()
         except Exception as e:
-            error_msg = f"Error deleting model slot {slot}: {str(e)}"
+            error_msg = f"Error deleting model {model_id}: {str(e)}"
             logger.error(error_msg)
             return self.get_info()
+
+    def reorder_models(self, order: list[str]) -> dict:
+        self.modelSlotManager.reorder_models(order)
+        return self.get_info()
 
     # ---------------- Sounds (Background Assets) ----------------
 

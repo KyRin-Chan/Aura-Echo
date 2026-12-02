@@ -84,7 +84,7 @@ class VoiceChangerSettings:
         return self._version
 
     # General settings
-    _modelSlotIndex: int = -1
+    _activeModelId: str = ""
 
     _outputSampleRate: int = 48000
     _inputSampleRate: int = 48000
@@ -103,12 +103,12 @@ class VoiceChangerSettings:
     _recordIO: int = 0
 
     @property
-    def modelSlotIndex(self):
-        return self._modelSlotIndex
+    def activeModelId(self):
+        return self._activeModelId
 
-    @modelSlotIndex.setter
-    def modelSlotIndex(self, idx: str):
-        self._modelSlotIndex = int(idx)
+    @activeModelId.setter
+    def activeModelId(self, val: Any):
+        self._activeModelId = str(val).strip() if val is not None else ""
 
     @property
     def inputSampleRate(self):

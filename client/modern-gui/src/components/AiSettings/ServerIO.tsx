@@ -386,7 +386,7 @@ function ServerIO({ appState }: ServerIOProps): JSX.Element {
 
     if (isServerMode) {
       if (!isConverting) {
-        if (appState.serverSetting.serverSetting.modelSlotIndex === -1) {
+        if (!appState.serverSetting.serverSetting.activeModelId) {
           showError(t('selectModelFirst'), 'Warning');
           return;
         }
@@ -429,7 +429,7 @@ function ServerIO({ appState }: ServerIOProps): JSX.Element {
       if (!audioEl) return;
 
       if (!isConverting) {
-        if (appState.serverSetting.serverSetting.modelSlotIndex === -1) {
+        if (!appState.serverSetting.serverSetting.activeModelId) {
           showError(t('selectModelFirst'), 'Warning');
           return;
         }

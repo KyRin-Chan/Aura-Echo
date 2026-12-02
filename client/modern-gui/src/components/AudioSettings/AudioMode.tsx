@@ -74,7 +74,7 @@ function AudioMode({ audioState, setAudioState }: AudioModeProps): JSX.Element {
   const selectClientMode = async () => {
     if (!isClientAudioAvailable || uiContext.isConverting) return;
     const srvSetting = appState.serverSetting.serverSetting;
-    const needsWarmup = (srvSetting?.modelSlotIndex ?? -1) !== -1 && srvSetting?.serverAudioSampleRate !== 48000;
+    const needsWarmup = Boolean(srvSetting?.activeModelId) && srvSetting?.serverAudioSampleRate !== 48000;
     setAudioState("client");
     if (needsWarmup) uiContext.startLoading(t('warmingUpPipeline'));
     try {
@@ -91,7 +91,7 @@ function AudioMode({ audioState, setAudioState }: AudioModeProps): JSX.Element {
   const selectServerMode = async () => {
     if (!isServerAudioAvailable || uiContext.isConverting) return;
     const srvSetting = appState.serverSetting.serverSetting;
-    const needsWarmup = (srvSetting?.modelSlotIndex ?? -1) !== -1 && srvSetting?.serverAudioSampleRate !== 48000;
+    const needsWarmup = Boolean(srvSetting?.activeModelId) && srvSetting?.serverAudioSampleRate !== 48000;
     setAudioState("server");
     if (needsWarmup) uiContext.startLoading(t('warmingUpPipeline'));
     try {

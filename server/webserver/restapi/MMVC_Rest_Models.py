@@ -20,27 +20,27 @@ class MMVC_Rest_Models:
         self.router.add_api_route("/update_model_info", self.post_update_model_info, methods=["POST"])
         self.router.add_api_route("/upload_model_assets", self.post_upload_model_assets, methods=["POST"])
         self.router.add_api_route("/delete_model", self.delete_model, methods=["POST"])
+        self.router.add_api_route("/reorder_models", self.post_reorder_models, methods=["POST"])
 
     async def post_load_model(
         self,
-        slot: int = Form(...),
         isHalf: bool = Form(...),
         params: str = Form(...),
     ):
         try:
             paramDict = json.loads(params)
-            logger.info(f"paramDict", paramDict)
+            logger.info(f"paramDict: {paramDict}")
             loadModelparams = LoadModelParams(**paramDict)
             loadModelparams.files = [LoadModelParamFile(**x) for x in paramDict["files"]]
-            # logger.info(f"paramDict", loadModelparams)
 
-            result = await self.voiceChangerManager.load_model(loadModelparams)
-            if not result:
+            model_id = await self.voiceChangerManager.load_model(loadModelparams)
+            if not model_id:
                 return JSONResponse(
                     status_code=400,
                     content={"status": "error", "message": "Failed to load model."}
                 )
             info = self.voiceChangerManager.get_info()
+            info["uploadedModelId"] = model_id
             json_compatible_item_data = jsonable_encoder(info)
             return JSONResponse(content=json_compatible_item_data)
         except Exception as e:
@@ -87,10 +87,28 @@ class MMVC_Rest_Models:
         except Exception as e:
             logger.exception(e)
 
-    def delete_model(self, slot: int = Form(...)):
+    def delete_model(self, modelId: str = Form(...)):
         try:
-            info = self.voiceChangerManager.delete_model(slot)
+            info = self.voiceChangerManager.delete_model(modelId)
             json_compatible_item_data = jsonable_encoder(info)
             return JSONResponse(content=json_compatible_item_data)
         except Exception as e:
             logger.exception(e)
+
+    def post_reorder_models(self, order: str = Form(...)):
+        try:
+            order_list = json.loads(order)
+            if not isinstance(order_list, list):
+                return JSONResponse(
+                    status_code=400,
+                    content={"status": "error", "message": "order must be a JSON array"},
+                )
+            info = self.voiceChangerManager.reorder_models(order_list)
+            json_compatible_item_data = jsonable_encoder(info)
+            return JSONResponse(content=json_compatible_item_data)
+        except Exception as e:
+            logger.exception(e)
+            return JSONResponse(
+                status_code=400,
+                content={"status": "error", "message": str(e)},
+            )

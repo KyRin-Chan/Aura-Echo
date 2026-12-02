@@ -21,7 +21,7 @@ export type ModelFile = {
 
 export type ModelUploadSetting = {
     voiceChangerType: VoiceChangerType;
-    slot: number;
+    modelId?: string;
     files: ModelFile[];
     embedder: string
     params: any;
@@ -53,7 +53,7 @@ export type BackgroundSoundsUploadSettingForServer = Omit<BackgroundSoundsUpload
 
 
 type AssetUploadSetting = {
-    slot: number;
+    modelId: string;
     name: ModelAssetName;
     file: string;
 };
@@ -116,17 +116,18 @@ export type ServerSettingState = {
     reloadServerInfo: () => Promise<any>;
     uploadBackgroundSound: (setting: BackgroundSoundsUploadSetting) => Promise<void>;
     uploadModel: (setting: ModelUploadSetting) => Promise<ServerInfo>;
-    deleteModel: (slot: number) => Promise<void>;
+    deleteModel: (modelId: string) => Promise<void>;
+    reorderModels: (order: string[]) => Promise<ServerInfo>;
     uploadProgress: number;
     isUploading: boolean;
 
     getOnnx: () => Promise<OnnxExporterInfo>;
     mergeModel: (request: MergeModelRequest) => Promise<ServerInfo>;
     updateModelDefault: () => Promise<ServerInfo>;
-    updateModelInfo: (slot: number, key: string, val: string) => Promise<ServerInfo>;
+    updateModelInfo: (modelId: string, key: string, val: string) => Promise<ServerInfo>;
     updateSoundInfo: (slot: string, key: string, val: string) => Promise<ServerInfo>;
     deleteSound: (soundId: string) => Promise<ServerInfo>;
-    uploadAssets: (slot: number, name: ModelAssetName, file: File) => Promise<void>;
+    uploadAssets: (modelId: string, name: ModelAssetName, file: File) => Promise<void>;
 
     //Pretrained
     downloadPretrained: (model_key: string) => Promise<ServerInfo>;
@@ -226,48 +227,61 @@ export const useServerSetting = (props: UseServerSettingProps): ServerSettingSta
             setUploadProgress(0);
             setIsUploading(true);
 
-            const progRate = 1 / setting.files.length;
-            for (let i = 0; i < setting.files.length; i++) {
-                const progOffset = 100 * i * progRate;
-                await _uploadFile2(
-                    setting.files[i].file,
-                    (progress: number, _end: boolean) => {
-                        setUploadProgress(progress * progRate + progOffset);
-                    },
-                    setting.files[i].dir
-                );
-            }
-            const params: ModelUploadSettingForServer = {
-                voiceChangerType: setting.voiceChangerType,
-                slot: setting.slot,
-                params: setting.params,
-                embedder: setting.embedder,
-                files: setting.files.map((f) => ({
-                    name: f.file.name,
-                    kind: f.kind,
-                    dir: f.dir
-                }))
-            };
+            try {
+                const progRate = setting.files.length > 0 ? 1 / setting.files.length : 1;
+                for (let i = 0; i < setting.files.length; i++) {
+                    const progOffset = 100 * i * progRate;
+                    await _uploadFile2(
+                        setting.files[i].file,
+                        (progress: number, _end: boolean) => {
+                            setUploadProgress(progress * progRate + progOffset);
+                        },
+                        setting.files[i].dir
+                    );
+                }
+                const params: ModelUploadSettingForServer = {
+                    voiceChangerType: setting.voiceChangerType,
+                    modelId: setting.modelId,
+                    params: setting.params,
+                    embedder: setting.embedder,
+                    files: setting.files.map((f) => ({
+                        name: f.file.name,
+                        kind: f.kind,
+                        dir: f.dir
+                    }))
+                };
 
-            await props.voiceChangerClient.loadModel(0, false, JSON.stringify(params));
-
-            setUploadProgress(0);
-            setIsUploading(false);
-            const serverInfo = await reloadServerInfo();
-            if (!serverInfo) {
-                throw new Error('Failed to reload server info after model upload');
+                const res = await props.voiceChangerClient.loadModel(false, JSON.stringify(params));
+                if (!res) {
+                    throw new Error('Failed to load model after upload');
+                }
+                setServerSetting(res);
+                return res;
+            } finally {
+                setUploadProgress(0);
+                setIsUploading(false);
             }
-            return serverInfo;
         };
     }, [props.voiceChangerClient]);
 
     const deleteModel = useMemo(() => {
-        return async (slot: number) => {
+        return async (modelId: string) => {
             if (!props.voiceChangerClient) {
                 return;
             }
-            await props.voiceChangerClient.deleteModel(slot);
-            reloadServerInfo();
+            const res = await props.voiceChangerClient.deleteModel(modelId);
+            setServerSetting(res);
+        };
+    }, [props.voiceChangerClient]);
+
+    const reorderModels = useMemo(() => {
+        return async (order: string[]): Promise<ServerInfo> => {
+            if (!props.voiceChangerClient) {
+                throw new Error('Voice changer client not initialized');
+            }
+            const serverInfo = await props.voiceChangerClient.reorderModels(order);
+            setServerSetting(serverInfo);
+            return serverInfo;
         };
     }, [props.voiceChangerClient]);
 
@@ -303,14 +317,14 @@ export const useServerSetting = (props: UseServerSettingProps): ServerSettingSta
 
 
     const uploadAssets = useMemo(() => {
-        return async (slot: number, name: ModelAssetName, file: File) => {
+        return async (modelId: string, name: ModelAssetName, file: File) => {
             if (!props.voiceChangerClient) return;
 
             await _uploadFile2(file, (progress: number, _end: boolean) => {
                 console.log(progress, _end);
             });
             const assetUploadSetting: AssetUploadSetting = {
-                slot,
+                modelId,
                 name,
                 file: file.name,
             };
@@ -343,8 +357,8 @@ export const useServerSetting = (props: UseServerSettingProps): ServerSettingSta
         setServerSetting(serverInfo);
         return serverInfo;
     };
-    const updateModelInfo = async (slot: number, key: string, val: string) => {
-        const serverInfo = await props.voiceChangerClient!.updateModelInfo(slot, key, val);
+    const updateModelInfo = async (modelId: string, key: string, val: string) => {
+        const serverInfo = await props.voiceChangerClient!.updateModelInfo(modelId, key, val);
         setServerSetting(serverInfo);
         return serverInfo;
     };
@@ -404,5 +418,6 @@ export const useServerSetting = (props: UseServerSettingProps): ServerSettingSta
         cancelTensorRTDownload,
         deleteTensorRT,
         deleteModel,
+        reorderModels,
     };
 };

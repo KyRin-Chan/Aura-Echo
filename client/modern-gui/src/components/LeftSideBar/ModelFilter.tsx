@@ -10,19 +10,20 @@ import { formatEmbedderName } from "../../utils/modelMetadata";
 interface ModelFilterProps {
   appState: ClientState;
   setFilteredAndSortedModels: (models: RVCModelSlot[]) => void;
+  setIsDragSortEnabled?: (enabled: boolean) => void;
 }
 
-type SortOption = 'slot' | 'name';
+type SortOption = 'custom' | 'name';
 type SampleRateFilter = number | 'All';
 
-function ModelFilter({ appState, setFilteredAndSortedModels }: ModelFilterProps) {
+function ModelFilter({ appState, setFilteredAndSortedModels, setIsDragSortEnabled }: ModelFilterProps) {
   const sortOptions = [
-    { value: 'slot', label: t('sortSlotOption') },
+    { value: 'custom', label: t('sortCustomOption') },
     { value: 'name', label: t('sortNameOption') }
   ];
   // ---------------- State ----------------
   const [searchTerm, setSearchTerm] = useState('');
-  const [currentSort, setCurrentSort] = useState<SortOption>('slot');
+  const [currentSort, setCurrentSort] = useState<SortOption>('custom');
   const [typeVersionFilter, setTypeVersionFilter] = useState<string>('All');
   const [rateFilter, setRateFilter] = useState<SampleRateFilter>('All');
   const [embedderFilter, setEmbedderFilter] = useState<string>('All');
@@ -31,22 +32,16 @@ function ModelFilter({ appState, setFilteredAndSortedModels }: ModelFilterProps)
 
   // ---------------- Hooks ----------------
 
-  // Extract and validate RVC models from server state
+  // Extract and validate RVC models from server state (preserving server order)
   const localModels: RVCModelSlot[] = useMemo(() => {
     if (appState.serverSetting?.serverSetting?.modelSlots) {
-      return appState.serverSetting.serverSetting.modelSlots
-        .filter(
-          (slot: ModelSlotUnion): slot is RVCModelSlot =>
-            slot.voiceChangerType === VoiceChangerType.RVC &&
-            slot.name !== '' &&
-            typeof slot.slotIndex === 'number'
-        )
-        .map(
-          (slot: RVCModelSlot): RVCModelSlot => ({
-            ...slot,
-            slotIndex: slot.slotIndex as number
-          })
-        );
+      return appState.serverSetting.serverSetting.modelSlots.filter(
+        (slot: ModelSlotUnion): slot is RVCModelSlot =>
+          slot.voiceChangerType === VoiceChangerType.RVC &&
+          slot.name !== '' &&
+          typeof slot.modelId === 'string' &&
+          slot.modelId.length > 0
+      );
     }
     return [];
   }, [appState.serverSetting?.serverSetting?.modelSlots]);
@@ -108,15 +103,16 @@ function ModelFilter({ appState, setFilteredAndSortedModels }: ModelFilterProps)
       processedModels = processedModels.filter((model) => model.embedder === embedderFilter);
     }
 
-    processedModels.sort((a, b) => {
-      let comparison = 0;
-      if (currentSort === 'slot') {
-        comparison = a.slotIndex - b.slotIndex;
-      } else if (currentSort === 'name') {
-        comparison = a.name.localeCompare(b.name);
+    if (currentSort === 'custom') {
+      if (sortDirection === 'desc') {
+        processedModels.reverse();
       }
-      return sortDirection === 'asc' ? comparison : -comparison;
-    });
+    } else if (currentSort === 'name') {
+      processedModels.sort((a, b) => {
+        const comparison = a.name.localeCompare(b.name);
+        return sortDirection === 'asc' ? comparison : -comparison;
+      });
+    }
 
     return processedModels;
   }, [localModels, searchTerm, currentSort, typeVersionFilter, rateFilter, embedderFilter, sortDirection]);
@@ -125,6 +121,27 @@ function ModelFilter({ appState, setFilteredAndSortedModels }: ModelFilterProps)
   useEffect(() => {
     setFilteredAndSortedModels(filteredAndSortedModels);
   }, [filteredAndSortedModels, setFilteredAndSortedModels]);
+
+  // Notify parent whether free drag-and-drop reordering is active
+  useEffect(() => {
+    if (!setIsDragSortEnabled) return;
+    const isUnfilteredCustomAsc =
+      currentSort === 'custom' &&
+      sortDirection === 'asc' &&
+      searchTerm === '' &&
+      typeVersionFilter === 'All' &&
+      rateFilter === 'All' &&
+      embedderFilter === 'All';
+    setIsDragSortEnabled(isUnfilteredCustomAsc);
+  }, [
+    currentSort,
+    sortDirection,
+    searchTerm,
+    typeVersionFilter,
+    rateFilter,
+    embedderFilter,
+    setIsDragSortEnabled
+  ]);
 
   // ---------------- Render ----------------
 

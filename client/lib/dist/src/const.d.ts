@@ -139,7 +139,7 @@ export declare const ServerSettingKey: {
     readonly useTensorRT: "useTensorRT";
     readonly modelSamplingRate: "modelSamplingRate";
     readonly silenceFront: "silenceFront";
-    readonly modelSlotIndex: "modelSlotIndex";
+    readonly activeModelId: "activeModelId";
     readonly inputSampleRate: "inputSampleRate";
     readonly audioEffects: "audioEffects";
     readonly audioBackgrounds: "audioBackgrounds";
@@ -222,7 +222,7 @@ export type VoiceChangerServerSetting = {
     disableJit: number;
     useTensorRT: number;
     modelSamplingRate: ModelSamplingRate;
-    modelSlotIndex: number;
+    activeModelId: string;
     inputSampleRate: InputSampleRate;
     audioEffects: AudioEffectsConfiguration;
     audioBackgrounds: BackgroundsConfiguration;
@@ -272,7 +272,7 @@ export interface TensorRTStatus {
 export declare const embedders: ModelInfoDict;
 export declare const pitchExtractors: ModelInfoDict;
 type ModelSlot = {
-    slotIndex: number;
+    modelId: string;
     voiceChangerType: VoiceChangerType;
     name: string;
     description: string;
@@ -315,6 +315,7 @@ export type ServerAudioDevice = {
 export type ServerInfo = VoiceChangerServerSetting & {
     status: string;
     modelSlots: ModelSlotUnion[];
+    uploadedModelId?: string;
     serverAudioInputDevices: ServerAudioDevice[];
     serverAudioOutputDevices: ServerAudioDevice[];
     gpus: {
@@ -398,7 +399,7 @@ export type OnnxExporterInfo = {
     filename: string;
 };
 export type MergeElement = {
-    slotIndex: number;
+    modelId: string;
     strength: number;
 };
 export type MergeModelRequest = {

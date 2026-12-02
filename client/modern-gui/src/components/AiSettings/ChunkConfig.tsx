@@ -114,7 +114,7 @@ function ChunkConfig({ appState, uiState }: ChunkConfigProps) {
       currentAppState.trancateBuffer();
     }
 
-    const hasModel = (currentServerSetting?.modelSlotIndex ?? -1) !== -1;
+    const hasModel = Boolean(currentServerSetting?.activeModelId);
     if (hasModel) currentUiState.startLoading(t('warmingUpPipeline'));
     try {
       await currentAppState.serverSetting.updateServerSettings(payload);

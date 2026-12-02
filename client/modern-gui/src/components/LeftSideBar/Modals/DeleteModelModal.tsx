@@ -1,6 +1,6 @@
 import React, { JSX } from 'react';
 import GenericModal from '../../Modals/GenericModal';
-import { ModelUploadSetting, RVCModelSlot } from '@dannadori/voice-changer-client-js';
+import { RVCModelSlot } from '@dannadori/voice-changer-client-js';
 import { useAppState } from '../../../context/AppContext';
 import { useUIContext } from '../../../context/UIContext';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
@@ -28,7 +28,7 @@ function DeleteModelModal({ model, showModal, setShowDelete, modelDir }: DeleteM
 
   const icon =
     model.iconFile.length > 0
-      ? withCacheBuster('/model_dir/' + model.slotIndex + '/' + model.iconFile.split(/[\/\\]/).pop(), guiState.assetVersion)
+      ? withCacheBuster('/model_dir/' + model.modelId + '/' + model.iconFile.split(/[\/\\]/).pop(), guiState.assetVersion)
       : '';
   const placeholder = useInitialPlaceholder(model.name);
 
@@ -36,23 +36,7 @@ function DeleteModelModal({ model, showModal, setShowDelete, modelDir }: DeleteM
 
   // Handle confirm button click
   const handleConfirm = async () => {
-    const settings: ModelUploadSetting & { embedder: string } = {
-      voiceChangerType: 'RVC',
-      slot: model.slotIndex,
-      files: [],
-      params: {},
-      embedder: 'hubert_base'
-    };
-    appState.serverSetting.deleteModel(model.slotIndex);
-
-    if (appState.serverSetting.serverSetting.modelSlotIndex === model.slotIndex) {
-      guiState.startLoading();
-      await appState.serverSetting.updateServerSettings({
-        ...appState.serverSetting.serverSetting,
-        modelSlotIndex: 0
-      });
-      guiState.stopLoading();
-    }
+    await appState.serverSetting.deleteModel(model.modelId);
 
     guiState.showError(t('modelDeleteSuccess'), 'Confirm');
     setShowDelete(false);
@@ -100,12 +84,16 @@ function DeleteModelModal({ model, showModal, setShowDelete, modelDir }: DeleteM
             <img
               src={icon.length > 0 ? icon : placeholder}
               alt={model.name}
+              onError={(e) => {
+                if (e.currentTarget.src !== placeholder) {
+                  e.currentTarget.src = placeholder;
+                }
+              }}
               className="w-10 h-10 rounded-full object-cover flex-shrink-0 border border-outline-variant/30"
             />
             <div>
               <p className="text-sm font-semibold text-on-surface">{model.name}</p>
               <p className="text-[10px] text-on-surface-variant font-medium mt-0.5">
-                {t('slotPrefixLabel')} {model.slotIndex} •{' '}
                 {formatEmbedderName(model.embedder)} • {formatSampleRate(model.samplingRate, 'kHz')} •{' '}
                 {model.voiceChangerType || 'RVC'}
                 {model.version || '1'} • {formatVocoderName(model.vocoder)}

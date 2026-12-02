@@ -175,7 +175,7 @@ export const ServerSettingKey = {
     useTensorRT: "useTensorRT",
     modelSamplingRate: "modelSamplingRate",
     silenceFront: "silenceFront",
-    modelSlotIndex: "modelSlotIndex",
+    activeModelId: "activeModelId",
 
     inputSampleRate: "inputSampleRate",
     audioEffects: "audioEffects",
@@ -271,7 +271,7 @@ export type VoiceChangerServerSetting = {
     disableJit: number; // 0:off, 1:on
     useTensorRT: number; // 0:off, 1:on
     modelSamplingRate: ModelSamplingRate; // 32000,40000,48000
-    modelSlotIndex: number;
+    activeModelId: string;
 
     inputSampleRate: InputSampleRate;
     audioEffects: AudioEffectsConfiguration;
@@ -337,7 +337,7 @@ export const embedders: ModelInfoDict = {};
 export const pitchExtractors: ModelInfoDict = {};
 
 type ModelSlot = {
-    slotIndex: number;
+    modelId: string;
     voiceChangerType: VoiceChangerType;
     name: string;
     description: string;
@@ -383,6 +383,7 @@ export type ServerInfo = VoiceChangerServerSetting & {
     // コンフィグ対象外 (getInfoで取得のみ可能な情報)
     status: string;
     modelSlots: ModelSlotUnion[];
+    uploadedModelId?: string;
     serverAudioInputDevices: ServerAudioDevice[];
     serverAudioOutputDevices: ServerAudioDevice[];
     gpus: {
@@ -457,7 +458,7 @@ export const DefaultServerSetting: ServerInfo = {
     forceFp32: 0,
     disableJit: 0,
     useTensorRT: 0,
-    modelSlotIndex: 0,
+    activeModelId: "",
     audioEffects: [],
     audioBackgrounds: [],
     
@@ -619,7 +620,7 @@ export type OnnxExporterInfo = {
 
 // Merge
 export type MergeElement = {
-    slotIndex: number;
+    modelId: string;
     strength: number;
 };
 export type MergeModelRequest = {

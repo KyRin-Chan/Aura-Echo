@@ -65,7 +65,7 @@ function ModelSettings({
   );
 
   const [profiles, setProfiles] = useState<FormantProfile[]>([]);
-  const [bindings, setBindings] = useState<Record<string | number, ModelFormantBinding>>({});
+  const [bindings, setBindings] = useState<Record<string, ModelFormantBinding>>({});
   const [isCalibrationSlidersCollapsed, setIsCalibrationSlidersCollapsed] = useState<boolean>(true);
 
   useEffect(() => {
@@ -85,7 +85,7 @@ function ModelSettings({
     };
     loadProfilesAndBindings();
   }, [
-    appState.serverSetting?.serverSetting?.modelSlotIndex,
+    appState.serverSetting?.serverSetting?.activeModelId,
     appState.serverSetting?.serverSetting?.formantProfileActive,
     appState.serverSetting?.serverSetting?.formantProfileInputEnvelope,
     appState.serverSetting?.serverSetting?.formantProfileTargetEnvelope,
@@ -119,14 +119,14 @@ function ModelSettings({
   ]);
 
   const handleModeChange = (isCalibration: boolean) => {
-    const activeSlot = appState.serverSetting?.serverSetting?.modelSlotIndex;
+    const activeModelId = appState.serverSetting?.serverSetting?.activeModelId;
     let extraSettings: any = {};
-    if (activeSlot !== undefined && activeSlot !== -1) {
-      saveFormantBinding(activeSlot, { active: isCalibration });
+    if (activeModelId) {
+      saveFormantBinding(activeModelId, { active: isCalibration });
       setBindings(getAllFormantBindings());
 
       if (isCalibration) {
-        const currentBinding = bindings[activeSlot];
+        const currentBinding = bindings[activeModelId];
         if (currentBinding) {
           const inputProfile = profiles.find((p) => p.id === currentBinding.inputProfileId);
           const targetProfile = profiles.find((p) => p.id === currentBinding.targetProfileId);
@@ -156,11 +156,11 @@ function ModelSettings({
 
   const handleBindInputProfileChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
     const inputProfileId = e.target.value;
-    const activeSlot = appState.serverSetting?.serverSetting?.modelSlotIndex;
-    if (activeSlot === undefined || activeSlot === -1) return;
+    const activeModelId = appState.serverSetting?.serverSetting?.activeModelId;
+    if (!activeModelId) return;
 
-    const currentBinding = bindings[activeSlot] || {};
-    saveFormantBinding(activeSlot, {
+    const currentBinding = bindings[activeModelId] || {};
+    saveFormantBinding(activeModelId, {
       inputProfileId,
       active: currentBinding.active !== undefined ? currentBinding.active : true
     });
@@ -192,11 +192,11 @@ function ModelSettings({
 
   const handleBindTargetProfileChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
     const targetProfileId = e.target.value;
-    const activeSlot = appState.serverSetting?.serverSetting?.modelSlotIndex;
-    if (activeSlot === undefined || activeSlot === -1) return;
+    const activeModelId = appState.serverSetting?.serverSetting?.activeModelId;
+    if (!activeModelId) return;
 
-    const currentBinding = bindings[activeSlot] || {};
-    saveFormantBinding(activeSlot, {
+    const currentBinding = bindings[activeModelId] || {};
+    saveFormantBinding(activeModelId, {
       targetProfileId,
       active: currentBinding.active !== undefined ? currentBinding.active : true
     });
@@ -227,9 +227,9 @@ function ModelSettings({
   };
 
   const handleWarpFilterStrengthChange = (val: number) => {
-    const activeSlot = appState.serverSetting?.serverSetting?.modelSlotIndex;
-    if (activeSlot !== undefined && activeSlot !== -1) {
-      saveFormantBinding(activeSlot, { strength: val });
+    const activeModelId = appState.serverSetting?.serverSetting?.activeModelId;
+    if (activeModelId) {
+      saveFormantBinding(activeModelId, { strength: val });
       setBindings(getAllFormantBindings());
     }
 
@@ -240,9 +240,9 @@ function ModelSettings({
   };
 
   const handlePitchScaleChange = (val: number) => {
-    const activeSlot = appState.serverSetting?.serverSetting?.modelSlotIndex;
-    if (activeSlot !== undefined && activeSlot !== -1) {
-      saveFormantBinding(activeSlot, { pitchScale: val });
+    const activeModelId = appState.serverSetting?.serverSetting?.activeModelId;
+    if (activeModelId) {
+      saveFormantBinding(activeModelId, { pitchScale: val });
       setBindings(getAllFormantBindings());
     }
 
@@ -253,9 +253,9 @@ function ModelSettings({
   };
 
   const handlePitchOffsetChange = (val: number) => {
-    const activeSlot = appState.serverSetting?.serverSetting?.modelSlotIndex;
-    if (activeSlot !== undefined && activeSlot !== -1) {
-      saveFormantBinding(activeSlot, { pitchOffset: val });
+    const activeModelId = appState.serverSetting?.serverSetting?.activeModelId;
+    if (activeModelId) {
+      saveFormantBinding(activeModelId, { pitchOffset: val });
       setBindings(getAllFormantBindings());
     }
 
@@ -267,9 +267,9 @@ function ModelSettings({
 
   const handlePitchModeChange = (mode: 'speech' | 'singing') => {
     setImmediatePitchMode(mode);
-    const activeSlot = appState.serverSetting?.serverSetting?.modelSlotIndex;
-    if (activeSlot !== undefined && activeSlot !== -1) {
-      saveFormantBinding(activeSlot, { pitchMode: mode });
+    const activeModelId = appState.serverSetting?.serverSetting?.activeModelId;
+    if (activeModelId) {
+      saveFormantBinding(activeModelId, { pitchMode: mode });
       setBindings(getAllFormantBindings());
     }
 
@@ -280,9 +280,9 @@ function ModelSettings({
   };
 
   const handleCalFormantShiftChange = (val: number) => {
-    const activeSlot = appState.serverSetting?.serverSetting?.modelSlotIndex;
-    if (activeSlot !== undefined && activeSlot !== -1) {
-      saveFormantBinding(activeSlot, { formantShift: val });
+    const activeModelId = appState.serverSetting?.serverSetting?.activeModelId;
+    if (activeModelId) {
+      saveFormantBinding(activeModelId, { formantShift: val });
       setBindings(getAllFormantBindings());
     }
 
@@ -293,8 +293,8 @@ function ModelSettings({
   };
 
   const isCalibrationMode = Boolean(appState.serverSetting?.serverSetting?.formantProfileActive);
-  const activeSlotIndex = appState.serverSetting?.serverSetting?.modelSlotIndex;
-  const activeBinding = activeSlotIndex !== undefined && activeSlotIndex !== -1 ? bindings[activeSlotIndex] : undefined;
+  const activeModelId = appState.serverSetting?.serverSetting?.activeModelId || "";
+  const activeBinding = activeModelId ? bindings[activeModelId] : undefined;
   const boundInputProfile = activeBinding?.inputProfileId
     ? profiles.find((p) => p.id === activeBinding.inputProfileId)
     : undefined;
@@ -402,7 +402,7 @@ function ModelSettings({
                   label: !p.mode || p.mode === 'legacy_input' ? `${p.name} (${t('matchEqLegacyTag')})` : p.name
                 }))
               ]}
-              value={bindings[appState.serverSetting?.serverSetting?.modelSlotIndex]?.inputProfileId || ""}
+              value={bindings[activeModelId]?.inputProfileId || ""}
               onChange={handleBindInputProfileChange}
             />
           </div>
@@ -420,7 +420,7 @@ function ModelSettings({
                   label: p.name
                 }))
               ]}
-              value={bindings[appState.serverSetting?.serverSetting?.modelSlotIndex]?.targetProfileId || ""}
+              value={bindings[activeModelId]?.targetProfileId || ""}
               onChange={handleBindTargetProfileChange}
             />
           </div>

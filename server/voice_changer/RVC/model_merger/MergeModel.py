@@ -49,9 +49,11 @@ def merge_model(params: ServerSettings, request: ModelMergerRequest):
         strength = f.strength
         if strength == 0:
             continue
-        slotInfo = slotManager.get_slot_info(f.slotIndex)
+        slotInfo = slotManager.get_slot_info(f.modelId)
+        if slotInfo is None:
+            raise RuntimeError(f"Model not found: {f.modelId}")
 
-        filename = os.path.join(params.model_dir, str(f.slotIndex), os.path.basename(slotInfo.modelFile))  # slotInfo.modelFileはv.1.5.3.11以前はmodel_dirから含まれている。
+        filename = os.path.join(params.model_dir, str(f.modelId), os.path.basename(slotInfo.modelFile))  # slotInfo.modelFileはv.1.5.3.11以前はmodel_dirから含まれている。
 
         weight, state_dict, config = load_weight(filename)
         weights.append(weight)

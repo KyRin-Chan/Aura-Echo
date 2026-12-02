@@ -146,7 +146,7 @@ export class ServerRestClient {
         });
     };
 
-    loadModel = async (slot: number, isHalf: boolean, params: string = "{}") => {
+    loadModel = async (isHalf: boolean, params: string = "{}") => {
         if (isHalf == undefined || isHalf == null) {
             console.warn("isHalf is invalid value", isHalf);
             isHalf = false;
@@ -154,7 +154,6 @@ export class ServerRestClient {
         const url = this.serverUrl + "/load_model";
         const info = new Promise<ServerInfo>(async (resolve) => {
             const formData = new FormData();
-            formData.append("slot", "" + slot);
             formData.append("isHalf", "" + isHalf);
             formData.append("params", params);
 
@@ -168,11 +167,27 @@ export class ServerRestClient {
         return info;
     };
 
-    deleteModel = async (slot: number) => {
+    deleteModel = async (modelId: string) => {
         const url = this.serverUrl + "/delete_model";
         const info = new Promise<ServerInfo>(async (resolve) => {
             const formData = new FormData();
-            formData.append("slot", "" + slot);
+            formData.append("modelId", modelId);
+
+            const request = new Request(url, {
+                method: "POST",
+                body: formData,
+            });
+            const res = (await (await fetch(request)).json()) as ServerInfo;
+            resolve(res);
+        });
+        return info;
+    };
+
+    reorderModels = async (order: string[]) => {
+        const url = this.serverUrl + "/reorder_models";
+        const info = new Promise<ServerInfo>(async (resolve) => {
+            const formData = new FormData();
+            formData.append("order", JSON.stringify(order));
 
             const request = new Request(url, {
                 method: "POST",
@@ -256,9 +271,9 @@ export class ServerRestClient {
         return info;
     };
 
-    updateModelInfo = async (slot: number, key: string, val: string) => {
+    updateModelInfo = async (modelId: string, key: string, val: string) => {
         const url = this.serverUrl + "/update_model_info";
-        const newData = { slot, key, val };
+        const newData = { modelId, key, val };
 
         const info = new Promise<ServerInfo>(async (resolve) => {
             const formData = new FormData();

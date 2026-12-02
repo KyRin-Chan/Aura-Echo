@@ -16,9 +16,10 @@ function LeftSidebar(): JSX.Element | null {
 
   const [showUpload, setShowUpload] = useState<boolean>(false);
   const [filteredAndSortedModels, setFilteredAndSortedModels] = useState<RVCModelSlot[]>([]);
+  const [isDragSortEnabled, setIsDragSortEnabled] = useState<boolean>(true);
 
-  // Currently active model slot index from server state
-  const confirmedSelectedSlotIndex = appState.serverSetting?.serverSetting?.modelSlotIndex ?? null;
+  // Currently active model ID from server state
+  const confirmedSelectedModelId = appState.serverSetting?.serverSetting?.activeModelId || null;
 
   // ---------------- Handlers ----------------
 
@@ -26,16 +27,24 @@ function LeftSidebar(): JSX.Element | null {
   const handleSelectModel = async (slot: RVCModelSlot) => {
     guiState.startLoading(`${t('loadingSwappingModel')}${slot.name}`);
     try {
-      await appState.serverSetting.updateServerSettings({ ...appState.serverSetting.serverSetting, modelSlotIndex: slot.slotIndex });
+      await appState.serverSetting.updateServerSettings({ ...appState.serverSetting.serverSetting, activeModelId: slot.modelId });
     } finally {
       guiState.stopLoading();
+    }
+  };
+
+  const handleReorderModels = async (newOrder: string[]) => {
+    try {
+      await appState.serverSetting.reorderModels(newOrder);
+    } catch (e) {
+      console.error('Failed to reorder models:', e);
     }
   };
 
   // ---------------- Render ----------------
 
   return (
-    <div className="w-72 p-4 space-y-4 flex flex-col z-20 bg-surface-container text-on-surface border-r border-outline-variant transition-colors duration-300">
+    <div className="w-80 flex-shrink-0 p-4 space-y-4 flex flex-col z-20 bg-surface-container text-on-surface border-r border-outline-variant transition-colors duration-300">
       {/* Header: Text Logo */}
       <div className="flex items-center justify-center py-2">
         <span className="text-2xl font-black tracking-wider bg-gradient-to-r from-primary to-tertiary bg-clip-text text-transparent select-none">
@@ -69,6 +78,7 @@ function LeftSidebar(): JSX.Element | null {
       <ModelFilter
         appState={appState}
         setFilteredAndSortedModels={setFilteredAndSortedModels}
+        setIsDragSortEnabled={setIsDragSortEnabled}
       />
 
       <hr className="my-2 border-outline-variant" />
@@ -76,7 +86,9 @@ function LeftSidebar(): JSX.Element | null {
       <ModelList
         filteredAndSortedModels={filteredAndSortedModels}
         handleSelectModel={handleSelectModel}
-        confirmedSelectedSlotIndex={confirmedSelectedSlotIndex}
+        confirmedSelectedModelId={confirmedSelectedModelId}
+        isDragSortEnabled={isDragSortEnabled}
+        onReorderModels={handleReorderModels}
         appState={appState}
       />
     </div>

@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 def export2onnx(modelSlot: RVCModelSlot) -> str:
     model_dir = get_settings().model_dir
-    model_path = os.path.join(model_dir, str(modelSlot.slotIndex))
+    model_path = os.path.join(model_dir, str(modelSlot.modelId))
     modelFile = os.path.join(model_path, modelSlot.modelFile)
 
     output_file = os.path.splitext(modelSlot.modelFile)[0] + ".onnx"

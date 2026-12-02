@@ -44,7 +44,7 @@ class MMVC_Rest_VoiceChanger:
         self.router.add_api_route("/formant_profiles/{profile_id}", self.delete_formant_profile, methods=["DELETE"])
         self.router.add_api_route("/formant_bindings", self.get_formant_bindings, methods=["GET"])
         self.router.add_api_route("/formant_bindings", self.post_formant_binding, methods=["POST"])
-        self.router.add_api_route("/formant_bindings/{slot_index}", self.delete_formant_binding, methods=["DELETE"])
+        self.router.add_api_route("/formant_bindings/{model_id}", self.delete_formant_binding, methods=["DELETE"])
 
     def edition(self):
         return PlainTextResponse(get_edition())
@@ -335,7 +335,7 @@ class MMVC_Rest_VoiceChanger:
             return JSONResponse({
                 "success": True,
                 "calibrated_with_rvc": bool(run_rvc),
-                "model_slot_index": int(getattr(settings, "modelSlotIndex", -1)),
+                "active_model_id": str(getattr(settings, "activeModelId", "")),
                 "calibrated_tran": float(getattr(settings, "tran", 0.0)),
                 "calibrated_formant_shift": _fs_resp,
                 "target_f0": round(float(tgt_res["f0"]), 1),
@@ -404,16 +404,16 @@ class MMVC_Rest_VoiceChanger:
     async def post_formant_binding(self, req: Request):
         try:
             data = await req.json()
-            slot_index = data.get("slotIndex")
-            if slot_index is None:
-                return JSONResponse({"error": "slotIndex required"}, status_code=400)
-            saved = FormantProfileManager.get_instance().save_binding(slot_index, data)
+            model_id = data.get("modelId")
+            if not model_id:
+                return JSONResponse({"error": "modelId required"}, status_code=400)
+            saved = FormantProfileManager.get_instance().save_binding(model_id, data)
             return JSONResponse(saved)
         except Exception as e:
             return JSONResponse({"error": str(e)}, status_code=400)
 
-    async def delete_formant_binding(self, slot_index: str):
-        success = FormantProfileManager.get_instance().delete_binding(slot_index)
+    async def delete_formant_binding(self, model_id: str):
+        success = FormantProfileManager.get_instance().delete_binding(model_id)
         return JSONResponse({"success": success})
 
     async def post_test_audio_upload(self, file: UploadFile):

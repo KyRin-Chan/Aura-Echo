@@ -1,5 +1,4 @@
 import { JSX } from 'react';
-import { RVCModelSlot } from '@dannadori/voice-changer-client-js';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { faCog } from '@fortawesome/free-solid-svg-icons';
 import MD3Switch from '../../../Helpers/MD3Switch';
@@ -8,45 +7,16 @@ import { t } from '../../../../locales';
 interface MergeConfigurationProps {
   downloadModel: boolean;
   setDownloadModel: (download: boolean) => void;
-  saveToMergeSlot: boolean;
-  setSaveToMergeSlot: (save: boolean) => void;
-  saveToEmptySlot: boolean;
-  setSaveToEmptySlot: (save: boolean) => void;
-  emptySlots: RVCModelSlot[];
+  saveToModelList: boolean;
+  setSaveToModelList: (save: boolean) => void;
 }
 
 function MergeConfiguration({
   downloadModel,
   setDownloadModel,
-  saveToMergeSlot,
-  setSaveToMergeSlot,
-  saveToEmptySlot,
-  setSaveToEmptySlot,
-  emptySlots
+  saveToModelList,
+  setSaveToModelList,
 }: MergeConfigurationProps): JSX.Element {
-  // ---------------- Handlers ----------------
-
-  // Handle merge slot change
-  const handleMergeSlotChange = (checked: boolean) => {
-    setSaveToMergeSlot(checked);
-    if (checked) {
-      setSaveToEmptySlot(false);
-    }
-  };
-
-  // Handle empty slot change
-  const handleEmptySlotChange = (checked: boolean) => {
-    setSaveToEmptySlot(checked);
-    if (checked) {
-      setSaveToMergeSlot(false);
-    }
-  };
-
-  // Handle download model change
-  const handleDownloadModelChange = (checked: boolean) => {
-    setDownloadModel(checked);
-  };
-
   // ---------------- Render ----------------
 
   return (
@@ -60,32 +30,16 @@ function MergeConfiguration({
         <MD3Switch
           id="download-model"
           checked={downloadModel}
-          onChange={handleDownloadModelChange}
+          onChange={setDownloadModel}
           label={t('downloadMergedModelLabel')}
         />
 
         <MD3Switch
-          id="save-merge-slot"
-          checked={saveToMergeSlot}
-          onChange={handleMergeSlotChange}
-          label={t('saveToMergeSlotLabel')}
+          id="save-model-list"
+          checked={saveToModelList}
+          onChange={setSaveToModelList}
+          label={t('saveToModelListLabel')}
         />
-
-        <div className="space-y-1.5">
-          <MD3Switch
-            id="save-empty-slot"
-            checked={saveToEmptySlot}
-            onChange={handleEmptySlotChange}
-            disabled={emptySlots.length === 0}
-            label={t('saveToEmptySlotLabel')}
-          />
-
-          {emptySlots.length === 0 && (
-            <div className="ml-12 text-xs text-on-surface-variant italic">
-              {t('noEmptySlotsAvailableLabel')}
-            </div>
-          )}
-        </div>
       </div>
     </div>
   );
