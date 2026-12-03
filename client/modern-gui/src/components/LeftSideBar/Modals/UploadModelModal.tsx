@@ -47,17 +47,12 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
 
   // ---------------- Side Effects ----------------
 
-  // Auto-populate model name from selected file and handle thumbnail preview
+  // Auto-expand thumbnail preview when selected
   useEffect(() => {
-    const model = uploadSettings.files.find((x) => x.kind === 'rvcModel');
-    if (model) {
-      const baseName = model.file.name.substring(0, model.file.name.lastIndexOf('.'));
-      setUploadSettings({ ...uploadSettings, modelName: baseName });
-    }
     if (thumbnailPreview) {
       setIsThumbnailExpanded(true);
     }
-  }, [uploadSettings.files, thumbnailPreview]);
+  }, [thumbnailPreview]);
 
   // ---------------- File Upload Handlers ----------------
 
@@ -68,24 +63,23 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
 
       const newFile = { kind: 'rvcModel' as ModelFileKind, file: file, dir: '' };
 
-      const updatedFiles = uploadSettings.files.filter(
-        (f) => f.kind !== 'rvcModel' && (!isZip || f.kind !== 'rvcIndex')
-      );
-      updatedFiles.push(newFile);
-
-      setUploadSettings({
-        ...uploadSettings,
-        files: updatedFiles,
-        modelName: file.name.replace(/\.[^/.]+$/, '')
+      setUploadSettings((prev) => {
+        const updatedFiles = prev.files.filter(
+          (f) => f.kind !== 'rvcModel' && (!isZip || f.kind !== 'rvcIndex')
+        );
+        updatedFiles.push(newFile);
+        return {
+          ...prev,
+          files: updatedFiles,
+          modelName: file.name.replace(/\.[^/.]+$/, '')
+        };
       });
     } else {
-      const updatedFiles = uploadSettings.files.filter((f) => f.kind !== 'rvcModel');
-
-      setUploadSettings({
-        ...uploadSettings,
-        files: updatedFiles,
+      setUploadSettings((prev) => ({
+        ...prev,
+        files: prev.files.filter((f) => f.kind !== 'rvcModel'),
         modelName: ''
-      });
+      }));
     }
   };
 
@@ -93,34 +87,33 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
     if (event.target.files && event.target.files[0]) {
       const newFile = { kind: 'rvcIndex' as ModelFileKind, file: event.target.files[0], dir: '' };
 
-      const updatedFiles = uploadSettings.files.filter((f) => f.kind !== 'rvcIndex');
-      updatedFiles.push(newFile);
-
-      setUploadSettings({
-        ...uploadSettings,
-        files: updatedFiles
+      setUploadSettings((prev) => {
+        const updatedFiles = prev.files.filter((f) => f.kind !== 'rvcIndex');
+        updatedFiles.push(newFile);
+        return {
+          ...prev,
+          files: updatedFiles
+        };
       });
     } else {
-      const updatedFiles = uploadSettings.files.filter((f) => f.kind !== 'rvcIndex');
-
-      setUploadSettings({
-        ...uploadSettings,
-        files: updatedFiles
-      });
+      setUploadSettings((prev) => ({
+        ...prev,
+        files: prev.files.filter((f) => f.kind !== 'rvcIndex')
+      }));
     }
   };
 
   const handleThumbnailFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     if (event.target.files && event.target.files[0]) {
       const file = event.target.files[0];
-      setUploadSettings({ ...uploadSettings, thumbnailFile: file });
+      setUploadSettings((prev) => ({ ...prev, thumbnailFile: file }));
       const reader = new FileReader();
       reader.onloadend = () => {
         setThumbnailPreview(reader.result as string);
       };
       reader.readAsDataURL(file);
     } else {
-      setUploadSettings({ ...uploadSettings, thumbnailFile: null });
+      setUploadSettings((prev) => ({ ...prev, thumbnailFile: null }));
       setThumbnailPreview(null);
     }
   };
@@ -156,11 +149,9 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
     }
 
     try {
-      const sanitizeBaseName = (name: string) => name.replace(/[\\/:*?"<>|]+/g, '_').trim();
-      const baseName = sanitizeBaseName(trimmedModelName);
       const renameWithExt = (f: File, bn: string) => {
         const dotPos = f.name.lastIndexOf('.');
-        const ext = dotPos >= 0 ? f.name.substring(dotPos) : '';
+        const ext = dotPos >= 0 ? f.name.substring(dotPos).toLowerCase() : '';
         const newName = `${bn}${ext}`;
         return new File([f], newName, { type: f.type, lastModified: f.lastModified });
       };
@@ -172,14 +163,14 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
       if (modelEntry) {
         filesForUpload.push({
           kind: 'rvcModel' as ModelFileKind,
-          file: renameWithExt(modelEntry.file, baseName),
+          file: renameWithExt(modelEntry.file, 'model'),
           dir: ''
         });
       }
       if (indexEntry) {
         filesForUpload.push({
           kind: 'rvcIndex' as ModelFileKind,
-          file: renameWithExt(indexEntry.file, 'added_' + baseName),
+          file: renameWithExt(indexEntry.file, 'model'),
           dir: ''
         });
       }
@@ -187,7 +178,7 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
       const uploadSettingsData: ModelUploadSetting = {
         voiceChangerType: 'RVC',
         files: filesForUpload,
-        params: {},
+        params: { name: trimmedModelName },
         embedder: uploadSettings.embedder
       };
 
@@ -207,7 +198,7 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
           console.log(`Uploading icon to model ${uploadedModelId}...`);
           const thumb = uploadSettings.thumbnailFile;
           const dotPos = thumb.name.lastIndexOf('.');
-          const extOnly = dotPos >= 0 ? thumb.name.substring(dotPos + 1) : '';
+          const extOnly = dotPos >= 0 ? thumb.name.substring(dotPos + 1).toLowerCase() : '';
           const thumbName = extOnly ? `thumbnail.${extOnly}` : 'thumbnail';
           const renamedThumb = new File([thumb], thumbName, { type: thumb.type, lastModified: thumb.lastModified });
           await appState.serverSetting.uploadAssets(uploadedModelId, 'iconFile', renamedThumb);
@@ -306,7 +297,7 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
                 type="text"
                 id="modelName"
                 value={uploadSettings.modelName}
-                onChange={(e) => setUploadSettings({ ...uploadSettings, modelName: e.target.value })}
+                onChange={(e) => setUploadSettings((prev) => ({ ...prev, modelName: e.target.value }))}
                 className={CSS_CLASSES.input}
                 placeholder={t('enterModelNamePlaceholder')}
                 disabled={appState.serverSetting.isUploading}
@@ -319,7 +310,7 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
                 id="embedderType"
                 label={t('embedderTypeLabel')}
                 value={uploadSettings.embedder}
-                onChange={(e) => setUploadSettings({ ...uploadSettings, embedder: e.target.value })}
+                onChange={(e) => setUploadSettings((prev) => ({ ...prev, embedder: e.target.value }))}
                 options={embedderOptions}
                 disabled={appState.serverSetting.isUploading}
               />

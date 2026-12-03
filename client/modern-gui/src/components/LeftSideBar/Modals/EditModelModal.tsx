@@ -67,14 +67,14 @@ function EditModelModal({ model, showModal, setShowEdit, modelDir, icon }: EditM
   const handleThumbnailFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     if (event.target.files && event.target.files[0]) {
       const file = event.target.files[0];
-      setForm({ ...form, thumbnailFile: file });
+      setForm((prev) => ({ ...prev, thumbnailFile: file }));
       const reader = new FileReader();
       reader.onloadend = () => {
         setThumbnailPreview(reader.result as string);
       };
       reader.readAsDataURL(file);
     } else {
-      setForm({ ...form, thumbnailFile: null });
+      setForm((prev) => ({ ...prev, thumbnailFile: null }));
       setThumbnailPreview(null);
     }
   };
@@ -89,7 +89,7 @@ function EditModelModal({ model, showModal, setShowEdit, modelDir, icon }: EditM
       if (form.thumbnailFile) {
         const thumb = form.thumbnailFile;
         const dotPos = thumb.name.lastIndexOf('.');
-        const extOnly = dotPos >= 0 ? thumb.name.substring(dotPos + 1) : '';
+        const extOnly = dotPos >= 0 ? thumb.name.substring(dotPos + 1).toLowerCase() : '';
         const thumbName = extOnly ? `thumbnail.${extOnly}` : 'thumbnail';
         const renamedThumb = new File([thumb], thumbName, { type: thumb.type, lastModified: thumb.lastModified });
         await appState.serverSetting.uploadAssets(model.modelId, 'iconFile', renamedThumb);

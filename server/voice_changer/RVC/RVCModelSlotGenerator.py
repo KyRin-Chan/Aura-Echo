@@ -39,6 +39,7 @@ class RVCModelSlotGenerator(ModelSlotGenerator):
         model_zip_path = None
         model_path = None
         model_found = False
+        fallback_name = ""
         
         # First pass: look for model files
         for file in props.files:
@@ -46,6 +47,7 @@ class RVCModelSlotGenerator(ModelSlotGenerator):
                 slotInfo.modelFile = file.name
                 model_path = os.path.join(slot_dir, file.name)
                 model_found = True
+                fallback_name = os.path.splitext(os.path.basename(file.name))[0]
                 if file.name.lower().endswith('.zip'):
                     model_zip_path = model_path
                 break
@@ -83,30 +85,15 @@ class RVCModelSlotGenerator(ModelSlotGenerator):
                 if os.path.exists(slot_dir):
                     shutil.rmtree(slot_dir, ignore_errors=True)
                 return None
+
+            zip_basename = os.path.splitext(os.path.basename(model_zip_path))[0]
+            if zip_basename:
+                fallback_name = zip_basename
                 
-            # Update file references and rename model file if needed
             if result['model_file']:
-                original_model_path = os.path.join(slot_dir, result['model_file'])
-                
-                # Get the original extension and base name
-                original_ext = os.path.splitext(result['model_file'])[1]
-                zip_basename = os.path.splitext(os.path.basename(model_zip_path))[0]
-                new_model_filename = sanitize_filename(f"{zip_basename}{original_ext}")
-                new_model_path = os.path.join(slot_dir, new_model_filename)
-                
-                # Rename the file if it doesn't match the ZIP name
-                if original_model_path != new_model_path:
-                    try:
-                        os.rename(original_model_path, new_model_path)
-                        logger.info(f"Renamed model file to: {new_model_filename}")
-                    except Exception as e:
-                        logger.warning(f"Could not rename model file: {str(e)}")
-                        new_model_filename = result['model_file']
-                        new_model_path = original_model_path
-                
-                slotInfo.modelFile = new_model_filename
-                model_path_to_use = new_model_path
-                logger.info(f"Using model file: {new_model_filename}")
+                slotInfo.modelFile = result['model_file']
+                model_path_to_use = os.path.join(slot_dir, result['model_file'])
+                logger.info(f"Using model file: {result['model_file']}")
                 
             if result['index_file']:
                 slotInfo.indexFile = result['index_file']
@@ -136,9 +123,13 @@ class RVCModelSlotGenerator(ModelSlotGenerator):
             )
             
             if result['success']:
+                zip_basename = os.path.splitext(os.path.basename(model_zip_path))[0]
+                if zip_basename:
+                    fallback_name = zip_basename
                 if result['model_file']:
                     slotInfo.modelFile = result['model_file']
                     model_path = os.path.join(slot_dir, result['model_file'])
+                    model_path_to_use = model_path
                     model_found = True
                     logger.info(f"Found model file in zip: {result['model_file']}")
                 
@@ -151,14 +142,44 @@ class RVCModelSlotGenerator(ModelSlotGenerator):
             error_msg = f"No valid model file found in the provided files or zip archive. Checked path: {model_path}"
             logger.error(error_msg)
             return None
+
+        # Standardize actual model and index filenames inside slot_dir
+        model_ext = os.path.splitext(slotInfo.modelFile)[1].lower()
+        std_model_filename = f"model{model_ext}"
+        current_model_path = os.path.join(slot_dir, slotInfo.modelFile)
+        std_model_path = os.path.join(slot_dir, std_model_filename)
+        if (
+            os.path.normcase(os.path.abspath(current_model_path)) != os.path.normcase(os.path.abspath(std_model_path))
+            or slotInfo.modelFile != std_model_filename
+        ):
+            os.replace(current_model_path, std_model_path)
+            logger.info(f"Standardized model file: {slotInfo.modelFile} -> {std_model_filename}")
+        slotInfo.modelFile = std_model_filename
+        model_path_to_use = std_model_path
+
+        if slotInfo.indexFile:
+            current_index_path = os.path.join(slot_dir, slotInfo.indexFile)
+            if os.path.exists(current_index_path):
+                std_index_filename = "model.index"
+                std_index_path = os.path.join(slot_dir, std_index_filename)
+                if (
+                    os.path.normcase(os.path.abspath(current_index_path)) != os.path.normcase(os.path.abspath(std_index_path))
+                    or slotInfo.indexFile != std_index_filename
+                ):
+                    os.replace(current_index_path, std_index_path)
+                    logger.info(f"Standardized index file: {slotInfo.indexFile} -> {std_index_filename}")
+                slotInfo.indexFile = std_index_filename
             
         logger.info(f"Using model file: {model_path_to_use}")
         
         try:
             # Set model type and name
             slotInfo.isONNX = slotInfo.modelFile.lower().endswith(".onnx")
-            slotInfo.name = os.path.splitext(os.path.basename(slotInfo.modelFile))[0]
-            logger.info(f"RVC:: slotInfo.modelFile {slotInfo.modelFile}")
+            custom_name = ""
+            if isinstance(props.params, dict) and props.params.get("name") is not None:
+                custom_name = str(props.params.get("name")).strip()
+            slotInfo.name = custom_name or fallback_name or os.path.splitext(os.path.basename(slotInfo.modelFile))[0]
+            logger.info(f"RVC:: slotInfo.modelFile {slotInfo.modelFile}, slotInfo.name {slotInfo.name}")
 
             # Load model info
             if slotInfo.isONNX:

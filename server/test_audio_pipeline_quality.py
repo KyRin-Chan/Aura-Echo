@@ -3464,7 +3464,8 @@ class TestAudioPipelineQuality(unittest.TestCase):
             self.assertEqual(slot_info.embOutputLayer, 12)
             self.assertFalse(slot_info.useFinalProj)
             self.assertEqual(slot_info.vocoder, "refinegan")
-            self.assertEqual(slot_info.modelFile, "test_spin_v2.safetensors")
+            self.assertEqual(slot_info.modelFile, "model.safetensors")
+            self.assertEqual(slot_info.name, "test_spin_v2")
 
             # Verify chinese_hubert_base in PretrainList and upload handling
             from downloader.PretrainList import embedders as pretrain_embedders
@@ -3677,13 +3678,13 @@ class TestAudioPipelineQuality(unittest.TestCase):
                 slot_pth = RVCModelSlotGenerator.load_model(props_pth)
             self.assertIsNotNone(slot_pth)
             self.assertEqual(slot_pth.vocoder, "refinegan_legacy")
-            self.assertEqual(slot_pth.modelFile, "legacy_tagged.safetensors")
+            self.assertEqual(slot_pth.modelFile, "model.safetensors")
 
             # Also verify .safetensors directly with vocoder="RefineGAN" metadata
             props_sf = LoadModelParams(
                 voiceChangerType="RVC",
                 slot=0,
-                files=[LoadModelParamFile(name="legacy_tagged.safetensors", kind="rvcModel", dir="")],
+                files=[LoadModelParamFile(name="model.safetensors", kind="rvcModel", dir="")],
                 params={},
             )
             with patch(
@@ -4096,13 +4097,13 @@ class TestAudioPipelineQuality(unittest.TestCase):
             ):
                 slot_pth = RVCModelSlotGenerator.load_model(props)
                 self.assertEqual(slot_pth.author, "Alice")
-                self.assertEqual(slot_pth.modelFile, "with_author.safetensors")
+                self.assertEqual(slot_pth.modelFile, "model.safetensors")
 
                 # Reload converted .safetensors directly
                 props_sf = LoadModelParams(
                     voiceChangerType="RVC",
                     modelId="0",
-                    files=[LoadModelParamFile(name="with_author.safetensors", kind="rvcModel", dir="")],
+                    files=[LoadModelParamFile(name="model.safetensors", kind="rvcModel", dir="")],
                     params={},
                 )
                 slot_sf = RVCModelSlotGenerator.load_model(props_sf)
@@ -4186,6 +4187,124 @@ class TestAudioPipelineQuality(unittest.TestCase):
             params_path.write_text(json.dumps(legacy_data), encoding="utf-8")
             loaded_legacy = loadSlotInfo(tmpdir, "0")
             self.assertEqual(loaded_legacy.author, "")
+
+    def test_model_custom_name_and_standardized_filenames(self):
+        import tempfile
+        from types import SimpleNamespace
+        from data.ModelSlot import saveSlotInfo
+        from voice_changer.ModelSlotManager import ModelSlotManager
+        from voice_changer.RVC.RVCModelSlotGenerator import RVCModelSlotGenerator
+        from voice_changer.utils.LoadModelParams import LoadModelParamFile, LoadModelParams
+
+        config = [
+            1025, 32, 192, 64, 128, 2, 2, 3, 0.0,
+            "1", [3, 7, 11], [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
+            [10, 10, 2, 2], 512, [16, 16, 4, 4], 109, 256, 40000,
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_dir = Path(tmpdir) / "models"
+            upload_dir = Path(tmpdir) / "uploads"
+            model_dir.mkdir(parents=True, exist_ok=True)
+            upload_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1. Custom non-ASCII name preserved while model & index files are standardized
+            slot1_dir = model_dir / "slot_custom"
+            slot1_dir.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {
+                    "config": config,
+                    "f0": 1,
+                    "version": "v2",
+                    "weight": {"emb_g.weight": torch.zeros(109, 256)},
+                },
+                str(slot1_dir / "orig_weights.pth"),
+            )
+            (slot1_dir / "added_orig.index").write_bytes(b"idx")
+
+            props_custom = LoadModelParams(
+                voiceChangerType="RVC",
+                modelId="slot_custom",
+                files=[
+                    LoadModelParamFile(name="orig_weights.pth", kind="rvcModel", dir=""),
+                    LoadModelParamFile(name="added_orig.index", kind="rvcIndex", dir=""),
+                ],
+                params={"name": "初音未来 (V2)"},
+            )
+            with patch(
+                "voice_changer.RVC.RVCModelSlotGenerator.get_settings",
+                return_value=SimpleNamespace(model_dir=str(model_dir)),
+            ):
+                slot_custom = RVCModelSlotGenerator.load_model(props_custom)
+
+            self.assertIsNotNone(slot_custom)
+            self.assertEqual(slot_custom.name, "初音未来 (V2)")
+            self.assertEqual(slot_custom.modelFile, "model.safetensors")
+            self.assertEqual(slot_custom.indexFile, "model.index")
+            self.assertTrue((slot1_dir / "model.safetensors").exists())
+            self.assertTrue((slot1_dir / "model.index").exists())
+            self.assertFalse((slot1_dir / "orig_weights.pth").exists())
+            self.assertFalse((slot1_dir / "added_orig.index").exists())
+
+            # 2. Without params["name"], falls back to uploaded filename stem while standardizing files
+            slot2_dir = model_dir / "slot_fallback"
+            slot2_dir.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {
+                    "config": config,
+                    "f0": 1,
+                    "version": "v2",
+                    "weight": {"emb_g.weight": torch.zeros(109, 256)},
+                },
+                str(slot2_dir / "my_singer_v2.pth"),
+            )
+            (slot2_dir / "my_singer.index").write_bytes(b"idx2")
+
+            props_fallback = LoadModelParams(
+                voiceChangerType="RVC",
+                modelId="slot_fallback",
+                files=[
+                    LoadModelParamFile(name="my_singer_v2.pth", kind="rvcModel", dir=""),
+                    LoadModelParamFile(name="my_singer.index", kind="rvcIndex", dir=""),
+                ],
+                params={},
+            )
+            with patch(
+                "voice_changer.RVC.RVCModelSlotGenerator.get_settings",
+                return_value=SimpleNamespace(model_dir=str(model_dir)),
+            ):
+                slot_fallback = RVCModelSlotGenerator.load_model(props_fallback)
+
+            self.assertIsNotNone(slot_fallback)
+            self.assertEqual(slot_fallback.name, "my_singer_v2")
+            self.assertEqual(slot_fallback.modelFile, "model.safetensors")
+            self.assertEqual(slot_fallback.indexFile, "model.index")
+            self.assertTrue((slot2_dir / "model.safetensors").exists())
+            self.assertTrue((slot2_dir / "model.index").exists())
+
+            # 3. Thumbnail standardization and old thumbnail cleanup in ModelSlotManager.store_model_assets
+            saveSlotInfo(str(model_dir), "slot_custom", slot_custom)
+            manager = ModelSlotManager(str(model_dir))
+            (upload_dir / "custom_avatar.PNG").write_bytes(b"pngdata")
+
+            with patch("voice_changer.ModelSlotManager.UPLOAD_DIR", str(upload_dir)):
+                updated = manager.store_model_assets({
+                    "modelId": "slot_custom",
+                    "name": "iconFile",
+                    "file": "custom_avatar.PNG",
+                })
+                self.assertEqual(updated.iconFile, "thumbnail.png")
+                self.assertTrue((slot1_dir / "thumbnail.png").exists())
+
+                (upload_dir / "new_avatar.JPG").write_bytes(b"jpgdata")
+                updated2 = manager.store_model_assets({
+                    "modelId": "slot_custom",
+                    "name": "iconFile",
+                    "file": "new_avatar.JPG",
+                })
+                self.assertEqual(updated2.iconFile, "thumbnail.jpg")
+                self.assertTrue((slot1_dir / "thumbnail.jpg").exists())
+                self.assertFalse((slot1_dir / "thumbnail.png").exists())
 
 
 if __name__ == "__main__":

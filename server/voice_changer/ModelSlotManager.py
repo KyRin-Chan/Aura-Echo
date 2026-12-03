@@ -123,6 +123,17 @@ class ModelSlotManager:
             
         return result['model_file'], result['index_file']
 
+    @staticmethod
+    def _move_to_standard_path(src_path: str, dest_path: str):
+        """Move or replace a file at dest_path safely across filesystems and on Windows."""
+        if os.path.normcase(os.path.abspath(src_path)) == os.path.normcase(os.path.abspath(dest_path)):
+            if os.path.basename(src_path) != os.path.basename(dest_path):
+                os.replace(src_path, dest_path)
+            return
+        if os.path.exists(dest_path):
+            os.remove(dest_path)
+        shutil.move(src_path, dest_path)
+
     def store_model_assets(self, params: Union[str, dict]):
         if isinstance(params, str):
             params_dict = json.loads(params)
@@ -144,17 +155,28 @@ class ModelSlotManager:
             # Extract zip file
             model_file, index_file = self._extract_zip_file(upload_path, store_dir)
             
-            # Update slot info with found files
+            # Update slot info with standardized filenames
             if model_file:
-                if model_file.endswith('.onnx'):
-                    slot_info.modelFileOnnx = model_file
+                model_ext = os.path.splitext(model_file)[1].lower()
+                std_model_name = f"model{model_ext}" if model_ext else "model"
+                self._move_to_standard_path(
+                    os.path.join(store_dir, model_file),
+                    os.path.join(store_dir, std_model_name),
+                )
+                if model_ext == '.onnx':
+                    slot_info.modelFileOnnx = std_model_name
                     slot_info.isONNX = True
                 else:
-                    slot_info.modelFile = model_file
+                    slot_info.modelFile = std_model_name
                     slot_info.isONNX = False
             
             if index_file:
-                slot_info.indexFile = index_file
+                std_index_name = "model.index"
+                self._move_to_standard_path(
+                    os.path.join(store_dir, index_file),
+                    os.path.join(store_dir, std_index_name),
+                )
+                slot_info.indexFile = std_index_name
             
             # Clean up the uploaded zip file after successful extraction
             try:
@@ -162,24 +184,34 @@ class ModelSlotManager:
             except Exception as e:
                 logger.warning(f"Failed to remove uploaded zip file {upload_path}: {e}")
         else:
-            # Handle single file uploads
+            # Handle single file uploads with standardized filenames
             sanitized_name = sanitize_filename(params_dict["file"])
             file_extension = os.path.splitext(sanitized_name)[1].lower()
-            dest_path = os.path.join(store_dir, sanitized_name)
-            
-            # Move the uploaded file to the model directory
-            shutil.move(upload_path, dest_path)
-            
-            # Update slot info based on file type / asset name
+
             if params_dict.get("name") == "iconFile":
-                slot_info.iconFile = sanitized_name
+                std_name = f"thumbnail{file_extension}" if file_extension else "thumbnail"
+                if slot_info.iconFile and slot_info.iconFile != std_name:
+                    old_icon_path = os.path.join(store_dir, slot_info.iconFile)
+                    if os.path.exists(old_icon_path):
+                        try:
+                            os.remove(old_icon_path)
+                        except Exception as e:
+                            logger.warning(f"Failed to remove old icon file {old_icon_path}: {e}")
+                self._move_to_standard_path(upload_path, os.path.join(store_dir, std_name))
+                slot_info.iconFile = std_name
             elif file_extension == '.onnx':
-                slot_info.modelFileOnnx = sanitized_name
+                std_name = "model.onnx"
+                self._move_to_standard_path(upload_path, os.path.join(store_dir, std_name))
+                slot_info.modelFileOnnx = std_name
                 slot_info.isONNX = True
             elif file_extension == '.index':
-                slot_info.indexFile = sanitized_name
+                std_name = "model.index"
+                self._move_to_standard_path(upload_path, os.path.join(store_dir, std_name))
+                slot_info.indexFile = std_name
             else:  # Assume it's a model file if not index or onnx
-                slot_info.modelFile = sanitized_name
+                std_name = f"model{file_extension}" if file_extension else "model"
+                self._move_to_standard_path(upload_path, os.path.join(store_dir, std_name))
+                slot_info.modelFile = std_name
                 slot_info.isONNX = False
         
         # Save the updated slot info
