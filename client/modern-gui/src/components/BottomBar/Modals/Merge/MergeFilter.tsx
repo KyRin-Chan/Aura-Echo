@@ -38,7 +38,7 @@ function MergeFilter({
   const vocoderOptions = [
     { value: 'embedded', label: formatVocoderName('embedded') },
     { value: 'refinegan', label: formatVocoderName('refinegan') },
-    { value: 'refinegan_legacy', label: formatVocoderName('refinegan_legacy') }
+    { value: 'refinegan_next', label: formatVocoderName('refinegan_next') }
   ];
 
   // ---------------- Handlers ----------------

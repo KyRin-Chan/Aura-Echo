@@ -46,13 +46,29 @@ export function formatModelType(modelType?: string | null): string {
   return localeKey ? t(localeKey) : raw;
 }
 
+export type VocoderType = 'embedded' | 'refinegan' | 'refinegan_next';
+
+/**
+ * Normalizes a vocoder identifier into a canonical vocoder type.
+ */
+export function normalizeVocoderType(vocoder?: string | null): VocoderType {
+  const normalized = vocoder?.trim().toLowerCase().replace(/[-_\s()]/g, '');
+  if (normalized === 'refinegannext' || normalized === 'refineganlegacy') {
+    return 'refinegan_next';
+  }
+  if (normalized === 'refinegan') {
+    return 'refinegan';
+  }
+  return 'embedded';
+}
+
 /**
  * Formats a vocoder identifier into a localized display label.
  */
 export function formatVocoderName(vocoder?: string | null): string {
-  const normalized = vocoder?.trim().toLowerCase().replace(/[-_\s()]/g, '');
-  if (normalized === 'refineganlegacy') {
-    return t('vocoderRefineGanLegacy');
+  const normalized = normalizeVocoderType(vocoder);
+  if (normalized === 'refinegan_next') {
+    return t('vocoderRefineGanNext');
   }
   if (normalized === 'refinegan') {
     return t('vocoderRefineGan');

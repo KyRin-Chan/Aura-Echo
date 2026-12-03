@@ -3544,7 +3544,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
             jit_out = scripted(mel, f0, None, None)
         self.assertEqual(jit_out.shape[-1], 4 * gen.upp)
 
-    def test_refinegan_legacy_detection_compat_jit_and_slot_loading(self):
+    def test_refinegan_next_detection_compat_jit_and_slot_loading(self):
         import tempfile
         from types import SimpleNamespace
         from safetensors import safe_open
@@ -3554,8 +3554,8 @@ class TestAudioPipelineQuality(unittest.TestCase):
         from voice_changer.RVC.inferencer.rvc_models.infer_pack.models import SynthesizerTrnMs768NSFsid
         from voice_changer.utils.LoadModelParams import LoadModelParamFile, LoadModelParams
         from voice_changer.vocoder.RefineGANVocoder import (
-            _RefineGANLegacyGenerator,
-            is_legacy_refinegan_state_dict,
+            _RefineGANNextGenerator,
+            is_refinegan_next_state_dict,
             resolve_vocoder_type,
         )
 
@@ -3565,14 +3565,14 @@ class TestAudioPipelineQuality(unittest.TestCase):
             [8, 8, 2, 2], 256, [16, 16, 4, 4], 109, 256, 40000,
         ]
         torch.manual_seed(42)
-        ref_model = SynthesizerTrnMs768NSFsid(*config, is_half=False, vocoder="RefineGAN (Legacy)")
+        ref_model = SynthesizerTrnMs768NSFsid(*config, is_half=False, vocoder="RefineGAN Next")
         self.assertTrue(ref_model.is_refinegan)
-        self.assertTrue(ref_model.is_refinegan_legacy)
-        self.assertIsInstance(ref_model.dec, _RefineGANLegacyGenerator)
+        self.assertTrue(ref_model.is_refinegan_next)
+        self.assertIsInstance(ref_model.dec, _RefineGANNextGenerator)
         ref_model.eval()
         # Zero AdaIN noise scales so eager/loaded/JIT outputs are deterministic regardless of RNG calls
         for m in ref_model.modules():
-            if hasattr(m, "weight") and m.__class__.__name__ == "_LegacyAdaIN":
+            if hasattr(m, "weight") and m.__class__.__name__ == "_NextAdaIN":
                 m.weight.data.zero_()
 
         param_sd = {k: v.detach().clone() for k, v in ref_model.state_dict().items()}
@@ -3585,19 +3585,20 @@ class TestAudioPipelineQuality(unittest.TestCase):
             else:
                 legacy_sd[k] = v
 
-        # 1. Verify legacy detection helpers (via filters.*, pre_conv shape, and explicit names)
-        self.assertTrue(is_legacy_refinegan_state_dict(param_sd))
-        self.assertTrue(is_legacy_refinegan_state_dict(legacy_sd))
-        self.assertTrue(is_legacy_refinegan_state_dict({"dec.pre_conv.weight": torch.zeros(128, 1, 7)}))
-        self.assertFalse(is_legacy_refinegan_state_dict({"dec.pre_conv.weight": torch.zeros(16, 1, 7)}))
-        self.assertEqual(resolve_vocoder_type("RefineGAN", param_sd), "refinegan_legacy")
-        self.assertEqual(resolve_vocoder_type("RefineGAN (Legacy)"), "refinegan_legacy")
+        # 1. Verify RefineGAN Next detection helpers (via filters.*, pre_conv shape, and explicit/legacy alias names)
+        self.assertTrue(is_refinegan_next_state_dict(param_sd))
+        self.assertTrue(is_refinegan_next_state_dict(legacy_sd))
+        self.assertTrue(is_refinegan_next_state_dict({"dec.pre_conv.weight": torch.zeros(128, 1, 7)}))
+        self.assertFalse(is_refinegan_next_state_dict({"dec.pre_conv.weight": torch.zeros(16, 1, 7)}))
+        self.assertEqual(resolve_vocoder_type("RefineGAN", param_sd), "refinegan_next")
+        self.assertEqual(resolve_vocoder_type("RefineGAN Next"), "refinegan_next")
+        self.assertEqual(resolve_vocoder_type("RefineGAN (Legacy)"), "refinegan_next")
         self.assertEqual(resolve_vocoder_type("RefineGAN", {"dec.pre_conv.weight": torch.zeros(16, 1, 7)}), "refinegan")
         self.assertEqual(resolve_vocoder_type("HiFi-GAN"), "embedded")
 
         ref_model.remove_weight_norm()
         plain_sd = {k: v.detach().clone() for k, v in ref_model.state_dict().items()}
-        self.assertTrue(is_legacy_refinegan_state_dict(plain_sd))
+        self.assertTrue(is_refinegan_next_state_dict(plain_sd))
 
         phone = torch.randn(1, 8, 768)
         p_len = torch.tensor([8], dtype=torch.long)
@@ -3619,7 +3620,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
                 save_file(sd, sf_path)
 
                 detected_vocoder = resolve_vocoder_type("RefineGAN", sd)
-                self.assertEqual(detected_vocoder, "refinegan_legacy")
+                self.assertEqual(detected_vocoder, "refinegan_next")
                 loaded_model = SynthesizerTrnMs768NSFsid(*config, is_half=False, vocoder=detected_vocoder)
                 with safe_open(sf_path, "pt", device="cpu") as cpt:
                     raw = {k: cpt.get_tensor(k) for k in cpt.keys()}
@@ -3651,7 +3652,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
             jit_diff = float((jit_out - ref_out).abs().max().item())
             self.assertLess(jit_diff, 1e-4, f"JIT output diff {jit_diff} too large")
 
-            # 4. Verify RVCModelSlotGenerator detects refinegan_legacy for .pth and .safetensors
+            # 4. Verify RVCModelSlotGenerator detects refinegan_next for .pth and .safetensors
             slot_dir = Path(tmpdir) / "0"
             slot_dir.mkdir(parents=True, exist_ok=True)
             pth_legacy_tagged = slot_dir / "legacy_tagged.pth"
@@ -3677,7 +3678,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
             ):
                 slot_pth = RVCModelSlotGenerator.load_model(props_pth)
             self.assertIsNotNone(slot_pth)
-            self.assertEqual(slot_pth.vocoder, "refinegan_legacy")
+            self.assertEqual(slot_pth.vocoder, "refinegan_next")
             self.assertEqual(slot_pth.modelFile, "model.safetensors")
 
             # Also verify .safetensors directly with vocoder="RefineGAN" metadata
@@ -3693,10 +3694,35 @@ class TestAudioPipelineQuality(unittest.TestCase):
             ):
                 slot_sf = RVCModelSlotGenerator.load_model(props_sf)
             self.assertIsNotNone(slot_sf)
-            self.assertEqual(slot_sf.vocoder, "refinegan_legacy")
+            self.assertEqual(slot_sf.vocoder, "refinegan_next")
 
-            # Verify explicit "RefineGAN (Legacy)" tag
-            pth_explicit = slot_dir / "explicit_legacy.pth"
+            # Verify explicit "RefineGAN Next" and legacy "RefineGAN (Legacy)" tags
+            pth_explicit = slot_dir / "explicit_next.pth"
+            torch.save(
+                {
+                    "config": config,
+                    "f0": 1,
+                    "version": "v2",
+                    "vocoder": "RefineGAN Next",
+                    "weight": {"emb_g.weight": torch.zeros(109, 256)},
+                },
+                str(pth_explicit),
+            )
+            props_explicit = LoadModelParams(
+                voiceChangerType="RVC",
+                slot=0,
+                files=[LoadModelParamFile(name="explicit_next.pth", kind="rvcModel", dir="")],
+                params={},
+            )
+            with patch(
+                "voice_changer.RVC.RVCModelSlotGenerator.get_settings",
+                return_value=SimpleNamespace(model_dir=tmpdir),
+            ):
+                slot_explicit = RVCModelSlotGenerator.load_model(props_explicit)
+            self.assertIsNotNone(slot_explicit)
+            self.assertEqual(slot_explicit.vocoder, "refinegan_next")
+
+            pth_legacy_alias = slot_dir / "explicit_legacy.pth"
             torch.save(
                 {
                     "config": config,
@@ -3705,9 +3731,9 @@ class TestAudioPipelineQuality(unittest.TestCase):
                     "vocoder": "RefineGAN (Legacy)",
                     "weight": {"emb_g.weight": torch.zeros(109, 256)},
                 },
-                str(pth_explicit),
+                str(pth_legacy_alias),
             )
-            props_explicit = LoadModelParams(
+            props_legacy_alias = LoadModelParams(
                 voiceChangerType="RVC",
                 slot=0,
                 files=[LoadModelParamFile(name="explicit_legacy.pth", kind="rvcModel", dir="")],
@@ -3717,12 +3743,12 @@ class TestAudioPipelineQuality(unittest.TestCase):
                 "voice_changer.RVC.RVCModelSlotGenerator.get_settings",
                 return_value=SimpleNamespace(model_dir=tmpdir),
             ):
-                slot_explicit = RVCModelSlotGenerator.load_model(props_explicit)
-            self.assertIsNotNone(slot_explicit)
-            self.assertEqual(slot_explicit.vocoder, "refinegan_legacy")
+                slot_legacy_alias = RVCModelSlotGenerator.load_model(props_legacy_alias)
+            self.assertIsNotNone(slot_legacy_alias)
+            self.assertEqual(slot_legacy_alias.vocoder, "refinegan_next")
 
-        # 5. Verify formant shift (n_res) and voiced/unvoiced F0 boundary on _RefineGANLegacyGenerator
-        gen = _RefineGANLegacyGenerator(
+        # 5. Verify formant shift (n_res) and voiced/unvoiced F0 boundary on _RefineGANNextGenerator
+        gen = _RefineGANNextGenerator(
             sample_rate=44100,
             upsample_rates=(8, 8, 2, 2),
             num_mels=16,

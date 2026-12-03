@@ -589,10 +589,10 @@ class _RefineGANGenerator(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# Legacy RefineGAN detection & normalization helpers
+# RefineGAN Next detection & normalization helpers
 # ---------------------------------------------------------------------------
 
-_LEGACY_PRE_CONV_KEYS = (
+_NEXT_PRE_CONV_KEYS = (
     "dec.pre_conv.parametrizations.weight.original0",
     "dec.pre_conv.weight_g",
     "dec.pre_conv.weight",
@@ -602,8 +602,8 @@ _LEGACY_PRE_CONV_KEYS = (
 )
 
 
-def is_legacy_refinegan_state_dict(state_dict: Mapping[str, Any]) -> bool:
-    """Return True if a generator state_dict matches the legacy RefineGAN architecture."""
+def is_refinegan_next_state_dict(state_dict: Mapping[str, Any]) -> bool:
+    """Return True if a generator state_dict matches the RefineGAN Next architecture."""
     if not isinstance(state_dict, Mapping):
         return False
 
@@ -611,7 +611,7 @@ def is_legacy_refinegan_state_dict(state_dict: Mapping[str, Any]) -> bool:
         if key.startswith("dec.filters.") or key.startswith("filters."):
             return True
 
-    for key in _LEGACY_PRE_CONV_KEYS:
+    for key in _NEXT_PRE_CONV_KEYS:
         tensor = state_dict.get(key)
         if isinstance(tensor, torch.Tensor) and tensor.ndim >= 1 and tensor.shape[0] > 16:
             return True
@@ -619,15 +619,15 @@ def is_legacy_refinegan_state_dict(state_dict: Mapping[str, Any]) -> bool:
     return False
 
 
-def is_legacy_refinegan_safetensors(sf_handle: Any) -> bool:
-    """Return True if a safetensors handle contains a legacy RefineGAN generator."""
+def is_refinegan_next_safetensors(sf_handle: Any) -> bool:
+    """Return True if a safetensors handle contains a RefineGAN Next generator."""
     keys = list(sf_handle.keys())
     for key in keys:
         if key.startswith("dec.filters.") or key.startswith("filters."):
             return True
 
     key_set = set(keys)
-    for key in _LEGACY_PRE_CONV_KEYS:
+    for key in _NEXT_PRE_CONV_KEYS:
         if key not in key_set:
             continue
         try:
@@ -644,7 +644,7 @@ def resolve_vocoder_type(
     raw_vocoder: Any,
     state_dict: Optional[Mapping[str, Any]] = None,
 ) -> str:
-    """Normalize vocoder identifier to 'refinegan_legacy', 'refinegan', or 'embedded'."""
+    """Normalize vocoder identifier to 'refinegan_next', 'refinegan', or 'embedded'."""
     if not isinstance(raw_vocoder, str):
         return "embedded"
 
@@ -652,21 +652,21 @@ def resolve_vocoder_type(
     for ch in ("-", "_", " ", "(", ")"):
         normalized = normalized.replace(ch, "")
 
-    if normalized == "refineganlegacy":
-        return "refinegan_legacy"
+    if normalized in ("refinegannext", "refineganlegacy"):
+        return "refinegan_next"
     if normalized == "refinegan":
-        if state_dict is not None and is_legacy_refinegan_state_dict(state_dict):
-            return "refinegan_legacy"
+        if state_dict is not None and is_refinegan_next_state_dict(state_dict):
+            return "refinegan_next"
         return "refinegan"
     return "embedded"
 
 
 # ---------------------------------------------------------------------------
-# Legacy RefineGAN building blocks (early-2025 Applio pretrains, e.g. KLM50_RFG)
+# RefineGAN Next building blocks (early-2025 Applio pretrains, e.g. KLM50_RFG)
 # ---------------------------------------------------------------------------
 
-class _LegacyResBlock(nn.Module):
-    """Residual block with multiple dilated convolutions (legacy RefineGAN)."""
+class _NextResBlock(nn.Module):
+    """Residual block with multiple dilated convolutions (RefineGAN Next)."""
 
     def __init__(
         self,
@@ -729,8 +729,8 @@ class _LegacyResBlock(nn.Module):
             _safe_remove_weight_norm(c)
 
 
-class _LegacyAdaIN(nn.Module):
-    """Adaptive Instance Normalisation layer (legacy RefineGAN)."""
+class _NextAdaIN(nn.Module):
+    """Adaptive Instance Normalisation layer (RefineGAN Next)."""
 
     def __init__(self, channels: int, leaky_relu_slope: float = 0.2):
         super().__init__()
@@ -745,8 +745,8 @@ class _LegacyAdaIN(nn.Module):
         return F.leaky_relu(gaussian, self.leaky_relu_slope, inplace=True)
 
 
-class _LegacyParallelResBlock(nn.Module):
-    """Parallel residual block (legacy RefineGAN)."""
+class _NextParallelResBlock(nn.Module):
+    """Parallel residual block (RefineGAN Next)."""
 
     def __init__(
         self,
@@ -770,15 +770,15 @@ class _LegacyParallelResBlock(nn.Module):
 
         self.blocks = nn.ModuleList([
             nn.Sequential(
-                _LegacyAdaIN(channels=out_channels, leaky_relu_slope=leaky_relu_slope),
-                _LegacyResBlock(
+                _NextAdaIN(channels=out_channels, leaky_relu_slope=leaky_relu_slope),
+                _NextResBlock(
                     in_channels=out_channels,
                     out_channels=out_channels,
                     kernel_size=ks,
                     dilation=dilation,
                     leaky_relu_slope=leaky_relu_slope,
                 ),
-                _LegacyAdaIN(channels=out_channels, leaky_relu_slope=leaky_relu_slope),
+                _NextAdaIN(channels=out_channels, leaky_relu_slope=leaky_relu_slope),
             )
             for ks in kernel_sizes
         ])
@@ -802,8 +802,8 @@ class _LegacyParallelResBlock(nn.Module):
                 blk[1].remove_weight_norm()
 
 
-class _RefineGANLegacyGenerator(nn.Module):
-    """Legacy RefineGAN generator matching early-2025 Applio pretrains (e.g. KLM50_RFG)."""
+class _RefineGANNextGenerator(nn.Module):
+    """RefineGAN Next generator matching early-2025 Applio pretrains (e.g. KLM50_RFG)."""
 
     def __init__(
         self,
@@ -892,7 +892,7 @@ class _RefineGANLegacyGenerator(nn.Module):
             self.filters.append(low_pass)
 
             self.upsample_conv_blocks.append(
-                _LegacyParallelResBlock(
+                _NextParallelResBlock(
                     in_channels=channels + channels // 4,
                     out_channels=new_channels,
                     kernel_sizes=(3, 7, 11),

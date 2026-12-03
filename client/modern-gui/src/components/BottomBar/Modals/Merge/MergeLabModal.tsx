@@ -8,6 +8,7 @@ import { t } from '../../../../locales';
 import MergeModelList from './MergeModelList';
 import MergeConfiguration from './MergeConfiguration';
 import { fetchNoCache } from '../../../../utils/cacheBuster';
+import { normalizeVocoderType } from '../../../../utils/modelMetadata';
 
 interface ModelMergeInfo {
   slot: RVCModelSlot;
@@ -47,7 +48,7 @@ function MergeLabModal({ appState, guiState, showMerge, setShowMerge }: MergeLab
 
       if (slot.embedder && slot.embedder !== selectedEmbedder) return false;
 
-      if ((slot.vocoder || 'embedded') !== selectedVocoder) return false;
+      if (normalizeVocoderType(slot.vocoder) !== selectedVocoder) return false;
 
       if (searchText && !slot.name.toLowerCase().includes(searchText.toLowerCase())) return false;
 

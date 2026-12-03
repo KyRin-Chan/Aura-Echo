@@ -5,7 +5,7 @@ import { useMemo, useState, useEffect } from "react";
 import { CSS_CLASSES } from "../../styles/constants";
 import MD3Select from "../Helpers/MD3Select";
 import { t } from "../../locales";
-import { formatEmbedderName } from "../../utils/modelMetadata";
+import { formatEmbedderName, formatVocoderName, normalizeVocoderType, VocoderType } from "../../utils/modelMetadata";
 
 interface ModelFilterProps {
   appState: ClientState;
@@ -24,7 +24,7 @@ function ModelFilter({ appState, setFilteredAndSortedModels, setIsDragSortEnable
   // ---------------- State ----------------
   const [searchTerm, setSearchTerm] = useState('');
   const [currentSort, setCurrentSort] = useState<SortOption>('custom');
-  const [typeVersionFilter, setTypeVersionFilter] = useState<string>('All');
+  const [vocoderFilter, setVocoderFilter] = useState<string>('All');
   const [rateFilter, setRateFilter] = useState<SampleRateFilter>('All');
   const [embedderFilter, setEmbedderFilter] = useState<string>('All');
   const [isSortFilterVisible, setIsSortFilterVisible] = useState(false);
@@ -47,14 +47,13 @@ function ModelFilter({ appState, setFilteredAndSortedModels, setIsDragSortEnable
   }, [appState.serverSetting?.serverSetting?.modelSlots]);
 
   // Generate dynamic filter options based on available models
-  const modelTypeVersionOptions = useMemo(() => {
-    const types = new Set<string>();
+  const vocoderOptions = useMemo(() => {
+    const vocoders = new Set<VocoderType>();
     localModels.forEach((model) => {
-      if (model.voiceChangerType) {
-        types.add(`${model.voiceChangerType}`);
-      }
+      vocoders.add(normalizeVocoderType(model.vocoder));
     });
-    return ['All', ...Array.from(types).sort()];
+    const order: VocoderType[] = ['embedded', 'refinegan', 'refinegan_next'];
+    return ['All', ...order.filter((v) => vocoders.has(v))];
   }, [localModels]);
 
   // Extract unique sample rates from models and sort numerically
@@ -89,9 +88,9 @@ function ModelFilter({ appState, setFilteredAndSortedModels, setIsDragSortEnable
       );
     }
 
-    if (typeVersionFilter !== 'All') {
+    if (vocoderFilter !== 'All') {
       processedModels = processedModels.filter(
-        (model) => model.voiceChangerType && `${model.voiceChangerType}` === typeVersionFilter
+        (model) => normalizeVocoderType(model.vocoder) === vocoderFilter
       );
     }
 
@@ -115,7 +114,7 @@ function ModelFilter({ appState, setFilteredAndSortedModels, setIsDragSortEnable
     }
 
     return processedModels;
-  }, [localModels, searchTerm, currentSort, typeVersionFilter, rateFilter, embedderFilter, sortDirection]);
+  }, [localModels, searchTerm, currentSort, vocoderFilter, rateFilter, embedderFilter, sortDirection]);
 
   // Update parent component with processed model list
   useEffect(() => {
@@ -129,7 +128,7 @@ function ModelFilter({ appState, setFilteredAndSortedModels, setIsDragSortEnable
       currentSort === 'custom' &&
       sortDirection === 'asc' &&
       searchTerm === '' &&
-      typeVersionFilter === 'All' &&
+      vocoderFilter === 'All' &&
       rateFilter === 'All' &&
       embedderFilter === 'All';
     setIsDragSortEnabled(isUnfilteredCustomAsc);
@@ -137,7 +136,7 @@ function ModelFilter({ appState, setFilteredAndSortedModels, setIsDragSortEnable
     currentSort,
     sortDirection,
     searchTerm,
-    typeVersionFilter,
+    vocoderFilter,
     rateFilter,
     embedderFilter,
     setIsDragSortEnabled
@@ -145,9 +144,9 @@ function ModelFilter({ appState, setFilteredAndSortedModels, setIsDragSortEnable
 
   // ---------------- Render ----------------
 
-  const typeOptions = modelTypeVersionOptions.map((opt) => ({
+  const vocoderFilterOptions = vocoderOptions.map((opt) => ({
     value: opt,
-    label: opt === 'All' ? t('filterAllOption') : opt
+    label: opt === 'All' ? t('filterAllOption') : formatVocoderName(opt)
   }));
   const rateOptions = sampleRateOptions.map((opt) => ({
     value: opt === 'All' ? 'All' : opt,
@@ -224,11 +223,11 @@ function ModelFilter({ appState, setFilteredAndSortedModels, setIsDragSortEnable
             </p>
             <div className="space-y-2">
               <MD3Select
-                id="typeVersionFilter"
-                label={t('filterTypeLabel')}
-                value={typeVersionFilter}
-                onChange={(e) => setTypeVersionFilter(e.target.value)}
-                options={typeOptions}
+                id="vocoderFilter"
+                label={t('vocoderLabel')}
+                value={vocoderFilter}
+                onChange={(e) => setVocoderFilter(e.target.value)}
+                options={vocoderFilterOptions}
               />
               <MD3Select
                 id="rateFilter"

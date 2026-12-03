@@ -10,7 +10,7 @@ import safetensors
 from data.ModelSlot import RVCModelSlot
 from voice_changer.common.SafetensorsUtils import convert_single
 from voice_changer.vocoder.RefineGANVocoder import (
-    is_legacy_refinegan_safetensors,
+    is_refinegan_next_safetensors,
     resolve_vocoder_type,
 )
 from voice_changer.utils.LoadModelParams import LoadModelParams
@@ -211,13 +211,13 @@ class RVCModelSlotGenerator(ModelSlotGenerator):
 
     @classmethod
     def _setInfoByPytorch(cls, modelPath: str, slot: RVCModelSlot):
-        is_legacy_sf = False
+        is_next_sf = False
         if modelPath.endswith(".safetensors"):
             with safetensors.safe_open(modelPath, 'pt') as data:
                 cpt = data.metadata()
                 cpt['f0'] = int(cpt['f0'])
                 cpt['config'] = json.loads(cpt['config'])
-                is_legacy_sf = is_legacy_refinegan_safetensors(data)
+                is_next_sf = is_refinegan_next_safetensors(data)
         else:
             cpt = torch.load(modelPath, map_location="cpu")
         config_len = len(cpt["config"])
@@ -227,8 +227,8 @@ class RVCModelSlotGenerator(ModelSlotGenerator):
         raw_vocoder = cpt.get("vocoder", "embedded") if isinstance(cpt, dict) else "embedded"
         if modelPath.endswith(".safetensors"):
             slot.vocoder = resolve_vocoder_type(raw_vocoder)
-            if slot.vocoder == "refinegan" and is_legacy_sf:
-                slot.vocoder = "refinegan_legacy"
+            if slot.vocoder == "refinegan" and is_next_sf:
+                slot.vocoder = "refinegan_next"
         else:
             state_dict = cpt.get("weight", cpt.get("model", {})) if isinstance(cpt, dict) else None
             slot.vocoder = resolve_vocoder_type(raw_vocoder, state_dict)
