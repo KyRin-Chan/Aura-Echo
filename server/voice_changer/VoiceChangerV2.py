@@ -313,13 +313,9 @@ class VoiceChangerV2:
         return mixed_np
 
     def _apply_limiter_np(self, mixed_np: np.ndarray) -> np.ndarray:
-        """Apply optional stateful peak limiter and soft-knee safety ceiling."""
-        if getattr(self.settings, "agcEnabled", False):
-            mixed_np = self._peak_limiter.process(mixed_np, sample_rate=self.settings.outputSampleRate)
-            mixed_np = soft_knee_limit_np(mixed_np, threshold=0.985, ceiling=0.999)
-        else:
-            mixed_np = soft_knee_limit_np(mixed_np, threshold=0.95, ceiling=0.999)
-        return mixed_np
+        """Apply stateful peak limiter and soft-knee safety ceiling."""
+        mixed_np = self._peak_limiter.process(mixed_np, sample_rate=self.settings.outputSampleRate)
+        return soft_knee_limit_np(mixed_np, threshold=0.985, ceiling=0.999)
 
     def _apply_post_cpu_chain(self, mixed_np: np.ndarray, block_size: int) -> np.ndarray:
         """Run non-overlapping output effects, voice AGC, background mixing, and peak limiting on CPU."""

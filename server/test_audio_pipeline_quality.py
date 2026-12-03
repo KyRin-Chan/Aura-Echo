@@ -2359,6 +2359,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
         # 3. Enabling passThroughEffects activates input/output effects and background mixer
         settings.passThroughEffects = True
         settings.agcEnabled = False
+        vc._peak_limiter.reset()
         tone = np.full(2048, 0.4, dtype=np.float32)
         out_fx, _, _ = vc.on_passthrough_request(tone)
         mock_fx.process_input_chain_np.assert_called_once()
@@ -4331,6 +4332,106 @@ class TestAudioPipelineQuality(unittest.TestCase):
                 self.assertEqual(updated2.iconFile, "thumbnail.jpg")
                 self.assertTrue((slot1_dir / "thumbnail.jpg").exists())
                 self.assertFalse((slot1_dir / "thumbnail.png").exists())
+
+    def test_rms_envelope_hop_continuity_and_sibilant_bandwidth_matching(self):
+        from voice_changer.common.AudioDSP import apply_speech_rms_envelope
+
+        # 1. Hop-boundary state continuity: voiced first 160 ms, silent last 60 ms overlap tail.
+        # Returned prev_gain with hop_samples=160ms must stay voiced (~1.0), not drop to tail silence (~0.05).
+        t_16k = torch.arange(3520, dtype=torch.float32) / 16000.0  # 220 ms
+        t_48k = torch.arange(10560, dtype=torch.float32) / 48000.0  # 220 ms
+        in_16k = 0.25 * torch.sin(2.0 * math.pi * 250.0 * t_16k)
+        in_16k[2560:] = 0.0  # silent after 160 ms
+        out_48k = 0.25 * torch.sin(2.0 * math.pi * 250.0 * t_48k)
+
+        _, gain_no_hop = apply_speech_rms_envelope(
+            in_16k, out_48k, 48000, rms_mix_rate=0.4, prev_gain=torch.tensor(1.0)
+        )
+        _, gain_with_hop = apply_speech_rms_envelope(
+            in_16k, out_48k, 48000, rms_mix_rate=0.4, prev_gain=torch.tensor(1.0), hop_samples=7680
+        )
+        self.assertLess(float(gain_no_hop), 0.35)
+        self.assertGreater(float(gain_with_hop), 0.75)
+
+        # 2. Bandwidth matching: 12 kHz sibilant energy in 48 kHz model output must not bias out_rms > in_rms
+        t_sib_16k = torch.arange(3200, dtype=torch.float32) / 16000.0
+        t_sib_48k = torch.arange(9600, dtype=torch.float32) / 48000.0
+        in_sib = 0.2 * torch.sin(2.0 * math.pi * 3000.0 * t_sib_16k)
+        out_sib_base = 0.2 * torch.sin(2.0 * math.pi * 3000.0 * t_sib_48k)
+        out_sib_hf = out_sib_base + 0.35 * torch.sin(2.0 * math.pi * 12000.0 * t_sib_48k)
+
+        res_hf, _ = apply_speech_rms_envelope(
+            in_sib, out_sib_hf, 48000, rms_mix_rate=1.0, prev_gain=torch.tensor(1.0)
+        )
+        rms_in_band = float(torch.sqrt(torch.mean(out_sib_hf ** 2)))
+        rms_after = float(torch.sqrt(torch.mean(res_hf ** 2)))
+        self.assertGreater(rms_after / max(rms_in_band, 1e-8), 0.75)
+
+    def test_rvcr2_rms_reference_alignment_without_lookahead(self):
+        settings = VoiceChangerSettings()
+        settings.inputSampleRate = 48000
+        settings.outputSampleRate = 48000
+        settings.crossFadeOverlapSize = 0.04
+        settings.extraConvertSize = 0.1
+        settings.serverReadChunkSize = 24
+        settings.lookaheadSize = 0.0
+        settings.rmsMixRate = 0.4
+
+        slot = RVCModelSlot(samplingRate=40000, f0=True)
+        rvc = RVCr2(slot, settings)
+        rvc.resampler_in = CausalPolyphaseResampler(48000, 16000)
+        rvc.resampler_out = BypassResampler()
+        rvc.realloc(3072, int(0.1 * 48000), int(0.04 * 48000), int(0.016 * 48000))
+
+        # Populate convert_buffer tail with speech while audio_buffer stays smaller than return_length*160
+        expected_ref_len = rvc.return_length * 160
+        self.assertGreater(expected_ref_len, rvc.audio_buffer.shape[0])
+
+        captured = {}
+        pipe = MagicMock(spec=Pipeline)
+        pipe.use_f0 = True
+        pipe.exec.side_effect = lambda *args, **kwargs: torch.ones(
+            int(round(rvc.return_length * 480)), dtype=torch.float32
+        ) * 0.2
+        rvc.pipeline = pipe
+
+        def _capture_rms(rms_ref, audio_model, **kwargs):
+            captured["ref_len"] = int(rms_ref.shape[0])
+            captured["hop_samples"] = kwargs.get("hop_samples")
+            return audio_model, torch.tensor(1.0)
+
+        with patch("voice_changer.RVC.RVCr2.apply_speech_rms_envelope", side_effect=_capture_rms):
+            rvc.inference(np.ones(3072, dtype=np.float32) * 0.1, bypass_silence_gate=True)
+
+        self.assertEqual(captured["ref_len"], expected_ref_len)
+        self.assertEqual(captured["hop_samples"], 3072)
+
+    def test_peak_limiter_active_without_agc_and_server_output_gain_clipping_guard(self):
+        # 1. StatefulPeakLimiter active even when agcEnabled=False -> low THD on sustained hot signal
+        sr = 48000
+        settings = VoiceChangerSettings()
+        settings.outputSampleRate = sr
+        settings.agcEnabled = False
+        vc = VoiceChangerV2(settings)
+
+        t = np.arange(16384, dtype=np.float32) / sr
+        loud = 1.25 * np.sin(2.0 * math.pi * 440.0 * t)
+        chunks = [vc._apply_post_cpu_chain(loud[i : i + 1024], 1024) for i in range(0, len(loud), 1024)]
+        out_cat = np.concatenate(chunks)
+        self.assertLess(float(np.max(np.abs(out_cat))), 1.0)
+        self.assertLess(_compute_thd(out_cat[8192:], 440.0, sr), 0.02)
+
+        # 2. ServerAudio._fill_output_buffer protects output against >1.0 gain clipping
+        sa = ServerAudio(MagicMock(), settings)
+        settings.serverOutputAudioGain = 2.0
+        sa.out_ring = Float32RingBuffer(4096)
+        sa.out_ring.write(np.full(1024, 0.8, dtype=np.float32))
+        sa._out_underrun = False
+        sa._out_has_started = True
+        outdata = np.zeros((1024, 1), dtype=np.float32)
+        sa._fill_output_buffer(outdata, 1024)
+        self.assertLess(float(np.max(np.abs(outdata))), 1.0)
+        self.assertAlmostEqual(sa._out_last_sample, 0.8, places=5)
 
 
 if __name__ == "__main__":

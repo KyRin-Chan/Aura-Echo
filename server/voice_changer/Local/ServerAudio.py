@@ -15,6 +15,7 @@ from voice_changer.Local.AudioDeviceList import (
     reinitialize_portaudio,
 )
 from voice_changer.Local.WasapiCommCapture import WasapiCommCapture
+from voice_changer.common.AudioDSP import soft_knee_limit_np
 from voice_changer.common.ServerAEC import ServerAEC
 from voice_changer.common.ServerDFN3 import ServerDFN3
 from voice_changer.utils.SystemPriority import (
@@ -711,7 +712,12 @@ class ServerAudio:
                         self._out_target_cushion + self._out_cushion_step,
                     )
 
-        outdata[:] = buf[:, None] * np.float32(self.settings.serverOutputAudioGain)
+        out_gain = float(self.settings.serverOutputAudioGain)
+        if out_gain != 1.0:
+            buf *= np.float32(out_gain)
+        if out_gain > 1.0:
+            buf[:] = soft_knee_limit_np(buf, threshold=0.95, ceiling=0.999)
+        outdata[:] = buf[:, None]
 
     def _feed_test_audio_if_playing(self, frames: int) -> bool:
         if not self._test_feeder.is_playing:
@@ -800,7 +806,12 @@ class ServerAudio:
                 self._mon_underrun = True
                 self._mon_last_sample = 0.0
 
-            outdata[:] = buf[:, None] * np.float32(self.settings.serverMonitorAudioGain)
+            mon_gain = float(self.settings.serverMonitorAudioGain)
+            if mon_gain != 1.0:
+                buf *= np.float32(mon_gain)
+            if mon_gain > 1.0:
+                buf[:] = soft_knee_limit_np(buf, threshold=0.95, ceiling=0.999)
+            outdata[:] = buf[:, None]
         except Exception as e:
             outdata.fill(0.0)
             logger.exception(e)

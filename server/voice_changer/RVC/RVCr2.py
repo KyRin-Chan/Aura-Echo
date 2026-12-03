@@ -253,13 +253,14 @@ class RVCr2(VoiceChangerModel):
         out_sr = max(1, int(self.output_sample_rate or self.input_sample_rate))
         block_frame_16k = int(block_frame / self.input_sample_rate * HUBERT_SAMPLE_RATE)
         crossfade_frame_16k = int(crossfade_frame / out_sr * HUBERT_SAMPLE_RATE)
-        sola_search_frame_16k = int(sola_search_frame / out_sr * HUBERT_SAMPLE_RATE)
         extra_frame_16k = int(extra_frame / self.input_sample_rate * HUBERT_SAMPLE_RATE)
 
         lookahead_sec = max(0.0, min(0.04, float(getattr(self.settings, "lookaheadSize", 0.0))))
         tail_frames = int(round(lookahead_sec * (HUBERT_SAMPLE_RATE / float(WINDOW_SIZE))))
 
-        return_size_16k = block_frame_16k + sola_search_frame_16k + crossfade_frame_16k
+        out_block_sec = block_frame / float(max(1, self.input_sample_rate))
+        out_extra_sec = (crossfade_frame + sola_search_frame) / float(out_sr)
+        return_size_16k = int(math.ceil((out_block_sec + out_extra_sec) * HUBERT_SAMPLE_RATE))
         return_frames = (return_size_16k + WINDOW_SIZE - 1) // WINDOW_SIZE
         extra_frames = extra_frame_16k // WINDOW_SIZE
         total_frames = return_frames + extra_frames + tail_frames
@@ -675,7 +676,7 @@ class RVCr2(VoiceChangerModel):
         circular_write(audio_in_16k, self.convert_buffer, scratch=self._convert_scratch)
 
         tail_frames = int(getattr(self, "tail_frames", 0) or 0)
-        if tail_frames > 0 and self.convert_buffer is not None:
+        if self.convert_buffer is not None and self.return_length > 0:
             end_16k = max(0, int(self.convert_buffer.shape[0]) - tail_frames * WINDOW_SIZE)
             start_16k = max(0, end_16k - int(self.return_length) * WINDOW_SIZE)
             rms_ref_16k = self.convert_buffer[start_16k:end_16k]
@@ -725,12 +726,15 @@ class RVCr2(VoiceChangerModel):
             if is_native_pipeline
             else int(self.slotInfo.samplingRate or 40000)
         )
+        in_n = int(audio_in.numel()) if isinstance(audio_in, torch.Tensor) else int(np.asarray(audio_in).reshape(-1).shape[0])
+        rms_hop_samples = max(1, int(round(in_n * (rms_model_sr / float(max(1, self.input_sample_rate))))))
         audio_model, self._rms_gain_ema_t = apply_speech_rms_envelope(
             rms_ref_16k,
             audio_model,
             model_sr=rms_model_sr,
             rms_mix_rate=rms_mix_rate,
             prev_gain=self._rms_gain_ema_t,
+            hop_samples=rms_hop_samples,
         )
 
         audio_out = audio_model if is_native_pipeline else self.resampler_out(audio_model)

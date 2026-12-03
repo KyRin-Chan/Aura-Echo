@@ -63,7 +63,7 @@ class MMVC_Rest_VoiceChanger:
             out_audio, vol, perf, err = await asyncio.to_thread(self.voiceChangerManager.change_voice, unpackedData)
             out_audio = np.nan_to_num(out_audio)
             out_audio = np.clip(out_audio, -1.0, 1.0)
-            out_audio = (out_audio * 32767).astype(np.int16).tobytes()
+            out_audio = np.round(out_audio * 32767.0).astype(np.int16).tobytes()
 
             if err is not None:
                 error_code, error_message = err

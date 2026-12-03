@@ -1297,6 +1297,7 @@ def apply_speech_rms_envelope(
     model_sr: int,
     rms_mix_rate: float,
     prev_gain: Optional[torch.Tensor] = None,
+    hop_samples: Optional[int] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """
     Sub-block speech-weighted RMS envelope matching with zero GPU->CPU sync.
@@ -1336,7 +1337,17 @@ def apply_speech_rms_envelope(
 
     # Matched speech-band high-pass emphasis (~140 Hz) on input (16 kHz) and output (model_sr)
     in_hp = _speech_band_hp(in_f, 16000)
-    out_hp = _speech_band_hp(out_f, int(model_sr or 40000))
+    eff_model_sr = int(model_sr or 40000)
+    out_hp = _speech_band_hp(out_f, eff_model_sr)
+    if eff_model_sr > 20000:
+        k_lp = max(3, int(round(eff_model_sr / 16000.0)) | 1)
+        if out_hp.shape[0] > k_lp:
+            p_lp = (k_lp - 1) // 2
+            out_hp = F.avg_pool1d(
+                F.pad(out_hp.view(1, 1, -1), (p_lp, p_lp), mode="reflect"),
+                kernel_size=k_lp,
+                stride=1,
+            ).view(-1)
 
     # Target ~20 ms sub-frames based on output duration
     dur_sec = max(1e-3, n_out / float(max(1, int(model_sr))))
@@ -1393,7 +1404,11 @@ def apply_speech_rms_envelope(
     knot_t = torch.stack(knots).view(1, 1, n_subs + 1)
     gain_curve = F.interpolate(knot_t, size=n_out, mode="linear", align_corners=True).view(-1)
     scaled = (out_f * gain_curve).to(dtype=orig_dtype)
-    return scaled, cur_g.detach()
+    if hop_samples is not None and 0 < int(hop_samples) < n_out:
+        next_prev_gain = gain_curve[min(int(hop_samples), n_out - 1)].detach()
+    else:
+        next_prev_gain = cur_g.detach()
+    return scaled, next_prev_gain
 
 
 def soft_knee_limit_np(
