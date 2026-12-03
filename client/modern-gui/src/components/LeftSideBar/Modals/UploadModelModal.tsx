@@ -1,4 +1,6 @@
-import { useState, ChangeEvent, useEffect } from 'react';
+import { useState, useRef, ChangeEvent, useEffect } from 'react';
+import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
+import { faCropSimple } from '@fortawesome/free-solid-svg-icons';
 import {
   ClientState,
   ModelFileKind,
@@ -7,11 +9,22 @@ import {
 } from '@dannadori/voice-changer-client-js';
 import { CSS_CLASSES } from '../../../styles/constants';
 import GenericModal from '../../Modals/GenericModal';
+import ImageCropModal from '../../Modals/ImageCropModal';
 import { UIContextType } from '../../../context/UIContext';
 import { t } from '../../../locales';
 import MD3Select from '../../Helpers/MD3Select';
 import MD3Switch from '../../Helpers/MD3Switch';
 import { formatEmbedderName } from '../../../utils/modelMetadata';
+
+type ThumbnailSource = {
+  src: string;
+  fileName: string;
+  mimeType: string;
+};
+
+type CropSession = ThumbnailSource & {
+  fromFileInput: boolean;
+};
 
 export interface UploadFinalForm {
   modelName: string;
@@ -41,7 +54,10 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
   });
   const [autoSelectModel, setAutoSelectModel] = useState<boolean>(false);
 
+  const thumbnailInputRef = useRef<HTMLInputElement | null>(null);
   const [thumbnailPreview, setThumbnailPreview] = useState<string | null>(null);
+  const [rawThumbnail, setRawThumbnail] = useState<ThumbnailSource | null>(null);
+  const [cropSession, setCropSession] = useState<CropSession | null>(null);
   const [isThumbnailExpanded, setIsThumbnailExpanded] = useState(false);
   const [previewMode, setPreviewMode] = useState<'settings' | 'list'>('settings');
 
@@ -106,16 +122,60 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
   const handleThumbnailFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     if (event.target.files && event.target.files[0]) {
       const file = event.target.files[0];
-      setUploadSettings((prev) => ({ ...prev, thumbnailFile: file }));
       const reader = new FileReader();
       reader.onloadend = () => {
-        setThumbnailPreview(reader.result as string);
+        if (typeof reader.result === 'string') {
+          setCropSession({
+            src: reader.result,
+            fileName: file.name,
+            mimeType: file.type,
+            fromFileInput: true
+          });
+        }
       };
       reader.readAsDataURL(file);
     } else {
       setUploadSettings((prev) => ({ ...prev, thumbnailFile: null }));
       setThumbnailPreview(null);
+      setRawThumbnail(null);
     }
+  };
+
+  const handleOpenRecrop = () => {
+    if (rawThumbnail) {
+      setCropSession({
+        ...rawThumbnail,
+        fromFileInput: false
+      });
+    } else if (thumbnailPreview) {
+      setCropSession({
+        src: thumbnailPreview,
+        fileName: uploadSettings.thumbnailFile?.name || 'thumbnail.png',
+        mimeType: uploadSettings.thumbnailFile?.type || 'image/png',
+        fromFileInput: false
+      });
+    }
+  };
+
+  const handleCropConfirm = (croppedFile: File, previewUrl: string) => {
+    if (cropSession?.fromFileInput) {
+      setRawThumbnail({
+        src: cropSession.src,
+        fileName: cropSession.fileName,
+        mimeType: cropSession.mimeType
+      });
+    }
+    setUploadSettings((prev) => ({ ...prev, thumbnailFile: croppedFile }));
+    setThumbnailPreview(previewUrl);
+    setIsThumbnailExpanded(true);
+    setCropSession(null);
+  };
+
+  const handleCropCancel = () => {
+    if (cropSession?.fromFileInput && thumbnailInputRef.current) {
+      thumbnailInputRef.current.value = '';
+    }
+    setCropSession(null);
   };
 
   // ---------------- Modal Actions ----------------
@@ -133,7 +193,12 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
       });
       setAutoSelectModel(false);
       setThumbnailPreview(null);
+      setRawThumbnail(null);
+      setCropSession(null);
       setIsThumbnailExpanded(false);
+      if (thumbnailInputRef.current) {
+        thumbnailInputRef.current.value = '';
+      }
     }
   };
 
@@ -245,7 +310,8 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
         }));
 
   return (
-    <GenericModal
+    <>
+      <GenericModal
       isOpen={showUpload}
       onClose={handleUploadCloseModal}
       title={t('uploadModelTitle')}
@@ -339,6 +405,7 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
             {t('thumbnailImageLabel')}
           </label>
           <input
+            ref={thumbnailInputRef}
             type="file"
             id="thumbnailFile"
             accept="image/*"
@@ -372,11 +439,23 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
 
             {isThumbnailExpanded && (
               <div className="space-y-4 p-4 bg-surface-container-low rounded-lg border border-outline-variant animate-fadeIn">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
                   <span className="text-xs font-bold text-on-surface-variant uppercase tracking-wider">
                     {t('previewShapeLabel')}
                   </span>
-                  <div className="flex space-x-2">
+                  <div className="flex items-center space-x-2">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleOpenRecrop();
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1 text-[10px] font-semibold rounded-full border border-outline-variant text-primary hover:bg-primary/10 transition-all"
+                      disabled={appState.serverSetting.isUploading}
+                    >
+                      <FontAwesomeIcon icon={faCropSimple} className="h-3 w-3" />
+                      <span>{t('recropImageButton')}</span>
+                    </button>
                     <button
                       type="button"
                       onClick={(e) => {
@@ -443,6 +522,16 @@ function UploadModelModal({ appState, guiState, showUpload, setShowUpload }: Upl
         </div>
       </div>
     </GenericModal>
+    <ImageCropModal
+      isOpen={Boolean(cropSession)}
+      imageSrc={cropSession?.src || null}
+      fileName={cropSession?.fileName}
+      mimeType={cropSession?.mimeType}
+      initialShape={previewMode === 'settings' ? 'circular' : 'rounded'}
+      onCancel={handleCropCancel}
+      onConfirm={handleCropConfirm}
+    />
+    </>
   );
 }
 

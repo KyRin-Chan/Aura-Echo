@@ -1,5 +1,8 @@
-import { JSX, useEffect, useState, ChangeEvent } from 'react';
+import { JSX, useEffect, useState, useRef, ChangeEvent } from 'react';
+import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
+import { faCropSimple } from '@fortawesome/free-solid-svg-icons';
 import GenericModal from '../../Modals/GenericModal';
+import ImageCropModal from '../../Modals/ImageCropModal';
 import { CSS_CLASSES } from '../../../styles/constants';
 import { RVCModelSlot } from '@dannadori/voice-changer-client-js';
 import { useAppState } from '../../../context/AppContext';
@@ -8,6 +11,16 @@ import MD3Select from '../../Helpers/MD3Select';
 import { t } from '../../../locales';
 import { withCacheBuster } from '../../../utils/cacheBuster';
 import { formatEmbedderName } from '../../../utils/modelMetadata';
+
+type ThumbnailSource = {
+  src: string;
+  fileName: string;
+  mimeType: string;
+};
+
+type CropSession = ThumbnailSource & {
+  fromFileInput: boolean;
+};
 
 type EditFormState = {
   modelName: string;
@@ -34,7 +47,10 @@ function EditModelModal({ model, showModal, setShowEdit, modelDir, icon }: EditM
     embedder: (model as any).embedder || (Object.values(appState.serverSetting.serverSetting.embedders || {})[0]?.name || '')
   });
 
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [thumbnailPreview, setThumbnailPreview] = useState<string | null>(null);
+  const [rawThumbnail, setRawThumbnail] = useState<ThumbnailSource | null>(null);
+  const [cropSession, setCropSession] = useState<CropSession | null>(null);
   const [isThumbnailExpanded, setIsThumbnailExpanded] = useState(false);
   const [previewMode, setPreviewMode] = useState<'settings' | 'list'>('settings');
 
@@ -56,27 +72,82 @@ function EditModelModal({ model, showModal, setShowEdit, modelDir, icon }: EditM
   }, [showModal, icon, model.iconFile, model.modelId, guiState.assetVersion]);
 
   // ---------------- Handlers ----------------
+  const resetCropAndFileState = () => {
+    setRawThumbnail(null);
+    setCropSession(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
+
   const handleCancel = () => {
     if (!appState.serverSetting.isUploading) {
       setShowEdit(false);
       setForm({ modelName: model.name || '', thumbnailFile: null, embedder: (model as any).embedder || 'hubert_base' });
       setThumbnailPreview(null);
+      resetCropAndFileState();
     }
   };
 
   const handleThumbnailFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     if (event.target.files && event.target.files[0]) {
       const file = event.target.files[0];
-      setForm((prev) => ({ ...prev, thumbnailFile: file }));
       const reader = new FileReader();
       reader.onloadend = () => {
-        setThumbnailPreview(reader.result as string);
+        if (typeof reader.result === 'string') {
+          setCropSession({
+            src: reader.result,
+            fileName: file.name,
+            mimeType: file.type,
+            fromFileInput: true
+          });
+        }
       };
       reader.readAsDataURL(file);
     } else {
       setForm((prev) => ({ ...prev, thumbnailFile: null }));
       setThumbnailPreview(null);
+      setRawThumbnail(null);
     }
+  };
+
+  const handleOpenRecrop = () => {
+    if (rawThumbnail) {
+      setCropSession({
+        ...rawThumbnail,
+        fromFileInput: false
+      });
+    } else if (thumbnailPreview) {
+      const fallbackName = model.iconFile?.split(/[\\/]/).pop() || 'thumbnail.png';
+      const isJpeg = fallbackName.toLowerCase().endsWith('.jpg') || fallbackName.toLowerCase().endsWith('.jpeg');
+      setCropSession({
+        src: thumbnailPreview,
+        fileName: fallbackName,
+        mimeType: isJpeg ? 'image/jpeg' : 'image/png',
+        fromFileInput: false
+      });
+    }
+  };
+
+  const handleCropConfirm = (croppedFile: File, previewUrl: string) => {
+    if (cropSession?.fromFileInput) {
+      setRawThumbnail({
+        src: cropSession.src,
+        fileName: cropSession.fileName,
+        mimeType: cropSession.mimeType
+      });
+    }
+    setForm((prev) => ({ ...prev, thumbnailFile: croppedFile }));
+    setThumbnailPreview(previewUrl);
+    setIsThumbnailExpanded(true);
+    setCropSession(null);
+  };
+
+  const handleCropCancel = () => {
+    if (cropSession?.fromFileInput && fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+    setCropSession(null);
   };
 
   const handleSave = async () => {
@@ -112,6 +183,8 @@ function EditModelModal({ model, showModal, setShowEdit, modelDir, icon }: EditM
     await appState.serverSetting.reloadServerInfo();
     guiState.bumpAssetVersion();
     guiState.showError(t('modelUpdateSuccess'), 'Confirm');
+    setForm((prev) => ({ ...prev, thumbnailFile: null }));
+    resetCropAndFileState();
     setShowEdit(false);
   };
 
@@ -128,7 +201,8 @@ function EditModelModal({ model, showModal, setShowEdit, modelDir, icon }: EditM
         }));
 
   return (
-    <GenericModal
+    <>
+      <GenericModal
       isOpen={showModal}
       onClose={handleCancel}
       title={`${t('editModelTooltip')} - ${model.name}`}
@@ -188,6 +262,7 @@ function EditModelModal({ model, showModal, setShowEdit, modelDir, icon }: EditM
             {t('thumbnailImageLabel')}
           </label>
           <input
+            ref={fileInputRef}
             type="file"
             id="editThumbnailFile"
             accept="image/*"
@@ -220,11 +295,23 @@ function EditModelModal({ model, showModal, setShowEdit, modelDir, icon }: EditM
             </button>
             {isThumbnailExpanded && (
               <div className="space-y-4 p-4 bg-surface-container-low rounded-lg border border-outline-variant animate-fadeIn">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
                   <span className="text-xs font-bold text-on-surface-variant uppercase tracking-wider">
                     {t('previewShapeLabel')}
                   </span>
-                  <div className="flex space-x-2">
+                  <div className="flex items-center space-x-2">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleOpenRecrop();
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1 text-[10px] font-semibold rounded-full border border-outline-variant text-primary hover:bg-primary/10 transition-all"
+                      disabled={appState.serverSetting.isUploading}
+                    >
+                      <FontAwesomeIcon icon={faCropSimple} className="h-3 w-3" />
+                      <span>{rawThumbnail || form.thumbnailFile ? t('recropImageButton') : t('cropImageButton')}</span>
+                    </button>
                     <button
                       type="button"
                       onClick={(e) => {
@@ -280,6 +367,16 @@ function EditModelModal({ model, showModal, setShowEdit, modelDir, icon }: EditM
         )}
       </div>
     </GenericModal>
+    <ImageCropModal
+      isOpen={Boolean(cropSession)}
+      imageSrc={cropSession?.src || null}
+      fileName={cropSession?.fileName}
+      mimeType={cropSession?.mimeType}
+      initialShape={previewMode === 'settings' ? 'circular' : 'rounded'}
+      onCancel={handleCropCancel}
+      onConfirm={handleCropConfirm}
+    />
+    </>
   );
 }
 
