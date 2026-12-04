@@ -371,6 +371,9 @@ class VoiceChangerSettings:
     _silentThreshold: int = -90
 
     _indexRatio: float = 0
+    _indexTopK: int = 8
+    _indexGateStrength: float = 0.35
+    _indexSmooth: float = 0.15
     _protect: float = 0.33
     _silenceFront: int = 1
 
@@ -430,6 +433,39 @@ class VoiceChangerSettings:
     @indexRatio.setter
     def indexRatio(self, ratio: str):
         self._indexRatio = float(ratio)
+
+    @property
+    def indexTopK(self) -> int:
+        return self._indexTopK
+
+    @indexTopK.setter
+    def indexTopK(self, val: Any):
+        try:
+            self._indexTopK = max(1, min(16, int(float(val))))
+        except (ValueError, TypeError):
+            pass
+
+    @property
+    def indexGateStrength(self) -> float:
+        return self._indexGateStrength
+
+    @indexGateStrength.setter
+    def indexGateStrength(self, val: Any):
+        try:
+            self._indexGateStrength = max(0.0, min(1.0, float(val)))
+        except (ValueError, TypeError):
+            pass
+
+    @property
+    def indexSmooth(self) -> float:
+        return self._indexSmooth
+
+    @indexSmooth.setter
+    def indexSmooth(self, val: Any):
+        try:
+            self._indexSmooth = max(0.0, min(1.0, float(val)))
+        except (ValueError, TypeError):
+            pass
 
     @property
     def protect(self):

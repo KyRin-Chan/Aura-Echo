@@ -3232,7 +3232,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
             with patch.object(
                 pipe,
                 "_search_index_with_gate",
-                side_effect=lambda q, top_k=8: (
+                side_effect=lambda q, top_k=8, **_kw: (
                     torch.ones_like(q),
                     torch.ones((q.shape[0], 1), dtype=torch.float32, device=q.device),
                 ),
@@ -3269,9 +3269,15 @@ class TestAudioPipelineQuality(unittest.TestCase):
         in_domain = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float32)
         far_outlier = torch.tensor([[0.0, 0.0, 1.0]], dtype=torch.float32)
         _, gate_in = pipe._search_index_with_gate(in_domain, top_k=1)
-        _, gate_out = pipe._search_index_with_gate(far_outlier, top_k=1)
+        _, gate_out_default = pipe._search_index_with_gate(far_outlier, top_k=1)
+        _, gate_in_full = pipe._search_index_with_gate(in_domain, top_k=1, gate_strength=1.0)
+        _, gate_out_full = pipe._search_index_with_gate(far_outlier, top_k=1, gate_strength=1.0)
+        _, gate_out_off = pipe._search_index_with_gate(far_outlier, top_k=1, gate_strength=0.0)
         self.assertAlmostEqual(float(gate_in.item()), 1.0, places=4)
-        self.assertAlmostEqual(float(gate_out.item()), 0.0, places=4)
+        self.assertAlmostEqual(float(gate_out_default.item()), 0.65, places=4)
+        self.assertAlmostEqual(float(gate_in_full.item()), 1.0, places=4)
+        self.assertAlmostEqual(float(gate_out_full.item()), 0.0, places=4)
+        self.assertAlmostEqual(float(gate_out_off.item()), 1.0, places=4)
 
     def test_calibration_formant_shift_synergy(self):
         captured_exec = {}

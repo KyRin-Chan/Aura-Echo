@@ -555,6 +555,9 @@ class RVCr2(VoiceChangerModel):
                     exec_kwargs["tail_frames"] = offline_tail_frames
                 if is_native_pipeline:
                     exec_kwargs["output_sr"] = out_sr
+                    exec_kwargs["index_top_k"] = int(getattr(self.settings, "indexTopK", 8))
+                    exec_kwargs["index_gate_strength"] = float(getattr(self.settings, "indexGateStrength", 0.35))
+                    exec_kwargs["index_smooth"] = float(getattr(self.settings, "indexSmooth", 0.15))
 
                 audio_model = self.pipeline.exec(
                     self.settings.dstId,
@@ -692,7 +695,16 @@ class RVCr2(VoiceChangerModel):
         pitch_dist_cfg = self._pitch_dist_cfg if calibration_active else None
 
         is_native_pipeline = isinstance(self.pipeline, Pipeline)
-        exec_extra = {"output_sr": self.output_sample_rate} if is_native_pipeline else {}
+        exec_extra = (
+            {
+                "output_sr": self.output_sample_rate,
+                "index_top_k": int(getattr(self.settings, "indexTopK", 8)),
+                "index_gate_strength": float(getattr(self.settings, "indexGateStrength", 0.35)),
+                "index_smooth": float(getattr(self.settings, "indexSmooth", 0.15)),
+            }
+            if is_native_pipeline
+            else {}
+        )
 
         audio_model = self.pipeline.exec(
             self.settings.dstId,

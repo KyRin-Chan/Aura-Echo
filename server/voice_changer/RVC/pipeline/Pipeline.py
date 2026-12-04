@@ -79,8 +79,9 @@ class Pipeline:
         self._gpu_index_norms: Optional[torch.Tensor] = None
         if self.use_index and not self.use_gpu_index and self.device.type in ('cuda', 'mps'):
             try:
+                index_dtype = torch.float16 if self.dtype == torch.bfloat16 else self.dtype
                 self.index_reconstruct = self.index_reconstruct.to(
-                    device=self.device, dtype=self.dtype
+                    device=self.device, dtype=index_dtype
                 ).contiguous()
                 ntotal = self.index_reconstruct.shape[0]
                 norms = torch.empty(ntotal, dtype=torch.float32, device=self.device)
@@ -91,7 +92,7 @@ class Pipeline:
                 self._gpu_index_norms = norms
                 self.use_torch_gpu_index = True
                 logger.info(
-                    f"Enabled zero-copy PyTorch GPU index search ({ntotal} vectors, dtype={self.dtype})."
+                    f"Enabled zero-copy PyTorch GPU index search ({ntotal} vectors, dtype={index_dtype})."
                 )
             except Exception as e:
                 logger.warning(f"Failed to prepare PyTorch GPU index search, falling back to CPU FAISS: {e}")
@@ -427,9 +428,24 @@ class Pipeline:
 
         return pitch.unsqueeze(0), pitchf.unsqueeze(0), voicing_conf.unsqueeze(0)
 
+    @staticmethod
+    def _compute_index_gate(
+        score: torch.Tensor,
+        q_norms: torch.Tensor,
+        gate_s: float,
+        device: torch.device,
+    ) -> torch.Tensor:
+        if gate_s <= 1e-6:
+            return torch.ones((q_norms.shape[0], 1), dtype=torch.float32, device=device)
+        rel_dist = score[:, 0] / (q_norms.squeeze(1) + 1e-6)
+        raw_gate = torch.clamp((1.8 - rel_dist) / 1.0, 0.0, 1.0)
+        return (1.0 - gate_s * (1.0 - raw_gate)).unsqueeze(-1)
+
     def _search_index_with_gate(
-        self, audio: torch.Tensor, top_k: int = 1
+        self, audio: torch.Tensor, top_k: int = 8, gate_strength: float = 0.35
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        top_k = max(1, int(top_k))
+        gate_s = max(0.0, min(1.0, float(gate_strength)))
         q_f32 = audio.float()
         q_norms = torch.sum(q_f32 ** 2, dim=1, keepdim=True)
         if self.use_torch_gpu_index and self._gpu_index_norms is not None:
@@ -459,8 +475,7 @@ class Pipeline:
                 score, pos = torch.topk(all_scores, k=k_eff, dim=1, largest=False)
                 ix = torch.gather(all_indices, 1, pos)
 
-            rel_dist = score[:, 0] / (q_norms.squeeze(1) + 1e-6)
-            gate = torch.clamp((1.2 - rel_dist) / 0.6, 0.0, 1.0).unsqueeze(-1)
+            gate = self._compute_index_gate(score, q_norms, gate_s, self.device)
             if k_eff == 1:
                 return self.index_reconstruct[ix.squeeze(1)], gate
             weight = torch.square(1.0 / (score + 1e-6))
@@ -468,20 +483,19 @@ class Pipeline:
             return torch.sum(self.index_reconstruct[ix].float() * weight.unsqueeze(2), dim=1), gate
 
         # CPU / Linux faiss-gpu fallback
+        k_eff = min(top_k, self.index.ntotal)
         query = audio if self.use_gpu_index else audio.detach().cpu()
-        if top_k == 1:
+        if k_eff == 1:
             score, ix = self.index.search(query, 1)
             score = score.to(self.device).float()
             ix = ix.to(self.device)
-            rel_dist = score[:, 0] / (q_norms.squeeze(1) + 1e-6)
-            gate = torch.clamp((1.2 - rel_dist) / 0.6, 0.0, 1.0).unsqueeze(-1)
+            gate = self._compute_index_gate(score, q_norms, gate_s, self.device)
             return self.index_reconstruct[ix.squeeze(1)], gate
 
-        score, ix = self.index.search(query, k=top_k)
+        score, ix = self.index.search(query, k=k_eff)
         score = score.to(self.device).float()
         ix = ix.to(self.device)
-        rel_dist = score[:, 0] / (q_norms.squeeze(1) + 1e-6)
-        gate = torch.clamp((1.2 - rel_dist) / 0.6, 0.0, 1.0).unsqueeze(-1)
+        gate = self._compute_index_gate(score, q_norms, gate_s, self.device)
         weight = torch.square(1.0 / (score + 1e-6))
         weight /= weight.sum(dim=1, keepdim=True)
         return torch.sum(self.index_reconstruct[ix].float() * weight.unsqueeze(2), dim=1), gate
@@ -537,6 +551,9 @@ class Pipeline:
         voicing_conf_scratch: Optional[torch.Tensor] = None,
         tail_frames: int = 0,
         output_sr: Optional[int] = None,
+        index_top_k: int = 8,
+        index_gate_strength: float = 0.35,
+        index_smooth: float = 0.15,
     ) -> torch.Tensor:
         with Timer2("Pipeline-Exec", False) as t:
             assert audio.dim() == 1, audio.dim()
@@ -635,15 +652,23 @@ class Pipeline:
             use_protect = protect < 0.5
 
             if is_active_index:
-                skip_offset = skip_head // 2
+                flow_head = max(skip_head - 24, 0)
+                skip_offset = flow_head // 2
                 feats_orig_slice = feats[0, skip_offset:]
-                index_audio, index_gate = self._search_index_with_gate(feats_orig_slice.float(), 8)
+                index_audio, index_gate = self._search_index_with_gate(
+                    feats_orig_slice.float(),
+                    top_k=index_top_k,
+                    gate_strength=index_gate_strength,
+                )
                 delta_raw = (index_audio.to(dtype=feats.dtype) - feats_orig_slice) * index_gate.to(dtype=feats.dtype)
-                if delta_raw.shape[0] >= 3:
+                smooth_clamped = max(0.0, min(1.0, float(index_smooth)))
+                if smooth_clamped > 1e-6 and delta_raw.shape[0] >= 3:
+                    side_w = 0.25 * smooth_clamped
+                    center_w = 1.0 - 2.0 * side_w
                     d_pad = F.pad(
                         delta_raw.transpose(0, 1).unsqueeze(0), (1, 1), mode="replicate"
                     ).squeeze(0).transpose(0, 1)
-                    delta_raw = 0.15 * d_pad[:-2] + 0.70 * d_pad[1:-1] + 0.15 * d_pad[2:]
+                    delta_raw = side_w * d_pad[:-2] + center_w * d_pad[1:-1] + side_w * d_pad[2:]
 
                 if self.use_f0 and use_protect:
                     delta = delta_raw.unsqueeze(0)

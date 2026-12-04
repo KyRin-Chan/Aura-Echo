@@ -169,6 +169,9 @@ export const ServerSettingKey = {
     rmsMixRate: "rmsMixRate",
 
     indexRatio: "indexRatio",
+    indexTopK: "indexTopK",
+    indexGateStrength: "indexGateStrength",
+    indexSmooth: "indexSmooth",
     protect: "protect",
     forceFp32: "forceFp32",
     disableJit: "disableJit",
@@ -265,6 +268,9 @@ export type VoiceChangerServerSetting = {
     rmsMixRate: number;
 
     indexRatio: number; // RVC
+    indexTopK: number; // RVC
+    indexGateStrength: number; // RVC
+    indexSmooth: number; // RVC
     protect: number; // RVC
     silenceFront: number; // 0:off, 1:on
     forceFp32: number; // 0:off, 1:on
@@ -452,6 +458,9 @@ export const DefaultServerSetting: ServerInfo = {
     rmsMixRate: 0.4,
 
     indexRatio: 0,
+    indexTopK: 8,
+    indexGateStrength: 0.35,
+    indexSmooth: 0.15,
     protect: 0.5,
     modelSamplingRate: 48000,
     silenceFront: 1,

@@ -30,6 +30,15 @@ function SettingsView(): JSX.Element {
   const [localProtect, setLocalProtect] = useState<number>(
     appState.serverSetting?.serverSetting?.protect ?? 0.33
   );
+  const [localIndexTopK, setLocalIndexTopK] = useState<number>(
+    appState.serverSetting?.serverSetting?.indexTopK ?? 8
+  );
+  const [localIndexGateStrength, setLocalIndexGateStrength] = useState<number>(
+    appState.serverSetting?.serverSetting?.indexGateStrength ?? 0.35
+  );
+  const [localIndexSmooth, setLocalIndexSmooth] = useState<number>(
+    appState.serverSetting?.serverSetting?.indexSmooth ?? 0.15
+  );
   const [localLang, setLocalLang] = useState<LangType>(currentLang);
   const { removeItem } = useIndexedDB({ clientType: null });
   const {
@@ -59,6 +68,21 @@ function SettingsView(): JSX.Element {
     const protect = appState.serverSetting?.serverSetting?.protect;
     if (protect != null) setLocalProtect(protect);
   }, [appState.serverSetting?.serverSetting?.protect]);
+
+  useEffect(() => {
+    const indexTopK = appState.serverSetting?.serverSetting?.indexTopK;
+    if (indexTopK != null) setLocalIndexTopK(indexTopK);
+  }, [appState.serverSetting?.serverSetting?.indexTopK]);
+
+  useEffect(() => {
+    const indexGateStrength = appState.serverSetting?.serverSetting?.indexGateStrength;
+    if (indexGateStrength != null) setLocalIndexGateStrength(indexGateStrength);
+  }, [appState.serverSetting?.serverSetting?.indexGateStrength]);
+
+  useEffect(() => {
+    const indexSmooth = appState.serverSetting?.serverSetting?.indexSmooth;
+    if (indexSmooth != null) setLocalIndexSmooth(indexSmooth);
+  }, [appState.serverSetting?.serverSetting?.indexSmooth]);
 
   // ---------------- Handlers ----------------
 
@@ -178,6 +202,31 @@ function SettingsView(): JSX.Element {
       protect: val
     });
     setLocalProtect(val);
+  };
+
+  const handleIndexTopKChange = async (val: number) => {
+    const rounded = Math.round(val);
+    await appState.serverSetting.updateServerSettings({
+      ...appState.serverSetting.serverSetting,
+      indexTopK: rounded
+    });
+    setLocalIndexTopK(rounded);
+  };
+
+  const handleIndexGateStrengthChange = async (val: number) => {
+    await appState.serverSetting.updateServerSettings({
+      ...appState.serverSetting.serverSetting,
+      indexGateStrength: val
+    });
+    setLocalIndexGateStrength(val);
+  };
+
+  const handleIndexSmoothChange = async (val: number) => {
+    await appState.serverSetting.updateServerSettings({
+      ...appState.serverSetting.serverSetting,
+      indexSmooth: val
+    });
+    setLocalIndexSmooth(val);
   };
 
   const handlePassThroughConfirmationSkipChange = async (val: boolean) => {
@@ -403,6 +452,66 @@ function SettingsView(): JSX.Element {
           flushOnUnmount={true}
           showValue={true}
           valueFormatter={(val) => val.toFixed(2)}
+        />
+      </div>
+
+      <div>
+        <label htmlFor="indexTopK" className={CSS_CLASSES.label}>
+          {t('indexTopKLabel')}
+        </label>
+        <MD3Slider
+          id="indexTopK"
+          min={1}
+          max={16}
+          step={1}
+          value={localIndexTopK}
+          onImmediateChange={setLocalIndexTopK}
+          onChange={async (val) => {
+            await handleIndexTopKChange(val);
+          }}
+          flushOnUnmount={true}
+          showValue={true}
+          valueFormatter={(val) => `${Math.round(val)}`}
+        />
+      </div>
+
+      <div>
+        <label htmlFor="indexGateStrength" className={CSS_CLASSES.label}>
+          {t('indexGateStrengthLabel')}
+        </label>
+        <MD3Slider
+          id="indexGateStrength"
+          min={0}
+          max={1}
+          step={0.05}
+          value={localIndexGateStrength}
+          onImmediateChange={setLocalIndexGateStrength}
+          onChange={async (val) => {
+            await handleIndexGateStrengthChange(val);
+          }}
+          flushOnUnmount={true}
+          showValue={true}
+          valueFormatter={(val) => `${Math.round(val * 100)}%`}
+        />
+      </div>
+
+      <div>
+        <label htmlFor="indexSmooth" className={CSS_CLASSES.label}>
+          {t('indexSmoothLabel')}
+        </label>
+        <MD3Slider
+          id="indexSmooth"
+          min={0}
+          max={1}
+          step={0.05}
+          value={localIndexSmooth}
+          onImmediateChange={setLocalIndexSmooth}
+          onChange={async (val) => {
+            await handleIndexSmoothChange(val);
+          }}
+          flushOnUnmount={true}
+          showValue={true}
+          valueFormatter={(val) => `${Math.round(val * 100)}%`}
         />
       </div>
 

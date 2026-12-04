@@ -133,6 +133,9 @@ export declare const ServerSettingKey: {
     readonly lookaheadSize: "lookaheadSize";
     readonly rmsMixRate: "rmsMixRate";
     readonly indexRatio: "indexRatio";
+    readonly indexTopK: "indexTopK";
+    readonly indexGateStrength: "indexGateStrength";
+    readonly indexSmooth: "indexSmooth";
     readonly protect: "protect";
     readonly forceFp32: "forceFp32";
     readonly disableJit: "disableJit";
@@ -216,6 +219,9 @@ export type VoiceChangerServerSetting = {
     lookaheadSize: number;
     rmsMixRate: number;
     indexRatio: number;
+    indexTopK: number;
+    indexGateStrength: number;
+    indexSmooth: number;
     protect: number;
     silenceFront: number;
     forceFp32: number;
