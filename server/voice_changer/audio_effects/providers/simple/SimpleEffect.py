@@ -9,6 +9,8 @@ import torch
 from ...AudioEffect import AudioEffect, AudioChannel
 
 logger = logging.getLogger(__name__)
+_LOG2 = math.log(2.0)
+_EXC_ENV_FLOOR = 10.0 ** (-50.0 / 20.0)
 
 
 class SimpleEffect(AudioEffect):
@@ -30,13 +32,21 @@ class SimpleEffect(AudioEffect):
             self._delay_buffer_np: Optional[np.ndarray] = None
             self._delay_index = 0
         elif self.effect_type == "exciter":
-            self._exciter_hp_zi = None
-            self._exciter_clean_zi = None
+            self._exc_pre_zi = None
+            self._exc_post_zi = None
+            self._exc_env = 0.0
+            self._exc_u_prev = 0.0
+            self._exc_G_prev = None
+            self._exc_shaper_key = None
+            self._exc_bias, self._exc_tb, self._exc_k = 0.0, 0.0, 1.0
         elif self.effect_type == "deesser":
+            self._deesser_bp_zi = None
             self._deesser_lp_zi = None
             self._deesser_hp_zi = None
-            self._deesser_env_state = 0.0
-            self._deesser_prev_gain = 1.0
+            self._deesser_gr_db = 0.0
+            self._deesser_ref_env = 0.0
+            self._deesser_config = None
+            self._deesser_prev_sos = None
         elif self.effect_type == "resonanceSuppressor":
             self._res_n_fft = 1024
             self._res_hop = 512
@@ -58,11 +68,26 @@ class SimpleEffect(AudioEffect):
         # Preserve runtime DSP state across parameter updates; clear coefficient cache
         self._sos_cache.clear()
 
-    def _get_butter_sos(self, tag: str, cutoff: float, btype: str, sample_rate: int) -> np.ndarray:
-        key = (tag, round(float(cutoff), 2), btype, int(sample_rate))
+    def _get_butter_sos(self, tag: str, cutoff: float, btype: str, sample_rate: int, order: int = 2) -> np.ndarray:
+        key = (tag, round(float(cutoff), 2), btype, int(sample_rate), int(order))
         sos = self._sos_cache.get(key)
         if sos is None:
-            sos = scipy.signal.butter(2, cutoff, btype, fs=sample_rate, output="sos")
+            sos = scipy.signal.butter(order, cutoff, btype, fs=sample_rate, output="sos")
+            self._sos_cache[key] = sos
+        return sos
+
+    def _get_rbj_bandpass_sos(self, f0: float, q: float, sample_rate: int) -> np.ndarray:
+        """Compute RBJ constant-0dB-peak-gain 2nd-order bandpass SOS coefficients."""
+        key = ("deess_bp", round(float(f0), 2), round(float(q), 3), int(sample_rate))
+        sos = self._sos_cache.get(key)
+        if sos is None:
+            w0 = 2.0 * math.pi * float(f0) / float(sample_rate)
+            alpha = math.sin(w0) / (2.0 * float(q))
+            a0 = 1.0 + alpha
+            sos = np.array(
+                [[alpha / a0, 0.0, -alpha / a0, 1.0, -2.0 * math.cos(w0) / a0, (1.0 - alpha) / a0]],
+                dtype=np.float64,
+            )
             self._sos_cache[key] = sos
         return sos
 
@@ -175,112 +200,255 @@ class SimpleEffect(AudioEffect):
 
         return output
 
+    @staticmethod
+    def _logcosh(z):
+        a = np.abs(z)
+        return a + np.log1p(np.exp(-2.0 * a)) - _LOG2
+
+    def _exc_g(self, u):
+        return np.tanh(u + self._exc_bias) - self._exc_tb - self._exc_k * u
+
+    def _exc_G(self, u):
+        return self._logcosh(u + self._exc_bias) - self._exc_tb * u - 0.5 * self._exc_k * u * u
+
+    def _update_exciter_shaper(self, drive, bias):
+        key = (round(drive, 4), round(bias, 4))
+        if key == self._exc_shaper_key:
+            return
+        tb = math.tanh(bias)
+        k0 = 1.0 - tb * tb
+        theta = np.linspace(0.0, 2.0 * np.pi, 4096, endpoint=False)
+        s = np.sin(theta)
+        uu = drive * s
+        c1 = 2.0 * float(np.mean((np.tanh(uu + bias) - tb - k0 * uu) * s)) / drive
+        self._exc_bias, self._exc_tb, self._exc_k = bias, tb, k0 + c1
+        self._exc_shaper_key = key
+        self._exc_G_prev = None
+
     def _apply_exciter_np(self, audio_np: np.ndarray, sample_rate: int) -> np.ndarray:
-        frequency = min(max(float(self.parameters.get("frequency", 3000.0)), 20.0), sample_rate * 0.48)
-        drive = float(self.parameters.get("drive", 1.5))
-        mix = float(self.parameters.get("mix", 0.15))
+        sr = int(sample_rate)
+        frequency = min(max(float(self.parameters.get("frequency", 3000.0)), 20.0), sr * 0.4)
+        drive = min(max(float(self.parameters.get("drive", 2.0)), 0.5), 8.0)
+        mix = min(max(float(self.parameters.get("mix", 0.3)), 0.0), 2.0)
+        character = min(max(float(self.parameters.get("character", 0.4)), 0.0), 1.0)
+        self._update_exciter_shaper(drive, 0.8 * character)
 
-        sos_hp = self._get_butter_sos("exc_hp", frequency, "highpass", sample_rate)
-        if self._exciter_hp_zi is None or self._exciter_hp_zi.shape[0] != sos_hp.shape[0]:
-            self._exciter_hp_zi = scipy.signal.sosfilt_zi(sos_hp) * 0.0
+        upper = min(max(0.25 * sr, 1.5 * frequency), 0.45 * sr)
+        sos_pre = np.vstack([
+            self._get_butter_sos("exc_hp", frequency, "highpass", sr, order=4),
+            self._get_butter_sos("exc_lp", upper, "lowpass", sr, order=2),
+        ])
+        if self._exc_pre_zi is None or self._exc_pre_zi.shape[0] != sos_pre.shape[0]:
+            self._exc_pre_zi = np.zeros((sos_pre.shape[0], 2))
+        band, self._exc_pre_zi = scipy.signal.sosfilt(
+            sos_pre, audio_np.astype(np.float64), zi=self._exc_pre_zi)
 
-        high_band, self._exciter_hp_zi = scipy.signal.sosfilt(sos_hp, audio_np, zi=self._exciter_hp_zi)
-
-        scaled = high_band * drive
-        harmonics = np.where(scaled > 0, np.tanh(scaled), 0.6 * np.tanh(scaled * 1.66))
-
-        clean_freq = min(frequency * 1.1, sample_rate * 0.45)
-        sos_clean = self._get_butter_sos("exc_clean", clean_freq, "highpass", sample_rate)
-        if self._exciter_clean_zi is None or self._exciter_clean_zi.shape[0] != sos_clean.shape[0]:
-            self._exciter_clean_zi = scipy.signal.sosfilt_zi(sos_clean) * 0.0
-
-        clean_harmonics, self._exciter_clean_zi = scipy.signal.sosfilt(
-            sos_clean, harmonics, zi=self._exciter_clean_zi
-        )
-
-        processed = audio_np + mix * clean_harmonics
-        processed = np.nan_to_num(processed, nan=0.0, posinf=0.0, neginf=0.0)
-        return processed.astype(np.float32, copy=False)
-
-    def _apply_deesser_np(self, audio_np: np.ndarray, sample_rate: int) -> np.ndarray:
-        """In-phase 4th-order Linkwitz-Riley (LR4) split-band De-Esser with 1 ms sub-block smoothing."""
-        cutoff = min(max(float(self.parameters.get("cutoff", 5000.0)), 20.0), sample_rate * 0.48)
-        threshold_db = float(self.parameters.get("threshold", -30.0))
-        ratio = max(1.0, float(self.parameters.get("ratio", 4.0)))
-
-        # LR4 crossover: cascaded 2nd-order Butterworth LP & HP share identical phase everywhere
-        sos_lp2 = self._get_butter_sos("deess_lp", cutoff, "lowpass", sample_rate)
-        sos_hp2 = self._get_butter_sos("deess_hp", cutoff, "highpass", sample_rate)
-        sos_lr4_lp = np.vstack([sos_lp2, sos_lp2])
-        sos_lr4_hp = np.vstack([sos_hp2, sos_hp2])
-
-        if self._deesser_lp_zi is None or self._deesser_lp_zi.shape[0] != sos_lr4_lp.shape[0]:
-            self._deesser_lp_zi = scipy.signal.sosfilt_zi(sos_lr4_lp) * 0.0
-        if self._deesser_hp_zi is None or self._deesser_hp_zi.shape[0] != sos_lr4_hp.shape[0]:
-            self._deesser_hp_zi = scipy.signal.sosfilt_zi(sos_lr4_hp) * 0.0
-
-        low_band, self._deesser_lp_zi = scipy.signal.sosfilt(sos_lr4_lp, audio_np, zi=self._deesser_lp_zi)
-        high_band, self._deesser_hp_zi = scipy.signal.sosfilt(sos_lr4_hp, audio_np, zi=self._deesser_hp_zi)
-        low_band = np.asarray(low_band, dtype=np.float32)
-        high_band = np.asarray(high_band, dtype=np.float32)
-
-        n = len(audio_np)
-        sr = max(1, int(sample_rate))
+        n = band.shape[0]
         sub_len = max(1, int(round(sr * 0.001)))
-        abs_hi = np.abs(high_band)
+        n_subs = -(-n // sub_len)
+        abs_b = np.abs(band)
+        pad = n_subs * sub_len - n
+        if pad:
+            abs_b = np.concatenate([abs_b, np.zeros(pad)])
+        peaks = abs_b.reshape(n_subs, sub_len).max(axis=1)
+        dt = sub_len / sr
+        g_att, g_rel = math.exp(-dt / 0.001), math.exp(-dt / 0.050)
+        knots = np.empty(n_subs + 1)
+        knots[0] = env = self._exc_env
+        for i in range(n_subs):
+            pk = float(peaks[i])
+            c = g_att if pk > env else g_rel
+            env = c * env + (1.0 - c) * pk
+            knots[i + 1] = env
+        self._exc_env = env
+        knot_x = np.minimum(np.arange(n_subs + 1) * sub_len, n).astype(np.float64)
+        envelope = np.maximum(np.interp(np.arange(n, dtype=np.float64), knot_x, knots), _EXC_ENV_FLOOR)
 
+        u = band * (drive / envelope)
+        G = self._exc_G(u)
+        G_prev = (self._exc_G(np.array([self._exc_u_prev]))[0]
+                  if self._exc_G_prev is None else self._exc_G_prev)
+        u0 = np.concatenate(([self._exc_u_prev], u[:-1]))
+        G0 = np.concatenate(([G_prev], G[:-1]))
+        du = u - u0
+        y = self._exc_g(0.5 * (u + u0))
+        safe = np.abs(du) > 1e-5
+        y[safe] = (G[safe] - G0[safe]) / du[safe]
+        self._exc_u_prev, self._exc_G_prev = float(u[-1]), float(G[-1])
+
+        harmonics = y * (envelope / drive)
+        sos_post = self._get_butter_sos("exc_post", frequency, "highpass", sr, order=2)
+        if self._exc_post_zi is None or self._exc_post_zi.shape[0] != sos_post.shape[0]:
+            self._exc_post_zi = np.zeros((sos_post.shape[0], 2))
+        harmonics, self._exc_post_zi = scipy.signal.sosfilt(sos_post, harmonics, zi=self._exc_post_zi)
+
+        out = audio_np + mix * harmonics
+        return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32, copy=False)
+
+    @staticmethod
+    def _subblock_rms(signal: np.ndarray, sub_len: int) -> Tuple[np.ndarray, np.ndarray]:
+        """Compute per-sub-block RMS values and exact sample counts (including trailing partial block)."""
+        n = len(signal)
         full_subs = n // sub_len
         if full_subs > 0 and full_subs * sub_len == n:
-            peaks = abs_hi.reshape(full_subs, sub_len).max(axis=1)
-        elif full_subs > 0:
-            head_peaks = abs_hi[: full_subs * sub_len].reshape(full_subs, sub_len).max(axis=1)
-            tail_peak = np.array([abs_hi[full_subs * sub_len :].max()], dtype=np.float32)
-            peaks = np.concatenate([head_peaks, tail_peak])
+            rms = np.sqrt(np.mean(signal.reshape(full_subs, sub_len) ** 2, axis=1))
+            seg_lens = np.full(full_subs, sub_len, dtype=np.int64)
+            return rms, seg_lens
+        if full_subs > 0:
+            head_rms = np.sqrt(np.mean(signal[: full_subs * sub_len].reshape(full_subs, sub_len) ** 2, axis=1))
+            tail_seg = signal[full_subs * sub_len :]
+            tail_rms = np.array([math.sqrt(float(np.mean(tail_seg ** 2)))], dtype=np.float64)
+            rms = np.concatenate([head_rms, tail_rms])
+            seg_lens = np.empty(full_subs + 1, dtype=np.int64)
+            seg_lens[:full_subs] = sub_len
+            seg_lens[full_subs] = len(tail_seg)
+            return rms, seg_lens
+        rms = np.array([math.sqrt(float(np.mean(signal ** 2)))], dtype=np.float64)
+        seg_lens = np.array([n], dtype=np.int64)
+        return rms, seg_lens
+
+    def _apply_deesser_np(self, audio_np: np.ndarray, sample_rate: int) -> np.ndarray:
+        """Dynamic Bell / phase-continuous LR4 Split-band De-Esser with spectral-balance gating."""
+        sr = max(1, int(sample_rate))
+        cutoff = min(max(float(self.parameters.get("cutoff", 5000.0)), 20.0), sr * 0.44)
+        threshold_db = float(self.parameters.get("threshold", -30.0))
+        ratio = max(1.0, float(self.parameters.get("ratio", 4.0)))
+        max_reduction_db = min(max(float(self.parameters.get("maxReduction", 12.0)), 0.0), 24.0)
+        mode = str(self.parameters.get("mode", "bell")).lower()
+        if mode not in ("bell", "split"):
+            mode = "bell"
+        q = min(max(float(self.parameters.get("q", 1.0)), 0.5), 4.0)
+
+        x64 = audio_np.astype(np.float64)
+        n = len(x64)
+
+        cfg = (mode, round(cutoff, 2), round(q, 3), sr)
+        prev_cfg = self._deesser_config
+        xfade_len = 0
+        if prev_cfg is None or prev_cfg[0] != mode or prev_cfg[3] != sr:
+            self._deesser_bp_zi = None
+            self._deesser_lp_zi = None
+            self._deesser_hp_zi = None
+            self._deesser_prev_sos = None
+        elif prev_cfg[1] != cfg[1] or prev_cfg[2] != cfg[2]:
+            xfade_len = min(n, max(1, int(round(sr * 0.005))))
+
+        if mode == "bell":
+            f_lo = cutoff
+            f_hi = min(cutoff * 2.0, sr * 0.46)
+            f0 = min(math.sqrt(f_lo * f_hi), sr * 0.46)
+            sos_bp = self._get_rbj_bandpass_sos(f0, q, sr)
+            if xfade_len > 0 and self._deesser_prev_sos is not None and self._deesser_bp_zi is not None:
+                old_bp_zi = self._deesser_bp_zi
+                self._deesser_bp_zi = np.zeros((sos_bp.shape[0], 2), dtype=np.float64)
+                sib_band, self._deesser_bp_zi = scipy.signal.sosfilt(sos_bp, x64, zi=self._deesser_bp_zi)
+                old_sib, _ = scipy.signal.sosfilt(self._deesser_prev_sos, x64[:xfade_len], zi=old_bp_zi)
+                fade = np.linspace(0.0, 1.0, xfade_len, endpoint=False, dtype=np.float64)
+                sib_band[:xfade_len] = (1.0 - fade) * old_sib + fade * sib_band[:xfade_len]
+            else:
+                if self._deesser_bp_zi is None or self._deesser_bp_zi.shape[0] != sos_bp.shape[0]:
+                    self._deesser_bp_zi = np.zeros((sos_bp.shape[0], 2), dtype=np.float64)
+                sib_band, self._deesser_bp_zi = scipy.signal.sosfilt(sos_bp, x64, zi=self._deesser_bp_zi)
+            ref_band = x64 - sib_band
+            self._deesser_prev_sos = sos_bp
         else:
-            peaks = np.array([abs_hi.max()], dtype=np.float32)
+            sos_lp2 = self._get_butter_sos("deess_lp", cutoff, "lowpass", sr)
+            sos_hp2 = self._get_butter_sos("deess_hp", cutoff, "highpass", sr)
+            sos_lr4_lp = np.vstack([sos_lp2, sos_lp2]).astype(np.float64)
+            sos_lr4_hp = np.vstack([sos_hp2, sos_hp2]).astype(np.float64)
+            if (
+                xfade_len > 0
+                and isinstance(self._deesser_prev_sos, tuple)
+                and self._deesser_lp_zi is not None
+                and self._deesser_hp_zi is not None
+            ):
+                old_lp_zi = self._deesser_lp_zi
+                old_hp_zi = self._deesser_hp_zi
+                self._deesser_lp_zi = np.zeros((sos_lr4_lp.shape[0], 2), dtype=np.float64)
+                self._deesser_hp_zi = np.zeros((sos_lr4_hp.shape[0], 2), dtype=np.float64)
+                low_band, self._deesser_lp_zi = scipy.signal.sosfilt(sos_lr4_lp, x64, zi=self._deesser_lp_zi)
+                high_band, self._deesser_hp_zi = scipy.signal.sosfilt(sos_lr4_hp, x64, zi=self._deesser_hp_zi)
+                old_sos_lp, old_sos_hp = self._deesser_prev_sos
+                old_low, _ = scipy.signal.sosfilt(old_sos_lp, x64[:xfade_len], zi=old_lp_zi)
+                old_high, _ = scipy.signal.sosfilt(old_sos_hp, x64[:xfade_len], zi=old_hp_zi)
+                fade = np.linspace(0.0, 1.0, xfade_len, endpoint=False, dtype=np.float64)
+                low_band[:xfade_len] = (1.0 - fade) * old_low + fade * low_band[:xfade_len]
+                high_band[:xfade_len] = (1.0 - fade) * old_high + fade * high_band[:xfade_len]
+            else:
+                if self._deesser_lp_zi is None or self._deesser_lp_zi.shape[0] != sos_lr4_lp.shape[0]:
+                    self._deesser_lp_zi = np.zeros((sos_lr4_lp.shape[0], 2), dtype=np.float64)
+                if self._deesser_hp_zi is None or self._deesser_hp_zi.shape[0] != sos_lr4_hp.shape[0]:
+                    self._deesser_hp_zi = np.zeros((sos_lr4_hp.shape[0], 2), dtype=np.float64)
+                low_band, self._deesser_lp_zi = scipy.signal.sosfilt(sos_lr4_lp, x64, zi=self._deesser_lp_zi)
+                high_band, self._deesser_hp_zi = scipy.signal.sosfilt(sos_lr4_hp, x64, zi=self._deesser_hp_zi)
+            sib_band = high_band
+            ref_band = low_band
+            self._deesser_prev_sos = (sos_lr4_lp, sos_lr4_hp)
 
-        dt_sub = sub_len / float(sr)
-        g_attack = math.exp(-dt_sub / 0.002)
-        g_release = math.exp(-dt_sub / 0.040)
+        self._deesser_config = cfg
 
-        env = float(self._deesser_env_state) if isinstance(self._deesser_env_state, (int, float)) else 0.0
-        prev_gain = float(getattr(self, "_deesser_prev_gain", 1.0))
+        sub_len = max(1, int(round(sr * 0.0005)))
+        sib_rms, seg_lens = self._subblock_rms(sib_band, sub_len)
+        ref_rms, _ = self._subblock_rms(ref_band, sub_len)
 
-        n_subs = len(peaks)
-        gain_knots = np.empty(n_subs + 1, dtype=np.float32)
-        gain_knots[0] = prev_gain
+        gr_db = float(self._deesser_gr_db)
+        ref_env = float(self._deesser_ref_env)
+
+        n_subs = len(sib_rms)
+        gain_knots = np.empty(n_subs + 1, dtype=np.float64)
+        gain_knots[0] = 10.0 ** (gr_db / 20.0)
+
+        knee_db = 6.0
+        half_knee = 3.0
         slope = 1.0 - 1.0 / ratio
 
         for i in range(n_subs):
-            pk = float(peaks[i])
-            if pk > env:
-                env = g_attack * env + (1.0 - g_attack) * pk
+            dt_i = float(seg_lens[i]) / float(sr)
+            ref_r = float(ref_rms[i])
+            tau_ref = 0.005 if ref_r > ref_env else 0.040
+            c_ref = math.exp(-dt_i / tau_ref)
+            ref_env = c_ref * ref_env + (1.0 - c_ref) * ref_r
+
+            sib_db = 20.0 * math.log10(float(sib_rms[i]) + 1e-12)
+            ref_db = 20.0 * math.log10(ref_env + 1e-12)
+            vowel_dominance = max(0.0, ref_db - sib_db - 10.0)
+            eff_sib_db = sib_db - vowel_dominance
+
+            over = eff_sib_db - threshold_db
+            if over <= -half_knee:
+                target_gr_db = 0.0
+            elif over < half_knee:
+                target_gr_db = -slope * ((over + half_knee) ** 2) / (2.0 * knee_db)
             else:
-                env = g_release * env + (1.0 - g_release) * pk
-            env_db = 20.0 * math.log10(env + 1e-6)
-            if env_db > threshold_db:
-                gr_db = max((threshold_db - env_db) * slope, -20.0)
-                gain_knots[i + 1] = 10.0 ** (gr_db / 20.0)
+                target_gr_db = -slope * over
+            target_gr_db = max(target_gr_db, -max_reduction_db)
+
+            tau = 0.0008 if target_gr_db < gr_db else 0.035
+            c = math.exp(-dt_i / tau)
+            gr_db = c * gr_db + (1.0 - c) * target_gr_db
+            gain_knots[i + 1] = 10.0 ** (gr_db / 20.0)
+
+        self._deesser_gr_db = gr_db
+        self._deesser_ref_env = ref_env
+
+        if mode == "bell":
+            if np.all(gain_knots >= 1.0 - 1e-7):
+                return audio_np
+            knot_x = np.empty(n_subs + 1, dtype=np.float64)
+            knot_x[0] = 0.0
+            knot_x[1:] = np.cumsum(seg_lens, dtype=np.float64)
+            gain_curve = np.interp(np.arange(n, dtype=np.float64), knot_x, gain_knots)
+            processed = x64 + (gain_curve - 1.0) * sib_band
+        else:
+            if np.all(gain_knots >= 1.0 - 1e-7):
+                processed = low_band + high_band
             else:
-                gain_knots[i + 1] = 1.0
+                knot_x = np.empty(n_subs + 1, dtype=np.float64)
+                knot_x[0] = 0.0
+                knot_x[1:] = np.cumsum(seg_lens, dtype=np.float64)
+                gain_curve = np.interp(np.arange(n, dtype=np.float64), knot_x, gain_knots)
+                processed = low_band + high_band * gain_curve
 
-        self._deesser_env_state = env
-        self._deesser_prev_gain = float(gain_knots[-1])
-
-        if np.all(gain_knots >= 0.999999):
-            return audio_np
-
-        knot_x = np.empty(n_subs + 1, dtype=np.float32)
-        knot_x[0] = 0.0
-        for i in range(full_subs):
-            knot_x[i + 1] = float((i + 1) * sub_len)
-        if full_subs * sub_len < n:
-            knot_x[-1] = float(n)
-
-        sample_x = np.arange(n, dtype=np.float32)
-        gain_curve = np.interp(sample_x, knot_x, gain_knots).astype(np.float32)
-
-        processed = low_band + high_band * gain_curve
         processed = np.nan_to_num(processed, nan=0.0, posinf=0.0, neginf=0.0)
         return processed.astype(np.float32, copy=False)
 

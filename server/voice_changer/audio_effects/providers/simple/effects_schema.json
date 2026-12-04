@@ -87,7 +87,7 @@
   },
   "exciter": {
     "name": "Harmonic Exciter",
-    "description": "Adds brightness and high-end air by synthesizing new harmonics",
+    "description": "Adds airy brightness by synthesizing level-independent, anti-aliased harmonics (no linear EQ boost)",
     "provider": "Simple",
     "parameters": {
       "frequency": {
@@ -103,26 +103,35 @@
       "drive": {
         "name": "Harmonic Drive",
         "type": "slider",
-        "defaultValue": 1.5,
+        "defaultValue": 2.0,
         "min": 1.0,
         "max": 5.0,
         "step": 0.1,
-        "description": "Intensity of the generated harmonics"
+        "description": "Saturation depth (level-independent)"
       },
       "mix": {
         "name": "Harmonics Mix",
         "type": "slider",
-        "defaultValue": 0.15,
+        "defaultValue": 0.3,
         "min": 0.0,
         "max": 1.0,
         "step": 0.01,
-        "description": "Volume level of the added harmonics"
+        "description": "Level of the added pure harmonics"
+      },
+      "character": {
+        "name": "Harmonic Character",
+        "type": "slider",
+        "defaultValue": 0.4,
+        "min": 0.0,
+        "max": 1.0,
+        "step": 0.05,
+        "description": "Even/odd harmonic balance (0 = odd only, higher = more even)"
       }
     }
   },
   "deesser": {
     "name": "De-esser",
-    "description": "Attenuates harsh sibilant 'S' and 'T' sounds to reduce glitches",
+    "description": "Attenuates harsh sibilant 'S' and 'T' sounds using spectral-balance detection",
     "provider": "Simple",
     "parameters": {
       "cutoff": {
@@ -153,6 +162,32 @@
         "max": 10.0,
         "step": 0.1,
         "description": "Compression ratio for sibilance"
+      },
+      "maxReduction": {
+        "name": "Max Reduction",
+        "type": "slider",
+        "defaultValue": 12.0,
+        "min": 0.0,
+        "max": 20.0,
+        "step": 0.5,
+        "unit": "dB",
+        "description": "Maximum sibilance attenuation depth to prevent lisping"
+      },
+      "mode": {
+        "name": "Filter Mode",
+        "type": "select",
+        "defaultValue": "bell",
+        "options": ["bell", "split"],
+        "description": "Bell attenuates only the sibilance band (preserves vocal air); Split attenuates all frequencies above cutoff"
+      },
+      "q": {
+        "name": "Band Q",
+        "type": "slider",
+        "defaultValue": 1.0,
+        "min": 0.5,
+        "max": 4.0,
+        "step": 0.1,
+        "description": "Sibilance filter bandwidth in Bell mode (higher = narrower)"
       }
     }
   },

@@ -3035,6 +3035,168 @@ class TestAudioPipelineQuality(unittest.TestCase):
         self.assertGreater(spec_out[idx_300] / spec_in[idx_300], 0.98)
         self.assertLess(spec_out[idx_6500] / spec_in[idx_6500], 0.5)
 
+    def test_deesser_dsp_quality(self):
+        from voice_changer.audio_effects.providers.simple.SimpleEffect import SimpleEffect
+
+        sr = 48000
+
+        # 1. Split-mode phase continuity (no 180-deg bypass jump across threshold)
+        de_split = SimpleEffect("deesser", "output")
+        de_split.set_parameters({"mode": "split", "cutoff": 5000.0, "threshold": -25.0, "ratio": 6.0})
+        t_ramp = np.arange(4096, dtype=np.float32) / sr
+        amp = np.linspace(0.04, 0.14, 4096, dtype=np.float32)
+        x_ramp = (amp * np.sin(2.0 * math.pi * 5000.0 * t_ramp)).astype(np.float32)
+        y_ramp = np.concatenate([de_split.process_numpy(x_ramp[i : i + 1024], sr) for i in range(0, 4096, 1024)])
+        for b in (1024, 2048, 3072):
+            dx = abs(float(x_ramp[b] - x_ramp[b - 1]))
+            dy = abs(float(y_ramp[b] - y_ramp[b - 1]))
+            self.assertLessEqual(dy, 2.5 * dx + 1e-4)
+
+        # 2. Bell-mode vocal air preservation (attenuates 6.5 kHz, preserves 300 Hz & 14 kHz)
+        de_bell = SimpleEffect("deesser", "output")
+        de_bell.set_parameters({
+            "mode": "bell",
+            "cutoff": 5000.0,
+            "threshold": -25.0,
+            "ratio": 6.0,
+            "maxReduction": 12.0,
+        })
+        t8k = np.arange(8192, dtype=np.float32) / sr
+        mix_air = (
+            0.25 * np.sin(2.0 * math.pi * 300.0 * t8k)
+            + 0.40 * np.sin(2.0 * math.pi * 6500.0 * t8k)
+            + 0.15 * np.sin(2.0 * math.pi * 14000.0 * t8k)
+        ).astype(np.float32)
+        out_air = np.concatenate([de_bell.process_numpy(mix_air[i : i + 1024], sr) for i in range(0, 8192, 1024)])
+        freqs = np.fft.rfftfreq(4096, d=1.0 / sr)
+        spec_in = np.abs(np.fft.rfft(mix_air[4096:]))
+        spec_out = np.abs(np.fft.rfft(out_air[4096:]))
+        idx_300 = int(np.argmin(np.abs(freqs - 300.0)))
+        idx_6500 = int(np.argmin(np.abs(freqs - 6500.0)))
+        idx_14000 = int(np.argmin(np.abs(freqs - 14000.0)))
+        self.assertGreater(spec_out[idx_300] / spec_in[idx_300], 0.98)
+        self.assertLess(spec_out[idx_6500] / spec_in[idx_6500], 0.50)
+        self.assertGreater(spec_out[idx_14000] / spec_in[idx_14000], 0.75)
+
+        # 3. Relative spectral-balance gating (loud vowel immunity)
+        de_rel = SimpleEffect("deesser", "output")
+        de_rel.set_parameters({"mode": "bell", "cutoff": 5000.0, "threshold": -30.0, "ratio": 6.0})
+        vowel = (
+            0.60 * np.sin(2.0 * math.pi * 300.0 * t8k)
+            + 0.05 * np.sin(2.0 * math.pi * 6500.0 * t8k)
+        ).astype(np.float32)
+        out_vowel = np.concatenate([de_rel.process_numpy(vowel[i : i + 1024], sr) for i in range(0, 8192, 1024)])
+        spec_v_in = np.abs(np.fft.rfft(vowel[4096:]))
+        spec_v_out = np.abs(np.fft.rfft(out_vowel[4096:]))
+        self.assertGreater(spec_v_out[idx_6500] / spec_v_in[idx_6500], 0.90)
+
+        # 4. Max reduction cap
+        de_cap = SimpleEffect("deesser", "output")
+        de_cap.set_parameters({
+            "mode": "bell",
+            "cutoff": 5000.0,
+            "threshold": -35.0,
+            "ratio": 10.0,
+            "maxReduction": 6.0,
+        })
+        loud_sib = (0.80 * np.sin(2.0 * math.pi * 6500.0 * t8k)).astype(np.float32)
+        out_cap = np.concatenate([de_cap.process_numpy(loud_sib[i : i + 1024], sr) for i in range(0, 8192, 1024)])
+        cap_gain = float(np.sqrt(np.mean(out_cap[4096:] ** 2)) / np.sqrt(np.mean(loud_sib[4096:] ** 2)))
+        self.assertGreaterEqual(cap_gain, 0.45)
+        self.assertLessEqual(cap_gain, 0.60)
+
+        # 5. Block-size invariance (sub-block-aligned 960 chunks vs single-shot, and 1024 tail sub-block)
+        burst = (0.35 * np.sin(2.0 * math.pi * 6500.0 * t8k)).astype(np.float32)
+        de_single = SimpleEffect("deesser", "output")
+        de_single.set_parameters({"mode": "bell", "cutoff": 5000.0, "threshold": -25.0, "ratio": 6.0})
+        out_single = de_single.process_numpy(burst, sr)
+
+        de_chunked_960 = SimpleEffect("deesser", "output")
+        de_chunked_960.set_parameters({"mode": "bell", "cutoff": 5000.0, "threshold": -25.0, "ratio": 6.0})
+        out_chunked_960 = np.concatenate(
+            [de_chunked_960.process_numpy(burst[i : i + 960], sr) for i in range(0, 8192, 960)]
+        )
+        self.assertLess(float(np.max(np.abs(out_chunked_960 - out_single))), 1e-5)
+
+        de_chunked = SimpleEffect("deesser", "output")
+        de_chunked.set_parameters({"mode": "bell", "cutoff": 5000.0, "threshold": -25.0, "ratio": 6.0})
+        out_chunked = np.concatenate([de_chunked.process_numpy(burst[i : i + 1024], sr) for i in range(0, 8192, 1024)])
+        self.assertLess(float(np.max(np.abs(out_chunked - out_single))), 2e-3)
+
+    def test_harmonic_exciter_v2(self):
+        from voice_changer.audio_effects.providers.simple.SimpleEffect import SimpleEffect
+
+        sr = 48000
+        t = np.arange(sr, dtype=np.float64) / sr
+        freqs = np.fft.rfftfreq(sr // 2, d=1.0 / sr)
+        win = np.hanning(sr // 2)
+
+        def spec(y):
+            return np.abs(np.fft.rfft(np.asarray(y[sr // 2 :], dtype=np.float64) * win))
+
+        def db_at(Y, f):
+            return 20.0 * np.log10(Y[int(np.argmin(np.abs(freqs - f)))] + 1e-12)
+
+        def make(params=None):
+            e = SimpleEffect("exciter", "output")
+            e.set_parameters(params or {})
+            return e
+
+        # 1. Fundamental linear gain leakage < 0.1 dB (4 kHz, A=0.05, default params)
+        x_4k = (0.05 * np.sin(2.0 * math.pi * 4000.0 * t)).astype(np.float32)
+        out_4k = make().process_numpy(x_4k, sr)
+        S_in = spec(x_4k)
+        S_out = spec(out_4k)
+        self.assertLess(abs(db_at(S_out, 4000.0) - db_at(S_in, 4000.0)), 0.1)
+
+        # 3. Default params H2 and H3 in [-45, -25] dB relative to fundamental
+        h2_def = db_at(S_out, 8000.0) - db_at(S_out, 4000.0)
+        h3_def = db_at(S_out, 12000.0) - db_at(S_out, 4000.0)
+        self.assertGreaterEqual(h2_def, -45.0)
+        self.assertLessEqual(h2_def, -25.0)
+        self.assertGreaterEqual(h3_def, -45.0)
+        self.assertLessEqual(h3_def, -25.0)
+
+        # 2. Level independence across A in {0.01, 0.1, 0.3}: H2 and H3 spread < 1.0 dB
+        h2_vals, h3_vals = [], []
+        for amp in (0.01, 0.1, 0.3):
+            sig = (amp * np.sin(2.0 * math.pi * 4000.0 * t)).astype(np.float32)
+            Y = spec(make().process_numpy(sig, sr))
+            fund = db_at(Y, 4000.0)
+            h2_vals.append(db_at(Y, 8000.0) - fund)
+            h3_vals.append(db_at(Y, 12000.0) - fund)
+        self.assertLess(max(h2_vals) - min(h2_vals), 1.0)
+        self.assertLess(max(h3_vals) - min(h3_vals), 1.0)
+
+        # 4. Low-frequency pass-through (300 Hz, A=0.3): RMS ratio in [0.99, 1.01]
+        x_300 = (0.3 * np.sin(2.0 * math.pi * 300.0 * t)).astype(np.float32)
+        out_300 = make().process_numpy(x_300, sr)
+        rms_in = float(np.sqrt(np.mean(x_300[sr // 2 :].astype(np.float64) ** 2)))
+        rms_out = float(np.sqrt(np.mean(out_300[sr // 2 :].astype(np.float64) ** 2)))
+        rms_ratio = rms_out / rms_in
+        self.assertGreaterEqual(rms_ratio, 0.99)
+        self.assertLessEqual(rms_ratio, 1.01)
+
+        # 5. Streaming chunk consistency (480-sample chunks vs full-length)
+        noise = (np.random.RandomState(0).randn(sr) * 0.1).astype(np.float32)
+        out_full = make().process_numpy(noise, sr)
+        e_chunk = make()
+        out_chunked = np.concatenate([e_chunk.process_numpy(noise[i : i + 480], sr) for i in range(0, sr, 480)])
+        self.assertLess(float(np.max(np.abs(out_full - out_chunked))), 1e-5)
+
+        # 6. Aliasing suppression (7 kHz, A=0.3, drive=5.0, mix=1.0)
+        x_7k = (0.3 * np.sin(2.0 * math.pi * 7000.0 * t)).astype(np.float32)
+        out_7k = make({"drive": 5.0, "mix": 1.0}).process_numpy(x_7k, sr)
+        Y_7k = spec(out_7k)
+        fund_7k = db_at(Y_7k, 7000.0)
+        self.assertLessEqual(db_at(Y_7k, 6000.0) - fund_7k, -55.0)
+        self.assertLessEqual(db_at(Y_7k, 1000.0) - fund_7k, -65.0)
+
+        # 7. Tiny signal numerical stability
+        tiny = (np.random.RandomState(1).randn(4800) * 1e-5).astype(np.float32)
+        out_tiny = make().process_numpy(tiny, sr)
+        self.assertTrue(np.all(np.isfinite(out_tiny)))
+
     def test_lookahead_size_buffer_alignment_and_offline(self):
         settings = VoiceChangerSettings()
         settings.inputSampleRate = 48000
