@@ -461,8 +461,8 @@ export const DefaultServerSetting: ServerInfo = {
 
     indexRatio: 0,
     indexTopK: 8,
-    indexGateStrength: 0.35,
-    indexSmooth: 0.15,
+    indexGateStrength: 0.85,
+    indexSmooth: 0.45,
     indexSearchDevice: "auto",
     protect: 0.5,
     modelSamplingRate: 48000,

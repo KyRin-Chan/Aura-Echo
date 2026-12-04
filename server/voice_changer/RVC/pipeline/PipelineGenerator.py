@@ -28,6 +28,7 @@ def createPipeline(
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
     audio_effects_manager: Optional[AudioEffectsManager] = None,
     total_steps: int = _TOTAL_STEPS,
+    index_search_device: str = "auto",
 ):
     def _report(step: int, label: str):
         if progress_callback:
@@ -62,7 +63,7 @@ def createPipeline(
                 "pitchExtractor",
                 "Pitch extractor loaded",
             ),
-            executor.submit(_loadIndex, index_path): (
+            executor.submit(_loadIndex, index_path, index_search_device): (
                 "index",
                 "FAISS index loaded",
             ),
@@ -91,12 +92,13 @@ def createPipeline(
         modelSlot.samplingRate,
         modelSlot.embChannels,
         audio_effects_manager=audio_effects_manager,
+        index_search_device=index_search_device,
     )
 
     return pipeline
 
 
-def _loadIndex(indexPath: str) -> tuple[faiss.Index | None, torch.Tensor | None]:
+def _loadIndex(indexPath: str, index_search_device: str = "auto") -> tuple[faiss.Index | None, torch.Tensor | None]:
     dev = DeviceManager.get_instance().device
     # Indexのロード
     logger.info("Loading index...")
@@ -116,8 +118,9 @@ def _loadIndex(indexPath: str) -> tuple[faiss.Index | None, torch.Tensor | None]
             return (None, None)
         # BUG: faiss-gpu does not support reconstruct on GPU indices
         # https://github.com/facebookresearch/faiss/issues/2181
-        index_reconstruct = index.reconstruct_n(0, index.ntotal).to(dev)
-        if sys.platform == 'linux' and '+cu' in torch.__version__ and dev.type == 'cuda':
+        index_reconstruct = index.reconstruct_n(0, index.ntotal)
+        mode = str(index_search_device).strip().lower()
+        if mode != "cpu" and sys.platform == 'linux' and '+cu' in torch.__version__ and dev.type == 'cuda':
             index: faiss.GpuIndexIVFFlat = faiss.index_cpu_to_gpus_list(index, gpus=[dev.index])
     except Exception as e: # NOQA
         logger.error("Load index failed. Index will not be used.")

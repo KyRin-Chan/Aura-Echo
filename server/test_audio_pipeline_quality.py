@@ -3429,15 +3429,18 @@ class TestAudioPipelineQuality(unittest.TestCase):
         pipe._gpu_index_norms = torch.sum(pipe.index_reconstruct ** 2, dim=1)
 
         in_domain = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float32)
+        threshold_outlier = torch.tensor([[0.4, -math.sqrt(0.84), 0.0]], dtype=torch.float32)  # rel_dist == 1.2
         far_outlier = torch.tensor([[0.0, 0.0, 1.0]], dtype=torch.float32)
         _, gate_in = pipe._search_index_with_gate(in_domain, top_k=1)
         _, gate_out_default = pipe._search_index_with_gate(far_outlier, top_k=1)
         _, gate_in_full = pipe._search_index_with_gate(in_domain, top_k=1, gate_strength=1.0)
+        _, gate_thresh_full = pipe._search_index_with_gate(threshold_outlier, top_k=1, gate_strength=1.0)
         _, gate_out_full = pipe._search_index_with_gate(far_outlier, top_k=1, gate_strength=1.0)
         _, gate_out_off = pipe._search_index_with_gate(far_outlier, top_k=1, gate_strength=0.0)
         self.assertAlmostEqual(float(gate_in.item()), 1.0, places=4)
-        self.assertAlmostEqual(float(gate_out_default.item()), 0.65, places=4)
+        self.assertAlmostEqual(float(gate_out_default.item()), 0.15, places=4)
         self.assertAlmostEqual(float(gate_in_full.item()), 1.0, places=4)
+        self.assertAlmostEqual(float(gate_thresh_full.item()), 0.0, places=4)
         self.assertAlmostEqual(float(gate_out_full.item()), 0.0, places=4)
         self.assertAlmostEqual(float(gate_out_off.item()), 1.0, places=4)
 
@@ -3482,6 +3485,209 @@ class TestAudioPipelineQuality(unittest.TestCase):
         out_cpu, _ = pipe._search_index_with_gate(q, top_k=1, search_device="cpu")
         self.assertEqual(mock_index.search.call_count, 1)
         self.assertTrue(torch.allclose(out_cpu, pipe.index_reconstruct[0]))
+
+    def test_index_search_device_cpu_releases_vram_and_restores_fp32_gpu(self):
+        # 1. Default settings reflect tightened gate & smoothing
+        settings = VoiceChangerSettings()
+        self.assertAlmostEqual(settings.indexGateStrength, 0.85, places=4)
+        self.assertAlmostEqual(settings.indexSmooth, 0.45, places=4)
+
+        # 2. Switching to CPU offloads GPU tensors, clears cached norms, and empties CUDA cache
+        cpu_bank = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=torch.float32)
+        fake_gpu_bank = MagicMock()
+        fake_gpu_bank.device = torch.device("cuda", 0)
+        fake_gpu_bank.detach.return_value.to.return_value.contiguous.return_value = cpu_bank
+
+        pipe = Pipeline.__new__(Pipeline)
+        pipe.device = torch.device("cuda", 0)
+        pipe.use_index = True
+        pipe.use_gpu_index = False
+        pipe.use_torch_gpu_index = True
+        pipe.index_reconstruct = fake_gpu_bank
+        pipe._gpu_index_norms = MagicMock()
+        pipe._gpu_index_norms_match = MagicMock()
+        pipe._index_search_device = "auto"
+
+        with (
+            patch("voice_changer.RVC.pipeline.Pipeline.torch.cuda.is_available", return_value=True),
+            patch("voice_changer.RVC.pipeline.Pipeline.torch.cuda.empty_cache") as mock_empty_cache,
+        ):
+            pipe.set_index_search_device("cpu")
+
+        fake_gpu_bank.detach.return_value.to.assert_called_once_with(device="cpu", dtype=torch.float32)
+        self.assertIs(pipe.index_reconstruct, cpu_bank)
+        self.assertIsNone(pipe._gpu_index_norms)
+        self.assertIsNone(pipe._gpu_index_norms_match)
+        self.assertFalse(pipe.use_torch_gpu_index)
+        self.assertEqual(pipe._index_search_device, "cpu")
+        mock_empty_cache.assert_called_once_with()
+
+        # 3. CPU fallback works cleanly when index_reconstruct resides on CPU
+        pipe.device = torch.device("cpu")
+        mock_index = MagicMock()
+        mock_index.ntotal = 2
+        mock_index.search.return_value = (
+            torch.tensor([[0.01, 2.0]], dtype=torch.float32),
+            torch.tensor([[0, 1]], dtype=torch.int64),
+        )
+        pipe.index = mock_index
+        out_cpu_k2, _ = pipe._search_index_with_gate(
+            torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float32),
+            top_k=2,
+            search_device="cpu",
+        )
+        self.assertEqual(out_cpu_k2.device, pipe.device)
+        self.assertGreater(float(out_cpu_k2[0, 0]), 0.95)
+
+        # 4. RVCr2.update_settings delegates indexSearchDevice changes to pipeline.set_index_search_device
+        slot = RVCModelSlot(samplingRate=48000, f0=True)
+        rvc = RVCr2(slot, settings)
+        rvc.pipeline = MagicMock()
+        rvc.update_settings("indexSearchDevice", "cpu", "auto")
+        rvc.pipeline.set_index_search_device.assert_called_once_with("cpu")
+
+        # 5. If CUDA is available on this machine, verify real FP32 GPU promotion & CPU offload
+        if torch.cuda.is_available():
+            real_pipe = Pipeline.__new__(Pipeline)
+            real_pipe.device = torch.device("cuda", 0)
+            real_pipe.use_index = True
+            real_pipe.use_gpu_index = False
+            real_pipe.use_torch_gpu_index = False
+            real_pipe.index_reconstruct = cpu_bank.clone()
+            real_pipe._gpu_index_norms = None
+            real_pipe._gpu_index_norms_match = None
+            real_pipe._index_search_device = "cpu"
+
+            real_pipe.set_index_search_device("gpu")
+            self.assertTrue(real_pipe.use_torch_gpu_index)
+            self.assertEqual(real_pipe.index_reconstruct.device.type, "cuda")
+            self.assertEqual(real_pipe.index_reconstruct.dtype, torch.float32)
+            self.assertIsNotNone(real_pipe._gpu_index_norms_match)
+            self.assertEqual(real_pipe._gpu_index_norms_match.dtype, torch.float32)
+
+            real_pipe.set_index_search_device("cpu")
+            self.assertFalse(real_pipe.use_torch_gpu_index)
+            self.assertEqual(real_pipe.index_reconstruct.device.type, "cpu")
+            self.assertIsNone(real_pipe._gpu_index_norms)
+            self.assertIsNone(real_pipe._gpu_index_norms_match)
+
+    def test_index_softmax_weights_linear_upscale_and_cross_chunk_cache(self):
+        # 1. Softmax weights: sum to 1, monotonic in distance, continuous across Top-1/Top-2 flip
+        scores_a = torch.tensor([[1.000, 1.002, 1.50, 2.00]], dtype=torch.float32)
+        scores_b = torch.tensor([[1.002, 1.000, 1.50, 2.00]], dtype=torch.float32)
+        w_a = Pipeline._compute_index_weights(scores_a)
+        w_b = Pipeline._compute_index_weights(scores_b)
+        self.assertAlmostEqual(float(w_a.sum().item()), 1.0, places=5)
+        self.assertGreater(float(w_a[0, 0]), float(w_a[0, 1]))
+        self.assertGreater(float(w_a[0, 1]), float(w_a[0, 2]))
+        self.assertGreater(float(w_a[0, 2]), float(w_a[0, 3]))
+        # Neighbor swap with tiny perturbation causes only tiny weight change (no hard jump)
+        vecs = torch.tensor(
+            [[1.0, 0.0], [0.0, 1.0], [0.5, 0.5], [-0.5, -0.5]], dtype=torch.float32
+        )
+        blend_a = torch.matmul(w_a, vecs)
+        blend_b = torch.matmul(w_b, vecs)
+        self.assertLess(float(torch.max(torch.abs(blend_a - blend_b)).item()), 0.01)
+
+        # 2. Linear delta upsampling: smooth monotonic ramp (no 20ms staircase) and preserved mean
+        ramp = torch.tensor([[[0.0], [2.0], [4.0], [6.0]]], dtype=torch.float32)
+        up = Pipeline._upscale_linear(ramp)
+        self.assertEqual(up.shape, (1, 8, 1))
+        diffs = up[0, 1:, 0] - up[0, :-1, 0]
+        self.assertTrue(bool(torch.all(diffs[1:-1] > 0.0)))  # interior steps strictly increasing
+        self.assertAlmostEqual(float(up.mean().item()), float(ramp.mean().item()), places=5)
+
+        # 3. Cross-chunk delta cache blends overlapping frames smoothly and resets cleanly
+        captured_feats = []
+
+        class DummyEmbedder:
+            def extract_features(self, feats, embOutputLayer=9, useFinalProj=True):
+                t_50 = feats.shape[1] // 320
+                return torch.zeros((1, t_50, 4), dtype=torch.float32, device=feats.device)
+
+        class DummyPitchExtractor:
+            def extract(self, audio, sr, window):
+                return torch.full((audio.shape[0] // window + 1,), 150.0, dtype=torch.float32, device=audio.device)
+
+        class DummyInferencer:
+            is_refinegan = False
+
+            def infer(self, feats, p_len, pitch, pitchf, sid, skip_head, return_length, formant_length):
+                captured_feats.append(feats.detach().clone())
+                return torch.zeros(max(1, int(return_length)) * 400, dtype=torch.float32, device=feats.device)
+
+        mock_index = MagicMock()
+        mock_index.ntotal = 1
+        pipe = Pipeline(
+            embedder=DummyEmbedder(),
+            inferencer=DummyInferencer(),
+            pitchExtractor=DummyPitchExtractor(),
+            index=mock_index,
+            index_reconstruct=torch.ones((1, 4), dtype=torch.float32),
+            use_f0=False,
+            model_sr=40000,
+            embChannels=4,
+            index_search_device="cpu",
+        )
+        try:
+            # Force CPU deterministic _search_index_with_gate returning constant delta = 2.0 on chunk 1, 0.0 on chunk 2
+            with patch.object(
+                pipe,
+                "_search_index_with_gate",
+                side_effect=[
+                    (torch.full((12, 4), 2.0, dtype=torch.float32), torch.ones((12, 1), dtype=torch.float32)),
+                    (torch.full((12, 4), 0.0, dtype=torch.float32), torch.ones((12, 1), dtype=torch.float32)),
+                ],
+            ):
+                audio = torch.zeros(11 * 320, dtype=torch.float32)
+                pipe.exec(
+                    sid=0,
+                    audio=audio,
+                    pitch=None,
+                    pitchf=None,
+                    f0_up_key=0.0,
+                    index_rate=1.0,
+                    audio_feats_len=24,
+                    silence_front=0,
+                    embOutputLayer=9,
+                    useFinalProj=True,
+                    skip_head=0,
+                    return_length=12,
+                    protect=0.5,
+                    pitch_hop_frames=8,
+                    index_smooth=0.0,
+                )
+                self.assertIsNotNone(pipe._prev_index_delta_up)
+                self.assertEqual(pipe._prev_index_delta_up.shape, (1, 24, 4))
+
+                pipe.exec(
+                    sid=0,
+                    audio=audio,
+                    pitch=None,
+                    pitchf=None,
+                    f0_up_key=0.0,
+                    index_rate=1.0,
+                    audio_feats_len=24,
+                    silence_front=0,
+                    embOutputLayer=9,
+                    useFinalProj=True,
+                    skip_head=0,
+                    return_length=12,
+                    protect=0.5,
+                    pitch_hop_frames=8,
+                    index_smooth=0.0,
+                )
+
+            # Overlap is 24 - 8 = 16 frames: chunk 2 should retain decaying fraction [0.65 -> 0.25] * 2.0
+            chunk2_overlap = captured_feats[1][0, :16, 0]
+            self.assertAlmostEqual(float(chunk2_overlap[0].item()), 1.30, places=4)
+            self.assertAlmostEqual(float(chunk2_overlap[-1].item()), 0.50, places=4)
+            self.assertAlmostEqual(float(captured_feats[1][0, 16, 0].item()), 0.0, places=4)
+
+            pipe.reset_index_cache()
+            self.assertIsNone(pipe._prev_index_delta_up)
+        finally:
+            pipe._executor.shutdown(wait=True)
 
     def test_realtime_gc_scheduler_idle_and_safety_cap(self):
         import gc
