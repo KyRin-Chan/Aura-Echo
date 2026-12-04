@@ -286,236 +286,266 @@ function SettingsView(): JSX.Element {
   ];
 
   return (
-    <div className="space-y-4 py-2 bg-surface-container-low p-4 rounded-md border border-outline-variant max-h-[500px] overflow-y-auto pr-1.5">
+    <div className="space-y-6 max-h-[500px] overflow-y-auto pr-1.5">
       <div>
-        <MD3Select
-          id="language"
-          label={t('languageLabel')}
-          value={localLang}
-          onChange={(e) => handleLangChange(e.target.value as LangType)}
-          options={languageOptions}
-        />
-      </div>
-
-      <div>
-        <MD3Select
-          id="protocol"
-          label={t('websocketProtocolLabel')}
-          value={appState.setting.workletNodeSetting.protocol}
-          onChange={(e) =>
-            appState.setWorkletNodeSetting({
-              ...appState.setting.workletNodeSetting,
-              protocol: e.target.value as Protocol
-            })
-          }
-          options={protocolOptions}
-        />
-      </div>
-
-      <div>
-        <label htmlFor="crossfade" className={CSS_CLASSES.label}>
-          {t('crossfadeOverlapLabel')}
-        </label>
-        <MD3Slider
-          id="crossfade"
-          min={0.02}
-          max={0.2}
-          step={0.01}
-          value={localCrossFadeOverlapSize}
-          onImmediateChange={setLocalCrossFadeOverlapSize}
-          onChange={async (val) => {
-            await handleCrossFadeOverlapSizeChange(val);
-          }}
-          flushOnUnmount={true}
-          showValue={true}
-          valueFormatter={(val) => `${val.toFixed(2)} s`}
-        />
-      </div>
-
-      <div>
-        <label htmlFor="lookaheadSize" className={CSS_CLASSES.label}>
-          {t('lookaheadBufferLabel')}
-        </label>
-        <MD3Slider
-          id="lookaheadSize"
-          min={0}
-          max={0.04}
-          step={0.01}
-          value={localLookaheadSize}
-          onImmediateChange={setLocalLookaheadSize}
-          onChange={async (val) => {
-            await handleLookaheadSizeChange(val);
-          }}
-          disabled={uiState.isConverting}
-          flushOnUnmount={true}
-          showValue={true}
-          valueFormatter={(val) => `${Math.round(val * 1000)} ms`}
-        />
-      </div>
-
-      <div>
-        <label htmlFor="rmsMixRate" className={CSS_CLASSES.label}>
-          {t('rmsMixRateLabel')}
-        </label>
-        <MD3Slider
-          id="rmsMixRate"
-          min={0}
-          max={1}
-          step={0.05}
-          value={localRmsMixRate}
-          onImmediateChange={setLocalRmsMixRate}
-          onChange={async (val) => {
-            await handleRmsMixRateChange(val);
-          }}
-          flushOnUnmount={true}
-          showValue={true}
-          valueFormatter={(val) => `${Math.round(val * 100)}%`}
-        />
-      </div>
-
-      <div className="space-y-3.5 pt-1.5 pb-2">
-        <MD3Switch
-          checked={appState.serverSetting.serverSetting.silenceFront === 1}
-          onChange={handleSilenceFrontChange}
-          label={t('silenceFrontLabel')}
-        />
-
-        <MD3Switch
-          checked={appState.serverSetting.serverSetting.forceFp32 === 1}
-          onChange={handleForceFp32Change}
-          label={t('forceFp32Label')}
-        />
-
-        <MD3Switch
-          checked={appState.serverSetting.serverSetting.disableJit === 1}
-          onChange={handleDisableJitChange}
-          label={t('disableJitLabel')}
-        />
-
-        <MD3Switch
-          checked={appState.serverSetting.serverSetting.useONNX === 1}
-          onChange={handleUseONNXChange}
-          label={t('convertToOnnxLabel')}
-        />
-
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between gap-2">
-            <MD3Switch
-              checked={appState.serverSetting.serverSetting.useTensorRT === 1}
-              onChange={handleUseTensorRTChange}
-              disabled={!trtStatus?.installed || isTrtActive || !!trtStatus?.pendingDelete}
-              label={t('useTensorRtLabel')}
+        <h3 className="text-sm font-bold uppercase tracking-wider text-primary mb-3 pl-1">
+          {t('settingsGroupGeneral')}
+        </h3>
+        <div className="bg-surface-container-low p-4 rounded-lg border border-outline-variant grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <MD3Select
+              id="language"
+              label={t('languageLabel')}
+              value={localLang}
+              onChange={(e) => handleLangChange(e.target.value as LangType)}
+              options={languageOptions}
             />
-            {trtStatus?.pendingDelete ? (
-              <span className="inline-flex items-center px-2.5 py-0.5 text-[10px] font-semibold bg-error/10 text-error rounded-full shrink-0">
-                {t('tensorRtPendingDeleteLabel')}
-              </span>
-            ) : trtStatus && !trtStatus.supported ? (
-              <span className="inline-flex items-center px-2.5 py-0.5 text-[10px] font-semibold bg-surface-container-highest text-on-surface-variant rounded-full shrink-0">
-                {t('tensorRtUnsupportedLabel')}
-              </span>
-            ) : null}
           </div>
 
-          {trtStatus && !trtStatus.installed && trtStatus.supported && !trtStatus.pendingDelete && (
-            <p className="pl-1 text-[11px] text-on-surface-variant/75 leading-snug">{t('tensorRtGoToDownloaderHint')}</p>
-          )}
+          <div>
+            <MD3Select
+              id="protocol"
+              label={t('websocketProtocolLabel')}
+              value={appState.setting.workletNodeSetting.protocol}
+              onChange={(e) =>
+                appState.setWorkletNodeSetting({
+                  ...appState.setting.workletNodeSetting,
+                  protocol: e.target.value as Protocol
+                })
+              }
+              options={protocolOptions}
+            />
+          </div>
         </div>
-
-        <MD3Switch
-          checked={appState.setting.voiceChangerClientSetting.agcEnabled ?? false}
-          onChange={handleAGCChange}
-          label={t('agcLabel')}
-        />
-
-        <MD3Switch
-          checked={appState.serverSetting.serverSetting.passThroughEffects ?? false}
-          onChange={handlePassThroughEffectsChange}
-          label={t('passthroughEffectsLabel')}
-        />
       </div>
 
       <div>
-        <label htmlFor="protect" className={CSS_CLASSES.label}>
-          {t('protectLabel')}
-        </label>
-        <MD3Slider
-          id="protect"
-          min={0}
-          max={0.5}
-          step={0.01}
-          value={localProtect}
-          onImmediateChange={setLocalProtect}
-          onChange={async (val) => {
-            await handleProtectChange(val);
-          }}
-          flushOnUnmount={true}
-          showValue={true}
-          valueFormatter={(val) => val.toFixed(2)}
-        />
+        <h3 className="text-sm font-bold uppercase tracking-wider text-primary mb-3 pl-1">
+          {t('settingsGroupAudioStream')}
+        </h3>
+        <div className="bg-surface-container-low p-4 rounded-lg border border-outline-variant space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label htmlFor="crossfade" className={CSS_CLASSES.label}>
+                {t('crossfadeOverlapLabel')}
+              </label>
+              <MD3Slider
+                id="crossfade"
+                min={0.02}
+                max={0.2}
+                step={0.01}
+                value={localCrossFadeOverlapSize}
+                onImmediateChange={setLocalCrossFadeOverlapSize}
+                onChange={async (val) => {
+                  await handleCrossFadeOverlapSizeChange(val);
+                }}
+                flushOnUnmount={true}
+                showValue={true}
+                valueFormatter={(val) => `${val.toFixed(2)} s`}
+              />
+            </div>
+
+            <div>
+              <label htmlFor="lookaheadSize" className={CSS_CLASSES.label}>
+                {t('lookaheadBufferLabel')}
+              </label>
+              <MD3Slider
+                id="lookaheadSize"
+                min={0}
+                max={0.04}
+                step={0.01}
+                value={localLookaheadSize}
+                onImmediateChange={setLocalLookaheadSize}
+                onChange={async (val) => {
+                  await handleLookaheadSizeChange(val);
+                }}
+                disabled={uiState.isConverting}
+                flushOnUnmount={true}
+                showValue={true}
+                valueFormatter={(val) => `${Math.round(val * 1000)} ms`}
+              />
+            </div>
+          </div>
+
+          <div className="space-y-3 pt-3 border-t border-outline-variant/40">
+            <MD3Switch
+              checked={appState.serverSetting.serverSetting.silenceFront === 1}
+              onChange={handleSilenceFrontChange}
+              label={t('silenceFrontLabel')}
+            />
+
+            <MD3Switch
+              checked={appState.setting.voiceChangerClientSetting.agcEnabled ?? false}
+              onChange={handleAGCChange}
+              label={t('agcLabel')}
+            />
+
+            <MD3Switch
+              checked={appState.serverSetting.serverSetting.passThroughEffects ?? false}
+              onChange={handlePassThroughEffectsChange}
+              label={t('passthroughEffectsLabel')}
+            />
+          </div>
+        </div>
       </div>
 
       <div>
-        <label htmlFor="indexTopK" className={CSS_CLASSES.label}>
-          {t('indexTopKLabel')}
-        </label>
-        <MD3Slider
-          id="indexTopK"
-          min={1}
-          max={16}
-          step={1}
-          value={localIndexTopK}
-          onImmediateChange={setLocalIndexTopK}
-          onChange={async (val) => {
-            await handleIndexTopKChange(val);
-          }}
-          flushOnUnmount={true}
-          showValue={true}
-          valueFormatter={(val) => `${Math.round(val)}`}
-        />
+        <h3 className="text-sm font-bold uppercase tracking-wider text-primary mb-3 pl-1">
+          {t('settingsGroupVoiceQuality')}
+        </h3>
+        <div className="bg-surface-container-low p-4 rounded-lg border border-outline-variant grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label htmlFor="rmsMixRate" className={CSS_CLASSES.label}>
+              {t('rmsMixRateLabel')}
+            </label>
+            <MD3Slider
+              id="rmsMixRate"
+              min={0}
+              max={1}
+              step={0.05}
+              value={localRmsMixRate}
+              onImmediateChange={setLocalRmsMixRate}
+              onChange={async (val) => {
+                await handleRmsMixRateChange(val);
+              }}
+              flushOnUnmount={true}
+              showValue={true}
+              valueFormatter={(val) => `${Math.round(val * 100)}%`}
+            />
+          </div>
+
+          <div>
+            <label htmlFor="protect" className={CSS_CLASSES.label}>
+              {t('protectLabel')}
+            </label>
+            <MD3Slider
+              id="protect"
+              min={0}
+              max={0.5}
+              step={0.01}
+              value={localProtect}
+              onImmediateChange={setLocalProtect}
+              onChange={async (val) => {
+                await handleProtectChange(val);
+              }}
+              flushOnUnmount={true}
+              showValue={true}
+              valueFormatter={(val) => val.toFixed(2)}
+            />
+          </div>
+
+          <div>
+            <label htmlFor="indexTopK" className={CSS_CLASSES.label}>
+              {t('indexTopKLabel')}
+            </label>
+            <MD3Slider
+              id="indexTopK"
+              min={1}
+              max={16}
+              step={1}
+              value={localIndexTopK}
+              onImmediateChange={setLocalIndexTopK}
+              onChange={async (val) => {
+                await handleIndexTopKChange(val);
+              }}
+              flushOnUnmount={true}
+              showValue={true}
+              valueFormatter={(val) => `${Math.round(val)}`}
+            />
+          </div>
+
+          <div>
+            <label htmlFor="indexGateStrength" className={CSS_CLASSES.label}>
+              {t('indexGateStrengthLabel')}
+            </label>
+            <MD3Slider
+              id="indexGateStrength"
+              min={0}
+              max={1}
+              step={0.05}
+              value={localIndexGateStrength}
+              onImmediateChange={setLocalIndexGateStrength}
+              onChange={async (val) => {
+                await handleIndexGateStrengthChange(val);
+              }}
+              flushOnUnmount={true}
+              showValue={true}
+              valueFormatter={(val) => `${Math.round(val * 100)}%`}
+            />
+          </div>
+
+          <div>
+            <label htmlFor="indexSmooth" className={CSS_CLASSES.label}>
+              {t('indexSmoothLabel')}
+            </label>
+            <MD3Slider
+              id="indexSmooth"
+              min={0}
+              max={1}
+              step={0.05}
+              value={localIndexSmooth}
+              onImmediateChange={setLocalIndexSmooth}
+              onChange={async (val) => {
+                await handleIndexSmoothChange(val);
+              }}
+              flushOnUnmount={true}
+              showValue={true}
+              valueFormatter={(val) => `${Math.round(val * 100)}%`}
+            />
+          </div>
+        </div>
       </div>
 
       <div>
-        <label htmlFor="indexGateStrength" className={CSS_CLASSES.label}>
-          {t('indexGateStrengthLabel')}
-        </label>
-        <MD3Slider
-          id="indexGateStrength"
-          min={0}
-          max={1}
-          step={0.05}
-          value={localIndexGateStrength}
-          onImmediateChange={setLocalIndexGateStrength}
-          onChange={async (val) => {
-            await handleIndexGateStrengthChange(val);
-          }}
-          flushOnUnmount={true}
-          showValue={true}
-          valueFormatter={(val) => `${Math.round(val * 100)}%`}
-        />
+        <h3 className="text-sm font-bold uppercase tracking-wider text-primary mb-3 pl-1">
+          {t('settingsGroupInference')}
+        </h3>
+        <div className="bg-surface-container-low p-4 rounded-lg border border-outline-variant space-y-3.5">
+          <MD3Switch
+            checked={appState.serverSetting.serverSetting.forceFp32 === 1}
+            onChange={handleForceFp32Change}
+            label={t('forceFp32Label')}
+          />
+
+          <MD3Switch
+            checked={appState.serverSetting.serverSetting.disableJit === 1}
+            onChange={handleDisableJitChange}
+            label={t('disableJitLabel')}
+          />
+
+          <MD3Switch
+            checked={appState.serverSetting.serverSetting.useONNX === 1}
+            onChange={handleUseONNXChange}
+            label={t('convertToOnnxLabel')}
+          />
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <MD3Switch
+                checked={appState.serverSetting.serverSetting.useTensorRT === 1}
+                onChange={handleUseTensorRTChange}
+                disabled={!trtStatus?.installed || isTrtActive || !!trtStatus?.pendingDelete}
+                label={t('useTensorRtLabel')}
+              />
+              {trtStatus?.pendingDelete ? (
+                <span className="inline-flex items-center px-2.5 py-0.5 text-[10px] font-semibold bg-error/10 text-error rounded-full shrink-0">
+                  {t('tensorRtPendingDeleteLabel')}
+                </span>
+              ) : trtStatus && !trtStatus.supported ? (
+                <span className="inline-flex items-center px-2.5 py-0.5 text-[10px] font-semibold bg-surface-container-highest text-on-surface-variant rounded-full shrink-0">
+                  {t('tensorRtUnsupportedLabel')}
+                </span>
+              ) : null}
+            </div>
+
+            {trtStatus && !trtStatus.installed && trtStatus.supported && !trtStatus.pendingDelete && (
+              <p className="pl-1 text-[11px] text-on-surface-variant/75 leading-snug">{t('tensorRtGoToDownloaderHint')}</p>
+            )}
+          </div>
+        </div>
       </div>
 
-      <div>
-        <label htmlFor="indexSmooth" className={CSS_CLASSES.label}>
-          {t('indexSmoothLabel')}
-        </label>
-        <MD3Slider
-          id="indexSmooth"
-          min={0}
-          max={1}
-          step={0.05}
-          value={localIndexSmooth}
-          onImmediateChange={setLocalIndexSmooth}
-          onChange={async (val) => {
-            await handleIndexSmoothChange(val);
-          }}
-          flushOnUnmount={true}
-          showValue={true}
-          valueFormatter={(val) => `${Math.round(val * 100)}%`}
-        />
-      </div>
-
-      <div className="border border-error/30 p-4 rounded-xl bg-error/5 space-y-4 mt-4">
+      <div className="border border-error/30 p-4 rounded-xl bg-error/5 space-y-4">
         {/* Title */}
         <div className="flex items-center text-error text-xs font-bold uppercase tracking-wider pb-2 border-b border-error/10">
           <FontAwesomeIcon icon={faExclamationTriangle} className="mr-2 text-sm" />
