@@ -302,8 +302,6 @@ class RVCr2(VoiceChangerModel):
         if self.resampler_in is not None and hasattr(self.resampler_in, "reset"):
             self.resampler_in.reset()
         self.formant_filter.reset()
-        if self.pipeline is not None and hasattr(self.pipeline, "reset_index_cache"):
-            self.pipeline.reset_index_cache()
 
         logger.info(f'Allocated audio buffer size: {audio_buffer_size}')
         logger.info(f'Allocated convert buffer size: {convert_size_16k} (tail_frames={tail_frames})')
@@ -327,8 +325,6 @@ class RVCr2(VoiceChangerModel):
             self.pipeline.last_f0_smoothed = None
             if hasattr(self.pipeline.pitchExtractor, "reset"):
                 self.pipeline.pitchExtractor.reset()
-            if hasattr(self.pipeline, "reset_index_cache"):
-                self.pipeline.reset_index_cache()
 
     def _sync_formant_filter(self) -> None:
         active = bool(getattr(self.settings, "formantProfileActive", False))
@@ -409,8 +405,6 @@ class RVCr2(VoiceChangerModel):
             self.pipeline.last_f0_smoothed = None
             if hasattr(self.pipeline.pitchExtractor, "reset"):
                 self.pipeline.pitchExtractor.reset()
-            if hasattr(self.pipeline, "reset_index_cache"):
-                self.pipeline.reset_index_cache()
 
     def _prepare_16k_input(self, audio_in: AudioInOutFloat) -> tuple[torch.Tensor, int]:
         if isinstance(audio_in, torch.Tensor):
@@ -436,8 +430,6 @@ class RVCr2(VoiceChangerModel):
         circular_write(audio_in_16k, self.audio_buffer, scratch=self._audio_scratch)
         circular_write(audio_in_16k, self.convert_buffer, scratch=self._convert_scratch)
         self._shift_pitch_buffers_zero(pitch_hop_frames)
-        if hasattr(self.pipeline, "reset_index_cache"):
-            self.pipeline.reset_index_cache()
 
     @torch.no_grad()
     def convert_offline(
@@ -681,8 +673,6 @@ class RVCr2(VoiceChangerModel):
                 self.feed_context(context_in)
                 if hasattr(self.pipeline.pitchExtractor, "reset"):
                     self.pipeline.pitchExtractor.reset()
-                if hasattr(self.pipeline, "reset_index_cache"):
-                    self.pipeline.reset_index_cache()
                 if self._rms_gain_ema_t is not None:
                     self._rms_gain_ema_t = 0.9 * self._rms_gain_ema_t + 0.1
                 return None, vol

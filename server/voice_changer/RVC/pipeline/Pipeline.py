@@ -110,10 +110,6 @@ class Pipeline:
         self._cached_sid_val: Optional[int] = None
         self._cached_sid_tensor: Optional[torch.Tensor] = None
         self._formant_resamplers: dict[tuple[int, int], ReflectKaiserResampler] = {}
-        self._prev_index_delta_up: Optional[torch.Tensor] = None
-
-    def reset_index_cache(self) -> None:
-        self._prev_index_delta_up = None
 
     def __del__(self):
         executor = getattr(self, "_executor", None)
@@ -482,13 +478,6 @@ class Pipeline:
             ).contiguous()
 
     @staticmethod
-    def _compute_index_weights(score: torch.Tensor) -> torch.Tensor:
-        d_min = score.amin(dim=1, keepdim=True)
-        d_max = score.amax(dim=1, keepdim=True)
-        tau = (0.20 * d_min + 0.25 * (d_max - d_min)).clamp_min_(1e-4)
-        return F.softmax(-(score - d_min) / tau, dim=1)
-
-    @staticmethod
     def _compute_index_gate(
         score: torch.Tensor,
         q_norms: torch.Tensor,
@@ -565,7 +554,8 @@ class Pipeline:
                 gate = self._compute_index_gate(score, q_norms, gate_s, self.device)
                 if k_eff == 1:
                     return cand[:, 0].to(dtype=self.index_reconstruct.dtype), gate
-                weight = self._compute_index_weights(score)
+                weight = torch.square(1.0 / (score + 1e-6))
+                weight.div_(weight.sum(dim=1, keepdim=True))
                 return torch.sum(cand * weight.unsqueeze(2), dim=1), gate
 
             if ntotal <= 131072:
@@ -593,7 +583,8 @@ class Pipeline:
             gate = self._compute_index_gate(score, q_norms, gate_s, self.device)
             if k_eff == 1:
                 return self.index_reconstruct[ix.squeeze(1)], gate
-            weight = self._compute_index_weights(score)
+            weight = torch.square(1.0 / (score + 1e-6))
+            weight /= weight.sum(dim=1, keepdim=True)
             return torch.sum(self.index_reconstruct[ix].float() * weight.unsqueeze(2), dim=1), gate
 
         # CPU / Linux faiss-gpu fallback
@@ -611,7 +602,8 @@ class Pipeline:
         score = score.to(self.device).float()
         ix_gather = ix.to(reconstruct_dev)
         gate = self._compute_index_gate(score, q_norms, gate_s, self.device)
-        weight = self._compute_index_weights(score)
+        weight = torch.square(1.0 / (score + 1e-6))
+        weight /= weight.sum(dim=1, keepdim=True)
         cand = self.index_reconstruct[ix_gather].to(device=self.device, dtype=torch.float32)
         return torch.sum(cand * weight.unsqueeze(2), dim=1), gate
 
@@ -621,19 +613,6 @@ class Pipeline:
 
     def _upscale(self, feats: torch.Tensor) -> torch.Tensor:
         return torch.stack([feats, feats], dim=2).flatten(1, 2)
-
-    @staticmethod
-    def _upscale_linear(delta: torch.Tensor) -> torch.Tensor:
-        if delta.shape[1] <= 1:
-            return torch.stack([delta, delta], dim=2).flatten(1, 2)
-        orig_dtype = delta.dtype
-        up = F.interpolate(
-            delta.transpose(1, 2).float(),
-            scale_factor=2,
-            mode="linear",
-            align_corners=False,
-        ).transpose(1, 2)
-        return up.to(dtype=orig_dtype)
 
     def _get_cached_plen(self, audio_feats_len: int) -> torch.Tensor:
         if (
@@ -806,52 +785,30 @@ class Pipeline:
                         ).squeeze(0).transpose(0, 1)
                         delta_raw = side_w * d_pad[:-2] + center_w * d_pad[1:-1] + side_w * d_pad[2:]
 
-                    feats_in = self._upscale(feats_in)[:, :audio_feats_len, :]
-                    if self.use_f0:
+                    if self.use_f0 and use_protect:
+                        delta = delta_raw.unsqueeze(0)
+                        feats_in = self._upscale(feats_in)[:, :audio_feats_len, :]
                         pitch_in = pitch_in[:, -audio_feats_len:]
                         pitchf_in = pitchf_in[:, -audio_feats_len:]
-                        if use_protect and voicing_conf_in is not None:
-                            voicing_conf_in = voicing_conf_in[:, -audio_feats_len:]
+                        voicing_conf_in = voicing_conf_in[:, -audio_feats_len:]
 
-                    up_start = skip_offset * 2
-                    rem = audio_feats_len - up_start
-                    if rem > 0:
-                        delta_up = self._upscale_linear(delta_raw.unsqueeze(0))[:, :rem, :]
-                        if pitch_hop_frames is not None:
-                            hop_10ms = int(pitch_hop_frames)
-                            prev_delta = getattr(self, "_prev_index_delta_up", None)
-                            if (
-                                prev_delta is not None
-                                and prev_delta.shape == delta_up.shape
-                                and prev_delta.device == delta_up.device
-                                and prev_delta.dtype == delta_up.dtype
-                                and 0 < hop_10ms < rem
-                            ):
-                                overlap = rem - hop_10ms
-                                blend_w = torch.linspace(
-                                    0.65, 0.25, steps=overlap, device=delta_up.device, dtype=delta_up.dtype
-                                ).view(1, overlap, 1)
-                                delta_up = delta_up.clone()
-                                delta_up[:, :overlap, :] = (
-                                    blend_w * prev_delta[:, hop_10ms:, :]
-                                    + (1.0 - blend_w) * delta_up[:, :overlap, :]
-                                )
-                            self._prev_index_delta_up = delta_up.detach()
-
-                        if self.use_f0 and use_protect and voicing_conf_in is not None:
+                        up_start = skip_offset * 2
+                        rem = audio_feats_len - up_start
+                        if rem > 0:
+                            delta_up = self._upscale(delta)[:, :rem, :]
                             conf_slice = voicing_conf_in[:, up_start:audio_feats_len].clamp(0.0, 1.0)
                             pitchff = (protect + (1.0 - protect) * conf_slice).to(dtype=feats_in.dtype).unsqueeze(-1)
                             feats_in[:, up_start:audio_feats_len, :] = (
                                 feats_in[:, up_start:audio_feats_len, :]
                                 + delta_up * (index_rate * pitchff)
                             )
-                        else:
-                            feats_in[:, up_start:audio_feats_len, :] = (
-                                feats_in[:, up_start:audio_feats_len, :]
-                                + delta_up * index_rate
-                            )
+                    else:
+                        feats_in[0, skip_offset:] = feats_orig_slice + delta_raw * index_rate
+                        feats_in = self._upscale(feats_in)[:, :audio_feats_len, :]
+                        if self.use_f0:
+                            pitch_in = pitch_in[:, -audio_feats_len:]
+                            pitchf_in = pitchf_in[:, -audio_feats_len:]
                 else:
-                    self._prev_index_delta_up = None
                     feats_in = self._upscale(feats_in)[:, :audio_feats_len, :]
                     if self.use_f0:
                         pitch_in = pitch_in[:, -audio_feats_len:]
