@@ -229,29 +229,25 @@ class MultiHeadAttention(nn.Module):
         x = self.conv_o(x)
         return x
 
-    def attention(
+    def _compute_attn_probs_fp32(
         self,
         query: torch.Tensor,
         key: torch.Tensor,
-        value: torch.Tensor,
-        mask: Optional[torch.Tensor] = None,
-    ):
-        # reshape [b, d, t] -> [b, n_h, t, d_k]
-        b, d, t_s = key.size()
-        t_t = query.size(2)
-        query = query.view(b, self.n_heads, self.k_channels, t_t).transpose(2, 3)
-        key = key.view(b, self.n_heads, self.k_channels, t_s).transpose(2, 3)
-        value = value.view(b, self.n_heads, self.k_channels, t_s).transpose(2, 3)
-
-        query /= self.k_channels_sqrt
-
-        scores = torch.matmul(query, key.transpose(-2, -1))
+        mask: Optional[torch.Tensor],
+        t_s: int,
+        t_t: int,
+    ) -> torch.Tensor:
+        q_f = query.float() / self.k_channels_sqrt
+        k_f = key.float()
+        scores = torch.matmul(q_f, k_f.transpose(-2, -1))
         if self.window_size is not None:
             assert (
                 t_s == t_t
             ), "Relative attention is only available for self-attention."
-            key_relative_embeddings = self._get_relative_embeddings(self.emb_rel_k, t_s)
-            rel_logits = self._matmul_with_relative_keys(query, key_relative_embeddings)
+            key_relative_embeddings = self._get_relative_embeddings(
+                self.emb_rel_k.float(), t_s
+            )
+            rel_logits = self._matmul_with_relative_keys(q_f, key_relative_embeddings)
             scores_local = self._relative_position_to_absolute_position(rel_logits)
             scores = scores + scores_local
         if self.proximal_bias:
@@ -270,8 +266,30 @@ class MultiHeadAttention(nn.Module):
                     .tril(self.block_length)
                 )
                 scores = scores.masked_fill(block_mask == 0, -1e4)
-        p_attn = F.softmax(scores, dim=-1)  # [b, n_h, t_t, t_s]
-        p_attn = self.drop(p_attn)
+        return F.softmax(scores, dim=-1)  # [b, n_h, t_t, t_s]
+
+    def attention(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        mask: Optional[torch.Tensor] = None,
+    ):
+        # reshape [b, d, t] -> [b, n_h, t, d_k]
+        b, d, t_s = key.size()
+        t_t = query.size(2)
+        query = query.view(b, self.n_heads, self.k_channels, t_t).transpose(2, 3)
+        key = key.view(b, self.n_heads, self.k_channels, t_s).transpose(2, 3)
+        value = value.view(b, self.n_heads, self.k_channels, t_s).transpose(2, 3)
+
+        # Compute QK^T and softmax in FP32 to prevent FP16 overflow (>65504 -> Inf -> NaN)
+        if not torch.jit.is_scripting() and query.is_cuda and torch.is_autocast_enabled():
+            with torch.amp.autocast(device_type="cuda", enabled=False):
+                p_attn = self._compute_attn_probs_fp32(query, key, mask, t_s, t_t)
+        else:
+            p_attn = self._compute_attn_probs_fp32(query, key, mask, t_s, t_t)
+
+        p_attn = self.drop(p_attn).to(dtype=value.dtype)
         output = torch.matmul(p_attn, value)
         if self.window_size is not None:
             relative_weights = self._absolute_position_to_relative_position(p_attn)
