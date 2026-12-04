@@ -175,6 +175,7 @@ export const ServerSettingKey = {
     indexSearchDevice: "indexSearchDevice",
     protect: "protect",
     forceFp32: "forceFp32",
+    inferencePrecision: "inferencePrecision",
     disableJit: "disableJit",
     useTensorRT: "useTensorRT",
     modelSamplingRate: "modelSamplingRate",
@@ -220,6 +221,8 @@ export type BackgroundTrack = {
     filename: string; // server-side file reference (path or stored filename)
 };
 export type BackgroundsConfiguration = BackgroundTrack[];
+
+export type InferencePrecision = "amp_fp16" | "amp_bf16" | "fp32" | "fp16" | "bf16";
 
 export type VoiceChangerServerSetting = {
     passThrough: boolean;
@@ -276,6 +279,7 @@ export type VoiceChangerServerSetting = {
     protect: number; // RVC
     silenceFront: number; // 0:off, 1:on
     forceFp32: number; // 0:off, 1:on
+    inferencePrecision: InferencePrecision;
     disableJit: number; // 0:off, 1:on
     useTensorRT: number; // 0:off, 1:on
     modelSamplingRate: ModelSamplingRate; // 32000,40000,48000
@@ -468,6 +472,7 @@ export const DefaultServerSetting: ServerInfo = {
     modelSamplingRate: 48000,
     silenceFront: 1,
     forceFp32: 0,
+    inferencePrecision: "amp_fp16",
     disableJit: 0,
     useTensorRT: 0,
     activeModelId: "",

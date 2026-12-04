@@ -7,7 +7,7 @@ import MD3Switch from '../../../Helpers/MD3Switch';
 import MD3Checkbox from '../../../Helpers/MD3Checkbox';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { faExclamationTriangle } from '@fortawesome/free-solid-svg-icons';
-import { Protocol, useIndexedDB } from '@dannadori/voice-changer-client-js';
+import { InferencePrecision, Protocol, useIndexedDB } from '@dannadori/voice-changer-client-js';
 import { CSS_CLASSES } from '../../../../styles/constants';
 import { t, currentLang, setLang, LangType } from '../../../../locales';
 import { clearLocalFormantCache } from '../../../../utils/formantStorage';
@@ -139,14 +139,13 @@ function SettingsView(): JSX.Element {
     }
   };
 
-  // Handle force fp32 change
-  const handleForceFp32Change = async (val: boolean) => {
-    const value = val ? 1 : 0;
-    uiState.startLoading(value === 1 ? t('enablingForceFp32') : t('disablingForceFp32'));
+  // Handle inference precision change
+  const handleInferencePrecisionChange = async (val: InferencePrecision) => {
+    uiState.startLoading(t('changingInferencePrecision'));
     try {
       await appState.serverSetting.updateServerSettings({
         ...appState.serverSetting.serverSetting,
-        forceFp32: value
+        inferencePrecision: val
       });
     } finally {
       uiState.stopLoading();
@@ -296,6 +295,14 @@ function SettingsView(): JSX.Element {
     { value: 'auto', label: t('indexSearchDeviceAutoOption') },
     { value: 'gpu', label: t('indexSearchDeviceGpuOption') },
     { value: 'cpu', label: t('indexSearchDeviceCpuOption') }
+  ];
+
+  const inferencePrecisionOptions = [
+    { value: 'amp_fp16', label: t('inferencePrecisionAmpFp16Option') },
+    { value: 'amp_bf16', label: t('inferencePrecisionAmpBf16Option') },
+    { value: 'fp32', label: t('inferencePrecisionFp32Option') },
+    { value: 'fp16', label: t('inferencePrecisionFp16Option') },
+    { value: 'bf16', label: t('inferencePrecisionBf16Option') }
   ];
 
   return (
@@ -514,11 +521,19 @@ function SettingsView(): JSX.Element {
           {t('settingsGroupInference')}
         </h3>
         <div className="bg-surface-container-low p-4 rounded-lg border border-outline-variant space-y-3.5">
-          <MD3Switch
-            checked={appState.serverSetting.serverSetting.forceFp32 === 1}
-            onChange={handleForceFp32Change}
-            label={t('forceFp32Label')}
-          />
+          <div className="space-y-1.5">
+            <MD3Select
+              id="inferencePrecision"
+              label={t('inferencePrecisionLabel')}
+              value={
+                appState.serverSetting.serverSetting.inferencePrecision ??
+                (appState.serverSetting.serverSetting.forceFp32 === 1 ? 'fp32' : 'amp_fp16')
+              }
+              onChange={(e) => handleInferencePrecisionChange(e.target.value as InferencePrecision)}
+              options={inferencePrecisionOptions}
+            />
+            <p className="pl-1 text-[11px] text-on-surface-variant/75 leading-snug">{t('inferencePrecisionHint')}</p>
+          </div>
 
           <MD3Switch
             checked={appState.serverSetting.serverSetting.disableJit === 1}

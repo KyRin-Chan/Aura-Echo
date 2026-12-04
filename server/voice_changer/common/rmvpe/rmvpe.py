@@ -1,3 +1,4 @@
+import contextlib
 from time import perf_counter
 from typing import List
 import logging
@@ -353,7 +354,9 @@ class RMVPE:
         device: torch.device,
         dtype: torch.dtype | None = None,
         hpa: bool = False,
+        amp_dtype: torch.dtype | None = None,
     ):
+        self.amp_dtype = amp_dtype
         target_dtype = dtype if dtype is not None else (torch.float16 if is_half else torch.float32)
         cache_name = "hpa_rmvpe_jit_v1" if hpa else "rmvpe_jit_v1"
         cache_path = get_jit_cache_path(cache_name, model_path, device, target_dtype) if use_jit_compile else None
@@ -409,9 +412,15 @@ class RMVPE:
         pad_len = 32 * ((n_frames - 1) // 32 + 1) - n_frames
         if pad_len > 0:
             mel = F.pad(mel, (0, pad_len), mode='reflect')
-        with torch.jit.optimized_execution(self.use_jit):
+        amp_dtype = getattr(self, "amp_dtype", None)
+        amp_ctx = (
+            torch.amp.autocast(device_type="cuda", dtype=amp_dtype)
+            if (amp_dtype is not None and mel.device.type == "cuda")
+            else contextlib.nullcontext()
+        )
+        with torch.jit.optimized_execution(self.use_jit), amp_ctx:
             hidden = self.model(mel)
-            return hidden[:, :n_frames]
+            return hidden[:, :n_frames].float()
 
     def decode(self, hidden: torch.Tensor, threshold: float):
         f0, _ = self.decode_with_confidence(hidden, threshold)

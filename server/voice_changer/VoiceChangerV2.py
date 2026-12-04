@@ -240,7 +240,7 @@ class VoiceChangerV2:
             self._peak_limiter.reset()
 
         if self.vcmodel is not None:
-            if key in {'gpu', 'serverReadChunkSize', 'extraConvertSize', 'crossFadeOverlapSize', 'silenceFront', 'forceFp32', 'lookaheadSize'}:
+            if key in {'gpu', 'serverReadChunkSize', 'extraConvertSize', 'crossFadeOverlapSize', 'silenceFront', 'forceFp32', 'inferencePrecision', 'lookaheadSize'}:
                 self.vcmodel.realloc(self.block_frame, self.extra_frame, self.crossfade_frame, self.sola_search_frame)
                 self._was_voiced = False
                 self._vc_dirty = False
@@ -251,7 +251,7 @@ class VoiceChangerV2:
 
             self.vcmodel.update_settings(key, val, old_val)
 
-            if key in {'gpu', 'forceFp32', 'disableJit', 'useTensorRT', 'useONNX'}:
+            if key in {'gpu', 'forceFp32', 'inferencePrecision', 'disableJit', 'useTensorRT', 'useONNX'}:
                 self.warmup(step=5, total=5)
             elif key == 'f0Detector':
                 self.warmup(step=2, total=2)

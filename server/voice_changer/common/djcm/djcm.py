@@ -1,3 +1,4 @@
+import contextlib
 import logging
 import torch
 import torch.nn as nn
@@ -358,8 +359,10 @@ class DJCM:
         svs: bool = False,
         segment_len: float = 5.12,
         batch_size: int = 1,
+        amp_dtype: torch.dtype | None = None,
     ):
         self.device = device
+        self.amp_dtype = amp_dtype
         self.target_dtype = (
             dtype if dtype is not None else (torch.float16 if is_half else torch.float32)
         )
@@ -407,17 +410,26 @@ class DJCM:
             audio = audio.reshape(-1)
         n_frames = audio.shape[-1] // (SAMPLE_RATE // 100) + 1
 
+        amp_dtype = getattr(self, "amp_dtype", None)
+        amp_ctx = (
+            torch.amp.autocast(device_type="cuda", dtype=amp_dtype)
+            if (amp_dtype is not None and audio.device.type == "cuda")
+            else contextlib.nullcontext()
+        )
+
         # Direct single-pass for real-time audio chunks (<= 5.12s); chunked stitching for longer inputs.
         if audio.shape[-1] <= self.seg_len:
             spec = self.spec_extractor(audio.unsqueeze(0).unsqueeze(0).float())
-            hidden = self.model(spec.to(dtype=self.target_dtype))
-            return hidden[:, :n_frames, :]
+            with amp_ctx:
+                hidden = self.model(spec.to(dtype=self.target_dtype))
+            return hidden[:, :n_frames, :].float()
 
         segments = self.pad_audio(audio.float())
         hidden_chunks = []
         for i in range(0, len(segments), self.batch_size):
             spec = self.spec_extractor(segments[i : i + self.batch_size])
-            hidden_chunks.append(self.model(spec.to(dtype=self.target_dtype)))
+            with amp_ctx:
+                hidden_chunks.append(self.model(spec.to(dtype=self.target_dtype)).float())
         all_segs = torch.cat(hidden_chunks, dim=0)
 
         start = self.seg_frames // 4

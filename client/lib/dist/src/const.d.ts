@@ -139,6 +139,7 @@ export declare const ServerSettingKey: {
     readonly indexSearchDevice: "indexSearchDevice";
     readonly protect: "protect";
     readonly forceFp32: "forceFp32";
+    readonly inferencePrecision: "inferencePrecision";
     readonly disableJit: "disableJit";
     readonly useTensorRT: "useTensorRT";
     readonly modelSamplingRate: "modelSamplingRate";
@@ -178,6 +179,7 @@ export type BackgroundTrack = {
     filename: string;
 };
 export type BackgroundsConfiguration = BackgroundTrack[];
+export type InferencePrecision = "amp_fp16" | "amp_bf16" | "fp32" | "fp16" | "bf16";
 export type VoiceChangerServerSetting = {
     passThrough: boolean;
     passThroughEffects: boolean;
@@ -227,6 +229,7 @@ export type VoiceChangerServerSetting = {
     protect: number;
     silenceFront: number;
     forceFp32: number;
+    inferencePrecision: InferencePrecision;
     disableJit: number;
     useTensorRT: number;
     modelSamplingRate: ModelSamplingRate;

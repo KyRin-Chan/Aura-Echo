@@ -38,6 +38,7 @@ class RMVPEFcpePitchExtractor(PitchExtractor):
             device=self.device,
             dtype=device_manager.get_torch_dtype(),
             hpa=use_hpa,
+            amp_dtype=device_manager.get_amp_dtype(),
         )
 
         # NOTE: FCPE doesn't behave correctly in FP16 mode.

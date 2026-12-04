@@ -220,7 +220,7 @@ class RVCr2(VoiceChangerModel):
         self.pipeline.setPitchExtractor(pitchExtractor)
 
     def update_settings(self, key: str, val, old_val):
-        if key in {"gpu", "forceFp32", "disableJit", "useTensorRT"}:
+        if key in {"gpu", "forceFp32", "inferencePrecision", "disableJit", "useTensorRT"}:
             self.dtype = self.device_manager.get_torch_dtype()
             self.is_half = self.dtype != torch.float32
             self.initialize(True)

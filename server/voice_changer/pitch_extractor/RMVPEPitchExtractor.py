@@ -18,6 +18,7 @@ class RMVPEPitchExtractor(PitchExtractor):
             use_jit_compile=device_manager.use_jit_compile(),
             device=device_manager.device,
             dtype=device_manager.get_torch_dtype(),
+            amp_dtype=device_manager.get_amp_dtype(),
         )
 
     def extract_with_confidence(

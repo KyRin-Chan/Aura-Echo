@@ -3702,6 +3702,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
         dm.bf16_available = dm.is_bf16_available()
         self.assertFalse(dm.bf16_available)
         self.assertEqual(dm.get_torch_dtype(), torch.float32)
+        self.assertIsNone(dm.get_amp_dtype())
 
         dm.device = torch.device("cuda", 0)
         dm.fp16_available = True
@@ -3711,10 +3712,25 @@ class TestAudioPipelineQuality(unittest.TestCase):
         ):
             dm.bf16_available = dm.is_bf16_available()
         self.assertTrue(dm.bf16_available)
+
+        # Default mode is amp_fp16: FP32 weights + FP16 autocast
+        self.assertEqual(dm.get_effective_precision(), "amp_fp16")
+        self.assertEqual(dm.get_torch_dtype(), torch.float32)
+        self.assertEqual(dm.get_amp_dtype(), torch.float16)
+        self.assertTrue(dm.use_amp())
+
+        dm.set_inference_precision("bf16")
         self.assertEqual(dm.get_torch_dtype(), torch.bfloat16)
+        self.assertIsNone(dm.get_amp_dtype())
+        self.assertTrue(dm.use_bf16())
+
+        dm.set_inference_precision("amp_bf16")
+        self.assertEqual(dm.get_torch_dtype(), torch.float32)
+        self.assertEqual(dm.get_amp_dtype(), torch.bfloat16)
 
         dm.force_fp32 = True
         self.assertEqual(dm.get_torch_dtype(), torch.float32)
+        self.assertIsNone(dm.get_amp_dtype())
 
         dm.force_fp32 = False
         with (
@@ -3723,7 +3739,11 @@ class TestAudioPipelineQuality(unittest.TestCase):
         ):
             dm.bf16_available = dm.is_bf16_available()
         self.assertFalse(dm.bf16_available)
+        dm.set_inference_precision("bf16")
         self.assertEqual(dm.get_torch_dtype(), torch.float16)
+        dm.set_inference_precision("amp_bf16")
+        self.assertEqual(dm.get_effective_precision(), "amp_fp16")
+        self.assertEqual(dm.get_amp_dtype(), torch.float16)
 
     def test_refinegan_safetensors_and_pth_weight_norm_compat(self):
         import tempfile

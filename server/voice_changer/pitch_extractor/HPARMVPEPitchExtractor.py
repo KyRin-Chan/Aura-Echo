@@ -24,6 +24,7 @@ class HPARMVPEPitchExtractor(PitchExtractor):
             device=device_manager.device,
             dtype=device_manager.get_torch_dtype(),
             hpa=True,
+            amp_dtype=device_manager.get_amp_dtype(),
         )
 
     def extract_with_confidence(

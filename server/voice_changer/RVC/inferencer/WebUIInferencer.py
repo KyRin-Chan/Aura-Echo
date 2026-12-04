@@ -1,3 +1,4 @@
+import contextlib
 import torch
 from const import EnumInferenceTypes
 from voice_changer.common.deviceManager.DeviceManager import DeviceManager
@@ -14,6 +15,7 @@ class WebUIInferencer(Inferencer):
         dev = device_manager.device
         target_dtype = device_manager.get_torch_dtype()
         is_half = target_dtype != torch.float32
+        self.amp_dtype = device_manager.get_amp_dtype()
 
         cpt = torch.load(file, map_location="cpu")
         model = SynthesizerTrnMsNSFsidM(**cpt["params"], is_half=is_half)
@@ -43,14 +45,23 @@ class WebUIInferencer(Inferencer):
         assert pitch is not None or pitchf is not None, "Pitch or Pitchf is not found."
 
         model_dtype = getattr(self, "model_dtype", feats.dtype)
-        res = self.model.infer(
-            feats.to(dtype=model_dtype),
-            pitch_length,
-            pitch,
-            pitchf.to(dtype=model_dtype),
-            sid,
-            skip_head=skip_head,
-            return_length=return_length,
-            formant_length=formant_length
+        feats_t = feats.to(dtype=model_dtype)
+        pitchf_t = pitchf.to(dtype=model_dtype)
+        amp_dtype = getattr(self, "amp_dtype", None)
+        amp_ctx = (
+            torch.amp.autocast(device_type="cuda", dtype=amp_dtype)
+            if (amp_dtype is not None and feats_t.device.type == "cuda")
+            else contextlib.nullcontext()
         )
+        with amp_ctx:
+            res = self.model.infer(
+                feats_t,
+                pitch_length,
+                pitch,
+                pitchf_t,
+                sid,
+                skip_head=skip_head,
+                return_length=return_length,
+                formant_length=formant_length
+            )
         return res[0][0, 0]

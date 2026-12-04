@@ -1,3 +1,4 @@
+import contextlib
 import torch
 import json
 import logging
@@ -17,6 +18,7 @@ class RVCInferencerv2Nono(Inferencer):
         target_dtype = device_manager.get_torch_dtype()
         is_half = target_dtype != torch.float32
         use_jit_compile = device_manager.use_jit_compile()
+        self.amp_dtype = device_manager.get_amp_dtype()
         self.set_props(EnumInferenceTypes.pyTorchRVCv2Nono, file)
 
         # Keep torch.load for backward compatibility, but discourage the use of this loading method
@@ -62,9 +64,16 @@ class RVCInferencerv2Nono(Inferencer):
         formant_length: int,
     ) -> torch.Tensor:
         model_dtype = getattr(self, "model_dtype", feats.dtype)
-        with torch.jit.optimized_execution(self.use_jit):
+        feats_t = feats.to(dtype=model_dtype)
+        amp_dtype = getattr(self, "amp_dtype", None)
+        amp_ctx = (
+            torch.amp.autocast(device_type="cuda", dtype=amp_dtype)
+            if (amp_dtype is not None and feats_t.device.type == "cuda")
+            else contextlib.nullcontext()
+        )
+        with torch.jit.optimized_execution(self.use_jit), amp_ctx:
             out = self.model.infer(
-                feats.to(dtype=model_dtype),
+                feats_t,
                 pitch_length,
                 sid,
                 skip_head=skip_head,

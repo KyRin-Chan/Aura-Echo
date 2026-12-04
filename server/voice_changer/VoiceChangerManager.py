@@ -121,6 +121,7 @@ class VoiceChangerManager(ServerAudioCallbacks):
             self.settings.forceFp32,
             self.settings.disableJit,
             self.settings.useTensorRT,
+            self.settings.inferencePrecision,
         )
 
         self.vc = VoiceChangerV2(self.settings)
@@ -361,6 +362,8 @@ class VoiceChangerManager(ServerAudioCallbacks):
                 self.device_manager.set_device(val)
             elif key == 'forceFp32':
                 self.device_manager.set_force_fp32(val)
+            elif key == 'inferencePrecision':
+                self.device_manager.set_inference_precision(val)
             elif key == 'disableJit':
                 self.device_manager.set_disable_jit(val)
             elif key == 'useTensorRT':

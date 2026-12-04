@@ -17,6 +17,8 @@ except ImportError:
 import logging
 logger = logging.getLogger(__name__)
 
+VALID_INFERENCE_PRECISIONS = ("amp_fp16", "amp_bf16", "fp32", "fp16", "bf16")
+
 class CoreMLFlag(IntFlag):
     USE_CPU_ONLY = 0x001
     ENABLE_ON_SUBGRAPH = 0x002
@@ -51,6 +53,7 @@ class DeviceManager(object):
         self.dml_enabled: bool = torch_directml.is_available()
         self.fp16_available = False
         self.bf16_available = False
+        self.inference_precision: str = "amp_fp16"
         self.force_fp32 = False
         self.disable_jit = False
         self.use_tensorrt = False
@@ -65,8 +68,19 @@ class DeviceManager(object):
         logger.info(f'* CUDA: {self.cuda_enabled}, device count: {torch.cuda.device_count()}')
         logger.info(f'* MPS: {self.mps_enabled}')
 
-    def initialize(self, device_id: int, force_fp32: bool, disable_jit: bool, use_tensorrt: bool = False):
-        self.force_fp32 = force_fp32
+    def initialize(
+        self,
+        device_id: int,
+        force_fp32: bool,
+        disable_jit: bool,
+        use_tensorrt: bool = False,
+        inference_precision: Optional[str] = None,
+    ):
+        if inference_precision is not None and str(inference_precision).strip().lower() in VALID_INFERENCE_PRECISIONS:
+            self.inference_precision = str(inference_precision).strip().lower()
+        else:
+            self.inference_precision = "fp32" if bool(force_fp32) else "amp_fp16"
+        self.force_fp32 = self.inference_precision == "fp32"
         self.disable_jit = disable_jit
         self.use_tensorrt = bool(use_tensorrt)
         self.set_device(device_id)
@@ -87,7 +101,8 @@ class DeviceManager(object):
         self.fp16_available = self.is_fp16_available()
         self.bf16_available = self.is_bf16_available()
         logger.info(
-            f'Switched to {metadata["name"]} ({device}). FP16 support: {self.fp16_available}, BF16 support: {self.bf16_available}'
+            f'Switched to {metadata["name"]} ({device}). FP16 support: {self.fp16_available}, BF16 support: {self.bf16_available}, '
+            f'Precision: {self.inference_precision} (effective: {self.get_effective_precision()})'
         )
 
         # Enable TF32 and create high-priority persistent CUDA streams on CUDA devices
@@ -122,22 +137,60 @@ class DeviceManager(object):
         except Exception as e:
             logger.debug(f'Unable to configure CUDA TF32/streams: {e}')
 
+    def get_effective_precision(self) -> str:
+        if self.force_fp32 or self.inference_precision == "fp32" or self.device.type == "cpu":
+            return "fp32"
+        if self.inference_precision == "amp_fp16":
+            if self.device.type == "cuda" and self.fp16_available:
+                return "amp_fp16"
+            return "fp32"
+        if self.inference_precision == "amp_bf16":
+            if self.device.type == "cuda" and self.bf16_available:
+                return "amp_bf16"
+            if self.device.type == "cuda" and self.fp16_available:
+                return "amp_fp16"
+            return "fp32"
+        if self.inference_precision == "bf16":
+            if self.bf16_available:
+                return "bf16"
+            if self.fp16_available:
+                return "fp16"
+            return "fp32"
+        if self.inference_precision == "fp16":
+            if self.fp16_available:
+                return "fp16"
+            return "fp32"
+        return "fp32"
+
+    def get_amp_dtype(self) -> Optional[torch.dtype]:
+        eff = self.get_effective_precision()
+        if eff == "amp_fp16":
+            return torch.float16
+        if eff == "amp_bf16":
+            return torch.bfloat16
+        return None
+
+    def use_amp(self) -> bool:
+        return self.get_amp_dtype() is not None
+
     def use_fp16(self):
-        return self.fp16_available and not self.force_fp32
+        return self.fp16_available and self.get_effective_precision() != "fp32"
 
     def use_bf16(self) -> bool:
-        return self.bf16_available and not self.force_fp32
+        return self.get_effective_precision() == "bf16"
 
     def get_torch_dtype(self) -> torch.dtype:
-        if self.use_bf16():
+        eff = self.get_effective_precision()
+        if eff == "bf16":
             return torch.bfloat16
-        if self.use_fp16():
+        if eff == "fp16":
             return torch.float16
         return torch.float32
 
     def use_jit_compile(self):
         # FIXME: DirectML backend seems to have issues with JIT. Disable it for now.
-        return self.device_metadata['backend'] != 'directml' and not self.disable_jit
+        # TorchScript freezes ops and ignores dynamic torch.amp.autocast, so AMP runs in eager mode.
+        return self.device_metadata['backend'] != 'directml' and not self.disable_jit and not self.use_amp()
 
     # TODO: This function should also accept backend type
     def _get_device(self, dev_id: int) -> tuple[torch.device, DevicePresentation]:
@@ -303,7 +356,7 @@ class DeviceManager(object):
                 providers.append("TensorrtExecutionProvider")
                 options.append({
                     "device_id": self.device.index,
-                    "trt_fp16_enable": True,
+                    "trt_fp16_enable": self.use_fp16(),
                     "trt_engine_cache_enable": True,
                     "trt_engine_cache_path": trt_cache_dir,
                     "trt_timing_cache_enable": True,
@@ -339,12 +392,26 @@ class DeviceManager(object):
             torch.cuda.empty_cache()
         self.disable_jit = disable_jit
 
-    def set_force_fp32(self, force_fp32: bool):
+    def set_inference_precision(self, precision: str):
         if self.mps_enabled:
             torch.mps.empty_cache()
         elif self.cuda_enabled:
             torch.cuda.empty_cache()
-        self.force_fp32 = force_fp32
+        p = str(precision or "amp_fp16").strip().lower()
+        if p not in VALID_INFERENCE_PRECISIONS:
+            p = "amp_fp16"
+        self.inference_precision = p
+        self.force_fp32 = p == "fp32"
+        logger.info(
+            f"Inference precision set to '{self.inference_precision}' (effective: '{self.get_effective_precision()}')"
+        )
+
+    def set_force_fp32(self, force_fp32: bool):
+        if force_fp32:
+            self.set_inference_precision("fp32")
+        else:
+            target = "amp_fp16" if self.inference_precision == "fp32" else self.inference_precision
+            self.set_inference_precision(target)
 
     def set_use_tensorrt(self, use_tensorrt: bool):
         if self.mps_enabled:
