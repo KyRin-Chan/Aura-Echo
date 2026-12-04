@@ -3577,45 +3577,114 @@ class TestAudioPipelineQuality(unittest.TestCase):
 
         was_enabled = gc.isenabled()
         gc.enable()
-        sched = RealtimeGCScheduler(
-            min_voiced_for_idle_gc=3,
-            min_idle_interval_sec=0.0,
-            safety_gen0_chunks=5,
-            safety_gen1_chunks=10,
-            safety_max_interval_sec=999.0,
-        )
-        try:
-            sched.begin_voiced()
-            self.assertFalse(gc.isenabled())
+        clock = {"t": 100.0}
+        with patch("voice_changer.utils.RealtimeGC.time.monotonic", side_effect=lambda: clock["t"]):
+            sched = RealtimeGCScheduler(
+                min_voiced_for_idle_gc=3,
+                min_idle_interval_sec=5.0,
+                min_idle_frames=4,
+                min_idle_duration_sec=1.0,
+                deep_idle_duration_sec=4.0,
+                full_gc_interval_sec=20.0,
+                min_voiced_for_full_gc=6,
+                safety_gen0_chunks=6,
+                safety_gen1_chunks=12,
+                safety_max_interval_sec=90.0,
+            )
+            try:
+                sched.begin_voiced()
+                self.assertFalse(gc.isenabled())
 
-            # Before safety cap, end_voiced does not collect
-            for _ in range(4):
-                self.assertEqual(sched.end_voiced(), 0)
+                # Before safety cap, end_voiced does not collect
+                for _ in range(4):
+                    self.assertEqual(sched.end_voiced(), 0)
 
-            # On idle frame after >=3 voiced chunks, gc.collect runs and resets counter
-            with patch("voice_changer.utils.RealtimeGC.gc.collect", return_value=7) as mock_collect:
-                self.assertEqual(sched.on_idle_frame(), 7)
-                mock_collect.assert_called_once_with()
-                # Immediate second idle frame with 0 voiced chunks should not collect
-                self.assertEqual(sched.on_idle_frame(), 0)
+                # 1. No GC on silence onset (< min_idle_frames or < min_idle_duration_sec),
+                # even when begin_voiced() is called before each silent frame (process_audio flow)
+                with patch("voice_changer.utils.RealtimeGC.gc.collect", return_value=7) as mock_collect:
+                    clock["t"] = 106.0  # past min_idle_interval_sec
+                    for _ in range(3):
+                        sched.begin_voiced()
+                        clock["t"] += 0.5  # reaches 1.5s elapsed, but only 3 idle frames (< 4)
+                        self.assertEqual(sched.on_idle_frame(), 0)
+                    mock_collect.assert_not_called()
 
-            # Safety cap triggers gen0 at 5 chunks and gen1 at 10 chunks
-            with patch("voice_changer.utils.RealtimeGC.gc.collect", return_value=3) as mock_collect:
-                for _ in range(5):
+                    # 2. Brief silence interrupted by end_voiced() resets the idle streak
+                    sched.begin_voiced()
+                    self.assertEqual(sched.end_voiced(), 0)
+                    clock["t"] += 0.2
+                    # Next silence onset must wait again for both min_idle_frames and min_idle_duration_sec
+                    for _ in range(3):
+                        sched.begin_voiced()
+                        clock["t"] += 0.2  # 0.6s < 1.0s
+                        self.assertEqual(sched.on_idle_frame(), 0)
+                    # 4th idle frame still < min_idle_duration_sec (0.8s < 1.0s)
+                    sched.begin_voiced()
+                    clock["t"] += 0.2
+                    self.assertEqual(sched.on_idle_frame(), 0)
+                    mock_collect.assert_not_called()
+
+                    # 3. Sustained silence (>= min_idle_frames and >= min_idle_duration_sec) triggers gen-1 GC
+                    sched.begin_voiced()
+                    clock["t"] += 0.5  # total idle elapsed 1.1s >= 1.0s, frame 5 >= 4
+                    self.assertEqual(sched.on_idle_frame(), 7)
+                    mock_collect.assert_called_once_with(1)
+                    # Subsequent idle frames do not re-trigger gen-1 GC
+                    clock["t"] += 0.5
+                    self.assertEqual(sched.on_idle_frame(), 0)
+                    mock_collect.assert_called_once_with(1)
+
+                # 4. Deep sustained silence triggers gen-2 GC once when voiced & cooldown criteria are met
+                with patch("voice_changer.utils.RealtimeGC.gc.collect", return_value=11) as mock_collect:
+                    # Accumulate 1 more voiced chunk (5 + 1 = 6 == min_voiced_for_full_gc)
+                    sched.begin_voiced()
                     sched.end_voiced()
-                mock_collect.assert_called_once_with(0)
-                for _ in range(5):
-                    sched.end_voiced()
-                self.assertEqual(mock_collect.call_args_list[-1].args, (1,))
+                    clock["t"] = 121.0  # >= full_gc_interval_sec (20.0s from 100.0)
+                    for _ in range(3):
+                        clock["t"] += 1.5
+                        self.assertEqual(sched.on_idle_frame(), 0)  # < 4 frames
+                    clock["t"] += 1.0  # frame 4, idle_elapsed = 4.0s >= 4.0s
+                    self.assertEqual(sched.on_idle_frame(), 11)
+                    mock_collect.assert_called_once_with(2)
+                    # Immediate subsequent deep idle frame does not re-trigger gen-2
+                    clock["t"] += 5.0
+                    self.assertEqual(sched.on_idle_frame(), 0)
+                    mock_collect.assert_called_once_with(2)
 
-            sched.restore()
-            self.assertTrue(gc.isenabled())
-        finally:
-            sched.restore()
-            if was_enabled:
-                gc.enable()
-            else:
-                gc.disable()
+                # 5. Safety cap triggers gen0 at 6 chunks and gen1 at 12 chunks
+                with patch("voice_changer.utils.RealtimeGC.gc.collect", return_value=3) as mock_collect:
+                    for _ in range(6):
+                        sched.end_voiced()
+                    mock_collect.assert_called_once_with(0)
+                    for _ in range(6):
+                        sched.end_voiced()
+                    self.assertEqual(mock_collect.call_args_list[-1].args, (1,))
+
+                # 6. VoiceChangerV2.skip_audio() does not invoke _gc_scheduler.on_idle_frame()
+                settings = VoiceChangerSettings()
+                settings.inputSampleRate = 48000
+                settings.outputSampleRate = 48000
+                settings.crossFadeOverlapSize = 0.04
+                settings.serverReadChunkSize = 24
+                settings.extraConvertSize = 0.1
+                vc = VoiceChangerV2(settings)
+                vc.vcmodel = MagicMock()
+                vc._gc_scheduler = MagicMock()
+                try:
+                    vc.skip_audio(np.zeros(vc.block_frame, dtype=np.float32))
+                    vc._gc_scheduler.on_idle_frame.assert_not_called()
+                finally:
+                    vc._gc_scheduler = None
+
+                # 7. restore() re-enables GC
+                sched.restore()
+                self.assertTrue(gc.isenabled())
+            finally:
+                sched.restore()
+                if was_enabled:
+                    gc.enable()
+                else:
+                    gc.disable()
 
     def test_fused_addmm_gpu_index_search_matches_exact(self):
         torch.manual_seed(42)

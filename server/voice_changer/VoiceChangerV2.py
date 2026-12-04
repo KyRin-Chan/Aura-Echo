@@ -540,7 +540,6 @@ class VoiceChangerV2:
         mixed_np = self._flush_silence_sola_np(out_block_size)
         mixed_np = self._apply_post_cpu_chain(mixed_np, out_block_size)
         vol = float(np.sqrt(np.mean(np.square(audio_in, dtype=np.float32)))) if audio_in.size > 0 else 0.0
-        self._gc_scheduler.on_idle_frame()
         return mixed_np, vol
 
     @torch.no_grad()
