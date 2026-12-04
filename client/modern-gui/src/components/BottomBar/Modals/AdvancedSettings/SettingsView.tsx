@@ -34,10 +34,10 @@ function SettingsView(): JSX.Element {
     appState.serverSetting?.serverSetting?.indexTopK ?? 8
   );
   const [localIndexGateStrength, setLocalIndexGateStrength] = useState<number>(
-    appState.serverSetting?.serverSetting?.indexGateStrength ?? 0.85
+    appState.serverSetting?.serverSetting?.indexGateStrength ?? 1.0
   );
   const [localIndexSmooth, setLocalIndexSmooth] = useState<number>(
-    appState.serverSetting?.serverSetting?.indexSmooth ?? 0.45
+    appState.serverSetting?.serverSetting?.indexSmooth ?? 0.6
   );
   const [localLang, setLocalLang] = useState<LangType>(currentLang);
   const { removeItem } = useIndexedDB({ clientType: null });

@@ -389,8 +389,8 @@ class VoiceChangerSettings:
 
     _indexRatio: float = 0
     _indexTopK: int = 8
-    _indexGateStrength: float = 0.85
-    _indexSmooth: float = 0.45
+    _indexGateStrength: float = 1.0
+    _indexSmooth: float = 0.6
     _indexSearchDevice: str = "auto"
     _protect: float = 0.33
     _silenceFront: int = 1

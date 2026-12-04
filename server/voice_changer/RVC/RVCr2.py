@@ -559,8 +559,8 @@ class RVCr2(VoiceChangerModel):
                 if is_native_pipeline:
                     exec_kwargs["output_sr"] = out_sr
                     exec_kwargs["index_top_k"] = int(getattr(self.settings, "indexTopK", 8))
-                    exec_kwargs["index_gate_strength"] = float(getattr(self.settings, "indexGateStrength", 0.85))
-                    exec_kwargs["index_smooth"] = float(getattr(self.settings, "indexSmooth", 0.45))
+                    exec_kwargs["index_gate_strength"] = float(getattr(self.settings, "indexGateStrength", 1.0))
+                    exec_kwargs["index_smooth"] = float(getattr(self.settings, "indexSmooth", 0.6))
                     exec_kwargs["index_search_device"] = str(getattr(self.settings, "indexSearchDevice", "auto"))
 
                 audio_model = self.pipeline.exec(
@@ -673,6 +673,8 @@ class RVCr2(VoiceChangerModel):
                 self.feed_context(context_in)
                 if hasattr(self.pipeline.pitchExtractor, "reset"):
                     self.pipeline.pitchExtractor.reset()
+                if hasattr(self.pipeline, "reset_index_state"):
+                    self.pipeline.reset_index_state()
                 if self._rms_gain_ema_t is not None:
                     self._rms_gain_ema_t = 0.9 * self._rms_gain_ema_t + 0.1
                 return None, vol
@@ -703,8 +705,8 @@ class RVCr2(VoiceChangerModel):
             {
                 "output_sr": self.output_sample_rate,
                 "index_top_k": int(getattr(self.settings, "indexTopK", 8)),
-                "index_gate_strength": float(getattr(self.settings, "indexGateStrength", 0.85)),
-                "index_smooth": float(getattr(self.settings, "indexSmooth", 0.45)),
+                "index_gate_strength": float(getattr(self.settings, "indexGateStrength", 1.0)),
+                "index_smooth": float(getattr(self.settings, "indexSmooth", 0.6)),
                 "index_search_device": str(getattr(self.settings, "indexSearchDevice", "auto")),
             }
             if is_native_pipeline

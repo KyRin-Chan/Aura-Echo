@@ -4,6 +4,7 @@ import math
 import sys
 from typing import Optional
 
+import faiss
 from faiss import IndexIVFFlat
 import faiss.contrib.torch_utils
 import torch
@@ -80,7 +81,10 @@ class Pipeline:
         self._gpu_index_norms: Optional[torch.Tensor] = None
         self._gpu_index_norms_match: Optional[torch.Tensor] = None
         self._index_search_device: str = "auto"
+        self._prev_index_delta_raw: Optional[torch.Tensor] = None
+        self._prev_index_gate: Optional[torch.Tensor] = None
         if self.use_index:
+            self._ensure_ivf_nprobe(self.index)
             self.set_index_search_device(index_search_device)
 
         self.settings = None
@@ -477,6 +481,70 @@ class Pipeline:
                 device=self.device, dtype=torch.float32
             ).contiguous()
 
+    def reset_index_state(self) -> None:
+        self._prev_index_delta_raw = None
+        self._prev_index_gate = None
+
+    @staticmethod
+    def _ensure_ivf_nprobe(index, min_nprobe: int = 32) -> None:
+        if (
+            index is None
+            or not isinstance(index, faiss.Index)
+            or not type(index).__module__.startswith("faiss")
+        ):
+            return
+        try:
+            ivf = faiss.extract_index_ivf(index)
+        except Exception:
+            return
+        if ivf is None:
+            return
+        nlist = int(getattr(ivf, "nlist", 0) or 0)
+        cur = int(getattr(ivf, "nprobe", 0) or 0)
+        if nlist > 0:
+            target = min(nlist, int(min_nprobe))
+            if cur < target:
+                ivf.nprobe = target
+                logger.info(f"Adjusted FAISS IVF nprobe from {cur} to {target} (nlist={nlist}).")
+
+    @staticmethod
+    def _smooth_index_temporal(
+        seq: torch.Tensor,
+        smooth: float,
+        prev_seq: Optional[torch.Tensor] = None,
+        hop_20ms: Optional[int] = None,
+    ) -> torch.Tensor:
+        s = max(0.0, min(1.0, float(smooth)))
+        if s <= 1e-6 or seq.shape[0] < 2:
+            return seq
+        if (
+            prev_seq is not None
+            and hop_20ms is not None
+            and hop_20ms >= 1
+            and prev_seq.ndim == 2
+            and prev_seq.shape[1] == seq.shape[1]
+            and prev_seq.device == seq.device
+        ):
+            prev_c = prev_seq.to(dtype=seq.dtype)
+            if hop_20ms >= 2 and hop_20ms <= prev_c.shape[0]:
+                left_pad = prev_c[hop_20ms - 2 : hop_20ms]
+            elif hop_20ms == 1 and prev_c.shape[0] >= 1:
+                left_pad = prev_c[0:1].expand(2, -1)
+            else:
+                left_pad = seq[0:1].expand(2, -1)
+        else:
+            left_pad = seq[0:1].expand(2, -1)
+        right_pad = seq[-1:].expand(2, -1)
+        padded = torch.cat([left_pad, seq, right_pad], dim=0)
+        w2 = 0.0625 * s
+        w1 = 0.25 * s
+        w0 = 1.0 - 0.625 * s
+        return (
+            w2 * (padded[:-4] + padded[4:])
+            + w1 * (padded[1:-3] + padded[3:-1])
+            + w0 * padded[2:-2]
+        )
+
     @staticmethod
     def _compute_index_gate(
         score: torch.Tensor,
@@ -494,7 +562,7 @@ class Pipeline:
         self,
         audio: torch.Tensor,
         top_k: int = 8,
-        gate_strength: float = 0.85,
+        gate_strength: float = 1.0,
         search_device: str = "auto",
     ) -> tuple[torch.Tensor, torch.Tensor]:
         top_k = max(1, int(top_k))
@@ -659,8 +727,8 @@ class Pipeline:
         tail_frames: int = 0,
         output_sr: Optional[int] = None,
         index_top_k: int = 8,
-        index_gate_strength: float = 0.85,
-        index_smooth: float = 0.45,
+        index_gate_strength: float = 1.0,
+        index_smooth: float = 0.6,
         index_search_device: str = "auto",
     ) -> torch.Tensor:
         with Timer2("Pipeline-Exec", False) as t:
@@ -775,15 +843,29 @@ class Pipeline:
                         gate_strength=index_gate_strength,
                         search_device=index_search_device,
                     )
+                    hop_20ms = (
+                        int(pitch_hop_frames) // 2
+                        if (pitch_hop_frames is not None and int(pitch_hop_frames) >= 2)
+                        else None
+                    )
+                    index_gate_raw = index_gate.detach()
+                    index_gate = self._smooth_index_temporal(
+                        index_gate,
+                        index_smooth,
+                        prev_seq=getattr(self, "_prev_index_gate", None),
+                        hop_20ms=hop_20ms,
+                    )
+                    self._prev_index_gate = index_gate_raw
+
                     delta_raw = (index_audio.to(dtype=feats_in.dtype) - feats_orig_slice) * index_gate.to(dtype=feats_in.dtype)
-                    smooth_clamped = max(0.0, min(1.0, float(index_smooth)))
-                    if smooth_clamped > 1e-6 and delta_raw.shape[0] >= 3:
-                        side_w = 0.25 * smooth_clamped
-                        center_w = 1.0 - 2.0 * side_w
-                        d_pad = F.pad(
-                            delta_raw.transpose(0, 1).unsqueeze(0), (1, 1), mode="replicate"
-                        ).squeeze(0).transpose(0, 1)
-                        delta_raw = side_w * d_pad[:-2] + center_w * d_pad[1:-1] + side_w * d_pad[2:]
+                    delta_raw_unsmoothed = delta_raw.detach()
+                    delta_raw = self._smooth_index_temporal(
+                        delta_raw,
+                        index_smooth,
+                        prev_seq=getattr(self, "_prev_index_delta_raw", None),
+                        hop_20ms=hop_20ms,
+                    )
+                    self._prev_index_delta_raw = delta_raw_unsmoothed
 
                     if self.use_f0 and use_protect:
                         delta = delta_raw.unsqueeze(0)
@@ -809,6 +891,7 @@ class Pipeline:
                             pitch_in = pitch_in[:, -audio_feats_len:]
                             pitchf_in = pitchf_in[:, -audio_feats_len:]
                 else:
+                    self.reset_index_state()
                     feats_in = self._upscale(feats_in)[:, :audio_feats_len, :]
                     if self.use_f0:
                         pitch_in = pitch_in[:, -audio_feats_len:]

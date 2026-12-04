@@ -3438,7 +3438,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
         _, gate_out_full = pipe._search_index_with_gate(far_outlier, top_k=1, gate_strength=1.0)
         _, gate_out_off = pipe._search_index_with_gate(far_outlier, top_k=1, gate_strength=0.0)
         self.assertAlmostEqual(float(gate_in.item()), 1.0, places=4)
-        self.assertAlmostEqual(float(gate_out_default.item()), 0.15, places=4)
+        self.assertAlmostEqual(float(gate_out_default.item()), 0.0, places=4)
         self.assertAlmostEqual(float(gate_in_full.item()), 1.0, places=4)
         self.assertAlmostEqual(float(gate_thresh_full.item()), 0.0, places=4)
         self.assertAlmostEqual(float(gate_out_full.item()), 0.0, places=4)
@@ -3489,8 +3489,8 @@ class TestAudioPipelineQuality(unittest.TestCase):
     def test_index_search_device_cpu_releases_vram_and_restores_fp32_gpu(self):
         # 1. Default settings reflect tightened gate & smoothing
         settings = VoiceChangerSettings()
-        self.assertAlmostEqual(settings.indexGateStrength, 0.85, places=4)
-        self.assertAlmostEqual(settings.indexSmooth, 0.45, places=4)
+        self.assertAlmostEqual(settings.indexGateStrength, 1.0, places=4)
+        self.assertAlmostEqual(settings.indexSmooth, 0.6, places=4)
 
         # 2. Switching to CPU offloads GPU tensors, clears cached norms, and empties CUDA cache
         cpu_bank = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=torch.float32)
@@ -3643,6 +3643,131 @@ class TestAudioPipelineQuality(unittest.TestCase):
             out_fused, gate_fused = pipe_fused._search_index_with_gate(queries, top_k=k, gate_strength=0.35)
             self.assertTrue(torch.allclose(out_ref, out_fused, atol=1e-5))
             self.assertTrue(torch.allclose(gate_ref, gate_fused, atol=1e-5))
+
+    def test_index_hann_smoothing_and_gate_smoothing(self):
+        # 5-tap Hann filter attenuates alternating (+1/-1) frame jitter by (1 - s)
+        t_len = 16
+        alt = torch.tensor([1.0 if i % 2 == 0 else -1.0 for i in range(t_len)], dtype=torch.float32).unsqueeze(1)
+        for smooth_val, expected_amp in ((0.0, 1.0), (0.6, 0.4), (1.0, 0.0)):
+            smoothed = Pipeline._smooth_index_temporal(alt, smooth_val)
+            interior = smoothed[2:-2, 0].abs()
+            self.assertTrue(
+                torch.allclose(interior, torch.full_like(interior, expected_amp), atol=1e-5),
+                f"Expected amplitude {expected_amp} for smooth={smooth_val}, got {interior}",
+            )
+
+        # Verify Pipeline.exec smooths index_gate before multiplying delta_raw
+        captured = {}
+
+        class DummyEmbedder:
+            def extract_features(self, feats, embOutputLayer=9, useFinalProj=True):
+                return torch.zeros((1, feats.shape[1] // 320, 16), dtype=feats.dtype, device=feats.device)
+
+        class CaptureInferencer:
+            is_refinegan = False
+
+            def infer(self, feats, p_len, pitch, pitchf, sid, skip_head, return_length, formant_length):
+                captured["feats"] = feats.clone()
+                return torch.zeros(return_length * 400, dtype=torch.float32, device=feats.device)
+
+        mock_index = MagicMock()
+        pipe = Pipeline(
+            embedder=DummyEmbedder(),
+            inferencer=CaptureInferencer(),
+            pitchExtractor=MagicMock(),
+            index=mock_index,
+            index_reconstruct=torch.ones((4, 16), dtype=torch.float32),
+            use_f0=False,
+            model_sr=40000,
+            embChannels=16,
+        )
+        try:
+            def _osc_gate(q, **_kw):
+                n = q.shape[0]
+                gate = torch.tensor(
+                    [[1.0] if i % 2 == 0 else [0.0] for i in range(n)],
+                    dtype=torch.float32,
+                    device=q.device,
+                )
+                idx_audio = torch.tensor(
+                    [[2.0] if i % 2 == 0 else [0.0] for i in range(n)],
+                    dtype=torch.float32,
+                    device=q.device,
+                ).expand_as(q)
+                return idx_audio, gate
+
+            with patch.object(pipe, "_search_index_with_gate", side_effect=_osc_gate):
+                pipe.exec(
+                    sid=0,
+                    audio=torch.zeros(40 * 160, dtype=torch.float32),
+                    pitch=None,
+                    pitchf=None,
+                    f0_up_key=0.0,
+                    index_rate=1.0,
+                    audio_feats_len=40,
+                    silence_front=0,
+                    embOutputLayer=9,
+                    useFinalProj=True,
+                    skip_head=24,
+                    return_length=16,
+                    protect=0.5,
+                    index_smooth=1.0,
+                )
+            # Gate [1,0,...] smoothed first -> 0.5; multiplied by [2,0,...] -> [1,0,...];
+            # delta smoothed -> 0.5 in interior (without gate smoothing, product [2,0,...] would yield 1.0)
+            interior_feats = captured["feats"][0, 8:-8, 0]
+            self.assertTrue(torch.allclose(interior_feats, torch.full_like(interior_feats, 0.5), atol=1e-4))
+        finally:
+            pipe._executor.shutdown(wait=True)
+
+    def test_index_cross_chunk_left_padding_and_reset(self):
+        torch.manual_seed(7)
+        full_seq = torch.randn(20, 8, dtype=torch.float32)
+        full_smoothed = Pipeline._smooth_index_temporal(full_seq, smooth=0.6)
+
+        hop = 4
+        chunk1 = full_seq[:12]
+        chunk2 = full_seq[hop:]
+        _ = Pipeline._smooth_index_temporal(chunk1, smooth=0.6)
+        chunk2_smoothed = Pipeline._smooth_index_temporal(chunk2, smooth=0.6, prev_seq=chunk1, hop_20ms=hop)
+
+        # Boundary frames (first two frames of chunk2) must match the single-pass continuous result
+        self.assertTrue(torch.allclose(chunk2_smoothed[:2], full_smoothed[hop : hop + 2], atol=1e-5))
+
+        # reset_index_state clears cached tensors
+        pipe = Pipeline.__new__(Pipeline)
+        pipe._prev_index_delta_raw = full_seq
+        pipe._prev_index_gate = full_seq[:, :1]
+        pipe.reset_index_state()
+        self.assertIsNone(pipe._prev_index_delta_raw)
+        self.assertIsNone(pipe._prev_index_gate)
+
+    def test_faiss_ivf_nprobe_minimum_enforced(self):
+        import faiss
+
+        rng = np.random.default_rng(123)
+        xb = rng.standard_normal((256, 8)).astype(np.float32)
+
+        quantizer = faiss.IndexFlatL2(8)
+        ivf = faiss.IndexIVFFlat(quantizer, 8, 64)
+        ivf.train(xb)
+        ivf.add(xb)
+        ivf.nprobe = 1
+        Pipeline._ensure_ivf_nprobe(ivf, min_nprobe=32)
+        self.assertEqual(ivf.nprobe, 32)
+
+        # Small nlist clamps to nlist
+        quantizer_small = faiss.IndexFlatL2(8)
+        ivf_small = faiss.IndexIVFFlat(quantizer_small, 8, 8)
+        ivf_small.train(xb)
+        ivf_small.add(xb)
+        ivf_small.nprobe = 1
+        Pipeline._ensure_ivf_nprobe(ivf_small, min_nprobe=32)
+        self.assertEqual(ivf_small.nprobe, 8)
+
+        # Non-IVF flat index does not raise
+        flat = faiss.IndexFlatL2(8)
+        Pipeline._ensure_ivf_nprobe(flat, min_nprobe=32)
 
     def test_calibration_formant_shift_synergy(self):
         captured_exec = {}
