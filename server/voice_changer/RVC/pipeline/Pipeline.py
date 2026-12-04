@@ -77,6 +77,7 @@ class Pipeline:
         # GPU-resident FAISS replacement for Windows/MPS when faiss-gpu is unavailable
         self.use_torch_gpu_index = False
         self._gpu_index_norms: Optional[torch.Tensor] = None
+        self._gpu_index_norms_match: Optional[torch.Tensor] = None
         if self.use_index and not self.use_gpu_index and self.device.type in ('cuda', 'mps'):
             try:
                 index_dtype = torch.float16 if self.dtype == torch.bfloat16 else self.dtype
@@ -90,6 +91,8 @@ class Pipeline:
                     end = min(start + chunk_sz, ntotal)
                     norms[start:end] = torch.sum(self.index_reconstruct[start:end].float() ** 2, dim=1)
                 self._gpu_index_norms = norms
+                if index_dtype == torch.float32 or (ntotal > 0 and float(norms.max().item()) < 30000.0):
+                    self._gpu_index_norms_match = norms.to(dtype=index_dtype).unsqueeze(0).contiguous()
                 self.use_torch_gpu_index = True
                 logger.info(
                     f"Enabled zero-copy PyTorch GPU index search ({ntotal} vectors, dtype={index_dtype})."
@@ -98,6 +101,7 @@ class Pipeline:
                 logger.warning(f"Failed to prepare PyTorch GPU index search, falling back to CPU FAISS: {e}")
                 self.use_torch_gpu_index = False
                 self._gpu_index_norms = None
+                self._gpu_index_norms_match = None
 
         self.settings = None
         self.last_f0_smoothed: Optional[float] = None
@@ -118,6 +122,7 @@ class Pipeline:
         # Persistent device streams from DeviceManager
         self._pitch_stream = self.device_manager.pitch_stream
         self._embedder_stream = self.device_manager.embedder_stream
+        self._infer_stream = self.device_manager.infer_stream
 
         # Cached small scalar tensors & formant resamplers
         self._cached_plen_val: Optional[int] = None
@@ -227,41 +232,44 @@ class Pipeline:
         eff_semi = min(3.0, max_gap_semitones) if is_singing else max_gap_semitones
 
         x = f0.float().clone()
-        orig = x.clone()
-        max_ratio = 2.0 ** (eff_semi / 12.0)
-        inv_max_ratio = 1.0 / max_ratio
+        voiced = x > 0
+        unvoiced = ~voiced
+        log_orig = torch.log(x.clamp_min(1e-6))
+        log_max_ratio = math.log(2.0 ** (eff_semi / 12.0))
 
-        # Step A: Bridge short V-UV-V gaps (1..3 frames) using immutable `orig` masks
+        # Step A: Bridge short V-UV-V gaps (1..3 frames) using cached masks and log pitches
         if eff_gaps >= 1 and T >= 3:
-            l1, m1, r1 = orig[:-2], orig[1:-1], orig[2:]
-            ratio1 = r1 / torch.clamp(l1, min=1e-6)
-            mask1 = (l1 > 0) & (m1 == 0) & (r1 > 0) & (ratio1 >= inv_max_ratio) & (ratio1 <= max_ratio)
-            interp1 = torch.sqrt(torch.clamp(l1 * r1, min=1e-12))
+            mask1 = (
+                voiced[:-2]
+                & unvoiced[1:-1]
+                & voiced[2:]
+                & ((log_orig[2:] - log_orig[:-2]).abs() <= log_max_ratio)
+            )
+            interp1 = torch.exp(0.5 * (log_orig[:-2] + log_orig[2:]))
             x[1:-1] = torch.where(mask1, interp1, x[1:-1])
 
         if eff_gaps >= 2 and T >= 4:
-            l2, m2a, m2b, r2 = orig[:-3], orig[1:-2], orig[2:-1], orig[3:]
-            ratio2 = r2 / torch.clamp(l2, min=1e-6)
-            mask2 = (l2 > 0) & (m2a == 0) & (m2b == 0) & (r2 > 0) & (ratio2 >= inv_max_ratio) & (ratio2 <= max_ratio)
-            log_l2 = torch.log(torch.clamp(l2, min=1e-6))
-            log_r2 = torch.log(torch.clamp(r2, min=1e-6))
+            log_l2, log_r2 = log_orig[:-3], log_orig[3:]
+            mask2 = (
+                voiced[:-3]
+                & unvoiced[1:-2]
+                & unvoiced[2:-1]
+                & voiced[3:]
+                & ((log_r2 - log_l2).abs() <= log_max_ratio)
+            )
             x[1:-2] = torch.where(mask2, torch.exp((2.0 / 3.0) * log_l2 + (1.0 / 3.0) * log_r2), x[1:-2])
             x[2:-1] = torch.where(mask2, torch.exp((1.0 / 3.0) * log_l2 + (2.0 / 3.0) * log_r2), x[2:-1])
 
         if eff_gaps >= 3 and T >= 5:
-            l3, m3a, m3b, m3c, r3 = orig[:-4], orig[1:-3], orig[2:-2], orig[3:-1], orig[4:]
-            ratio3 = r3 / torch.clamp(l3, min=1e-6)
+            log_l3, log_r3 = log_orig[:-4], log_orig[4:]
             mask3 = (
-                (l3 > 0)
-                & (m3a == 0)
-                & (m3b == 0)
-                & (m3c == 0)
-                & (r3 > 0)
-                & (ratio3 >= inv_max_ratio)
-                & (ratio3 <= max_ratio)
+                voiced[:-4]
+                & unvoiced[1:-3]
+                & unvoiced[2:-2]
+                & unvoiced[3:-1]
+                & voiced[4:]
+                & ((log_r3 - log_l3).abs() <= log_max_ratio)
             )
-            log_l3 = torch.log(torch.clamp(l3, min=1e-6))
-            log_r3 = torch.log(torch.clamp(r3, min=1e-6))
             x[1:-3] = torch.where(mask3, torch.exp(0.75 * log_l3 + 0.25 * log_r3), x[1:-3])
             x[2:-2] = torch.where(mask3, torch.exp(0.50 * log_l3 + 0.50 * log_r3), x[2:-2])
             x[3:-1] = torch.where(mask3, torch.exp(0.25 * log_l3 + 0.75 * log_r3), x[3:-1])
@@ -287,9 +295,8 @@ class Pipeline:
             apply_mask = is_spike
         else:
             apply_mask = all_voiced
-        out = x.clone()
-        out[1:-1] = torch.where(apply_mask, med, mid)
-        return out.to(dtype=f0.dtype)
+        x[1:-1] = torch.where(apply_mask, med, mid)
+        return x.to(dtype=f0.dtype)
 
     def extract_pitch(
         self,
@@ -372,15 +379,12 @@ class Pipeline:
         if auto_tune_effect is not None:
             f0 = self._apply_autotune_tail(f0, auto_tune_effect, hop_frames)
 
-        f0_mel = 1127.0 * torch.log(1.0 + f0 / 700.0)
-        f0_mel = torch.clip(
-            (f0_mel - F0_MEL_MIN) * 254 / (F0_MEL_MAX - F0_MEL_MIN) + 1,
-            1,
-            255,
-            out=f0_mel,
-        )
-        f0_coarse = torch.round(f0_mel, out=f0_mel).long()
-        f0_coarse[f0 == 0] = 0
+        mel_scale = 254.0 / (F0_MEL_MAX - F0_MEL_MIN)
+        mel_bias = 1.0 - F0_MEL_MIN * mel_scale
+        f0_mel = torch.log1p(f0 * (1.0 / 700.0))
+        f0_mel.mul_(1127.0 * mel_scale).add_(mel_bias).clamp_(1.0, 255.0).round_()
+        f0_coarse = f0_mel.long()
+        f0_coarse.masked_fill_(f0 == 0, 0)
 
         if pitch is not None and pitchf is not None:
             if pitch_hop_frames is not None:
@@ -442,16 +446,64 @@ class Pipeline:
         return (1.0 - gate_s * (1.0 - raw_gate)).unsqueeze(-1)
 
     def _search_index_with_gate(
-        self, audio: torch.Tensor, top_k: int = 8, gate_strength: float = 0.35
+        self,
+        audio: torch.Tensor,
+        top_k: int = 8,
+        gate_strength: float = 0.35,
+        search_device: str = "auto",
     ) -> tuple[torch.Tensor, torch.Tensor]:
         top_k = max(1, int(top_k))
         gate_s = max(0.0, min(1.0, float(gate_strength)))
+        mode = str(search_device).strip().lower()
         q_f32 = audio.float()
         q_norms = torch.sum(q_f32 ** 2, dim=1, keepdim=True)
-        if self.use_torch_gpu_index and self._gpu_index_norms is not None:
+        use_torch_gpu = (
+            mode != "cpu"
+            and self.use_torch_gpu_index
+            and self._gpu_index_norms is not None
+        )
+        if use_torch_gpu:
             q_match = audio.to(dtype=self.index_reconstruct.dtype)
             ntotal = self.index_reconstruct.shape[0]
             k_eff = min(top_k, ntotal)
+            norms_match = getattr(self, "_gpu_index_norms_match", None)
+
+            if norms_match is not None:
+                if ntotal <= 131072:
+                    partial = torch.addmm(
+                        norms_match, q_match, self.index_reconstruct.t(), beta=1.0, alpha=-2.0
+                    )
+                    _, ix = torch.topk(partial, k=k_eff, dim=1, largest=False)
+                else:
+                    chunk_sz = 65536
+                    cand_scores = []
+                    cand_indices = []
+                    for start in range(0, ntotal, chunk_sz):
+                        end = min(start + chunk_sz, ntotal)
+                        partial = torch.addmm(
+                            norms_match[:, start:end],
+                            q_match,
+                            self.index_reconstruct[start:end].t(),
+                            beta=1.0,
+                            alpha=-2.0,
+                        )
+                        sc, idx = torch.topk(partial, k=min(k_eff, end - start), dim=1, largest=False)
+                        cand_scores.append(sc)
+                        cand_indices.append(idx + start)
+                    all_scores = torch.cat(cand_scores, dim=1)
+                    all_indices = torch.cat(cand_indices, dim=1)
+                    _, pos = torch.topk(all_scores, k=k_eff, dim=1, largest=False)
+                    ix = torch.gather(all_indices, 1, pos)
+
+                cand = self.index_reconstruct[ix].float()
+                dots_k = torch.sum(q_f32.unsqueeze(1) * cand, dim=2)
+                score = (q_norms + self._gpu_index_norms[ix] - 2.0 * dots_k).clamp_min_(1e-8)
+                gate = self._compute_index_gate(score, q_norms, gate_s, self.device)
+                if k_eff == 1:
+                    return cand[:, 0].to(dtype=self.index_reconstruct.dtype), gate
+                weight = torch.square(1.0 / (score + 1e-6))
+                weight.div_(weight.sum(dim=1, keepdim=True))
+                return torch.sum(cand * weight.unsqueeze(2), dim=1), gate
 
             if ntotal <= 131072:
                 dots = torch.matmul(q_match, self.index_reconstruct.t()).float()
@@ -554,6 +606,7 @@ class Pipeline:
         index_top_k: int = 8,
         index_gate_strength: float = 0.35,
         index_smooth: float = 0.15,
+        index_search_device: str = "auto",
     ) -> torch.Tensor:
         with Timer2("Pipeline-Exec", False) as t:
             assert audio.dim() == 1, audio.dim()
@@ -647,98 +700,116 @@ class Pipeline:
             feats = torch.cat((feats, feats[:, -1:, :]), 1)
             t.record("extract-pitch-and-feats")
 
-            # Index feature retrieval & protect blending (single upscale)
-            is_active_index = self.use_index and index_rate > 0
-            use_protect = protect < 0.5
+            def _run_infer_stage(
+                feats_in: torch.Tensor,
+                pitch_in: torch.Tensor | None,
+                pitchf_in: torch.Tensor | None,
+                voicing_conf_in: torch.Tensor | None,
+            ) -> torch.Tensor:
+                # Index feature retrieval & protect blending (single upscale)
+                is_active_index = self.use_index and index_rate > 0
+                use_protect = protect < 0.5
 
-            if is_active_index:
-                flow_head = max(skip_head - 24, 0)
-                skip_offset = flow_head // 2
-                feats_orig_slice = feats[0, skip_offset:]
-                index_audio, index_gate = self._search_index_with_gate(
-                    feats_orig_slice.float(),
-                    top_k=index_top_k,
-                    gate_strength=index_gate_strength,
-                )
-                delta_raw = (index_audio.to(dtype=feats.dtype) - feats_orig_slice) * index_gate.to(dtype=feats.dtype)
-                smooth_clamped = max(0.0, min(1.0, float(index_smooth)))
-                if smooth_clamped > 1e-6 and delta_raw.shape[0] >= 3:
-                    side_w = 0.25 * smooth_clamped
-                    center_w = 1.0 - 2.0 * side_w
-                    d_pad = F.pad(
-                        delta_raw.transpose(0, 1).unsqueeze(0), (1, 1), mode="replicate"
-                    ).squeeze(0).transpose(0, 1)
-                    delta_raw = side_w * d_pad[:-2] + center_w * d_pad[1:-1] + side_w * d_pad[2:]
+                if is_active_index:
+                    flow_head = max(skip_head - 24, 0)
+                    skip_offset = flow_head // 2
+                    feats_orig_slice = feats_in[0, skip_offset:]
+                    index_audio, index_gate = self._search_index_with_gate(
+                        feats_orig_slice.float(),
+                        top_k=index_top_k,
+                        gate_strength=index_gate_strength,
+                        search_device=index_search_device,
+                    )
+                    delta_raw = (index_audio.to(dtype=feats_in.dtype) - feats_orig_slice) * index_gate.to(dtype=feats_in.dtype)
+                    smooth_clamped = max(0.0, min(1.0, float(index_smooth)))
+                    if smooth_clamped > 1e-6 and delta_raw.shape[0] >= 3:
+                        side_w = 0.25 * smooth_clamped
+                        center_w = 1.0 - 2.0 * side_w
+                        d_pad = F.pad(
+                            delta_raw.transpose(0, 1).unsqueeze(0), (1, 1), mode="replicate"
+                        ).squeeze(0).transpose(0, 1)
+                        delta_raw = side_w * d_pad[:-2] + center_w * d_pad[1:-1] + side_w * d_pad[2:]
 
-                if self.use_f0 and use_protect:
-                    delta = delta_raw.unsqueeze(0)
-                    feats = self._upscale(feats)[:, :audio_feats_len, :]
-                    pitch = pitch[:, -audio_feats_len:]
-                    pitchf = pitchf[:, -audio_feats_len:]
-                    voicing_conf = voicing_conf[:, -audio_feats_len:]
+                    if self.use_f0 and use_protect:
+                        delta = delta_raw.unsqueeze(0)
+                        feats_in = self._upscale(feats_in)[:, :audio_feats_len, :]
+                        pitch_in = pitch_in[:, -audio_feats_len:]
+                        pitchf_in = pitchf_in[:, -audio_feats_len:]
+                        voicing_conf_in = voicing_conf_in[:, -audio_feats_len:]
 
-                    up_start = skip_offset * 2
-                    rem = audio_feats_len - up_start
-                    if rem > 0:
-                        delta_up = self._upscale(delta)[:, :rem, :]
-                        conf_slice = voicing_conf[:, up_start:audio_feats_len].clamp(0.0, 1.0)
-                        pitchff = (protect + (1.0 - protect) * conf_slice).to(dtype=feats.dtype).unsqueeze(-1)
-                        feats[:, up_start:audio_feats_len, :] = (
-                            feats[:, up_start:audio_feats_len, :]
-                            + delta_up * (index_rate * pitchff)
-                        )
+                        up_start = skip_offset * 2
+                        rem = audio_feats_len - up_start
+                        if rem > 0:
+                            delta_up = self._upscale(delta)[:, :rem, :]
+                            conf_slice = voicing_conf_in[:, up_start:audio_feats_len].clamp(0.0, 1.0)
+                            pitchff = (protect + (1.0 - protect) * conf_slice).to(dtype=feats_in.dtype).unsqueeze(-1)
+                            feats_in[:, up_start:audio_feats_len, :] = (
+                                feats_in[:, up_start:audio_feats_len, :]
+                                + delta_up * (index_rate * pitchff)
+                            )
+                    else:
+                        feats_in[0, skip_offset:] = feats_orig_slice + delta_raw * index_rate
+                        feats_in = self._upscale(feats_in)[:, :audio_feats_len, :]
+                        if self.use_f0:
+                            pitch_in = pitch_in[:, -audio_feats_len:]
+                            pitchf_in = pitchf_in[:, -audio_feats_len:]
                 else:
-                    feats[0, skip_offset:] = feats_orig_slice + delta_raw * index_rate
-                    feats = self._upscale(feats)[:, :audio_feats_len, :]
+                    feats_in = self._upscale(feats_in)[:, :audio_feats_len, :]
                     if self.use_f0:
-                        pitch = pitch[:, -audio_feats_len:]
-                        pitchf = pitchf[:, -audio_feats_len:]
+                        pitch_in = pitch_in[:, -audio_feats_len:]
+                        pitchf_in = pitchf_in[:, -audio_feats_len:]
+
+                p_len = self._get_cached_plen(audio_feats_len)
+                sid_t = self._get_cached_sid(sid)
+                pitchf_infer = (
+                    pitchf_in * (formant_length / float(return_length))
+                    if (self.use_f0 and pitchf_in is not None and formant_length != return_length and return_length > 0)
+                    else pitchf_in
+                )
+                t.record("mid-precess")
+
+                out = self.inferencer.infer(
+                    feats_in, p_len, pitch_in, pitchf_infer, sid_t, skip_head, return_length, formant_length
+                ).float()
+                t.record("infer")
+
+                target_sr = int(output_sr) if (output_sr is not None and int(output_sr) > 0) else int(self.model_sr)
+                orig_num = int(scaled_window) * int(self.model_sr)
+                new_num = int(self.model_window) * int(target_sr)
+                g = math.gcd(orig_num, new_num)
+                orig_r, new_r = orig_num // g, new_num // g
+
+                if orig_r != new_r and return_length > 0 and out.numel() > 0:
+                    resampler_key = (orig_r, new_r)
+                    resampler = self._formant_resamplers.get(resampler_key)
+                    if resampler is None:
+                        if len(self._formant_resamplers) >= 32:
+                            self._formant_resamplers.clear()
+                        resampler = ReflectKaiserResampler(
+                            orig_freq=orig_r,
+                            new_freq=new_r,
+                        ).to(self.device)
+                        self._formant_resamplers[resampler_key] = resampler
+                    if scaled_window != self.model_window:
+                        slice_len = min(out.shape[-1], return_length * scaled_window)
+                        out = resampler(out[:slice_len])
+                    else:
+                        out = resampler(out)
+                    target_len = max(1, int(round(return_length * (self.model_window / float(self.model_sr)) * target_sr)))
+                    if out.shape[-1] > target_len:
+                        out = out[:target_len]
+                    elif out.shape[-1] < target_len:
+                        out = F.pad(out, (0, target_len - out.shape[-1]))
+                return out
+
+            infer_stream = getattr(self, "_infer_stream", None)
+            if infer_stream is not None:
+                cur_stream = torch.cuda.current_stream(self.device)
+                infer_stream.wait_stream(cur_stream)
+                with torch.cuda.stream(infer_stream):
+                    out_audio = _run_infer_stage(feats, pitch, pitchf, voicing_conf)
+                cur_stream.wait_stream(infer_stream)
             else:
-                feats = self._upscale(feats)[:, :audio_feats_len, :]
-                if self.use_f0:
-                    pitch = pitch[:, -audio_feats_len:]
-                    pitchf = pitchf[:, -audio_feats_len:]
-
-            p_len = self._get_cached_plen(audio_feats_len)
-            sid_t = self._get_cached_sid(sid)
-            pitchf_infer = (
-                pitchf * (formant_length / float(return_length))
-                if (self.use_f0 and pitchf is not None and formant_length != return_length and return_length > 0)
-                else pitchf
-            )
-            t.record("mid-precess")
-
-            out_audio = self.inferencer.infer(
-                feats, p_len, pitch, pitchf_infer, sid_t, skip_head, return_length, formant_length
-            ).float()
-            t.record("infer")
-
-            target_sr = int(output_sr) if (output_sr is not None and int(output_sr) > 0) else int(self.model_sr)
-            orig_num = int(scaled_window) * int(self.model_sr)
-            new_num = int(self.model_window) * int(target_sr)
-            g = math.gcd(orig_num, new_num)
-            orig_r, new_r = orig_num // g, new_num // g
-
-            if orig_r != new_r and return_length > 0 and out_audio.numel() > 0:
-                resampler_key = (orig_r, new_r)
-                resampler = self._formant_resamplers.get(resampler_key)
-                if resampler is None:
-                    if len(self._formant_resamplers) >= 32:
-                        self._formant_resamplers.clear()
-                    resampler = ReflectKaiserResampler(
-                        orig_freq=orig_r,
-                        new_freq=new_r,
-                    ).to(self.device)
-                    self._formant_resamplers[resampler_key] = resampler
-                if scaled_window != self.model_window:
-                    slice_len = min(out_audio.shape[-1], return_length * scaled_window)
-                    out_audio = resampler(out_audio[:slice_len])
-                else:
-                    out_audio = resampler(out_audio)
-                target_len = max(1, int(round(return_length * (self.model_window / float(self.model_sr)) * target_sr)))
-                if out_audio.shape[-1] > target_len:
-                    out_audio = out_audio[:target_len]
-                elif out_audio.shape[-1] < target_len:
-                    out_audio = F.pad(out_audio, (0, target_len - out_audio.shape[-1]))
+                out_audio = _run_infer_stage(feats, pitch, pitchf, voicing_conf)
 
         return out_audio

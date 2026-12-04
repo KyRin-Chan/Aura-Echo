@@ -374,6 +374,7 @@ class VoiceChangerSettings:
     _indexTopK: int = 8
     _indexGateStrength: float = 0.35
     _indexSmooth: float = 0.15
+    _indexSearchDevice: str = "auto"
     _protect: float = 0.33
     _silenceFront: int = 1
 
@@ -466,6 +467,16 @@ class VoiceChangerSettings:
             self._indexSmooth = max(0.0, min(1.0, float(val)))
         except (ValueError, TypeError):
             pass
+
+    @property
+    def indexSearchDevice(self) -> str:
+        return self._indexSearchDevice
+
+    @indexSearchDevice.setter
+    def indexSearchDevice(self, val: Any):
+        normalized = str(val).strip().lower()
+        if normalized in ("auto", "gpu", "cpu"):
+            self._indexSearchDevice = normalized
 
     @property
     def protect(self):

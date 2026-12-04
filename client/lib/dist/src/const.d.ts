@@ -136,6 +136,7 @@ export declare const ServerSettingKey: {
     readonly indexTopK: "indexTopK";
     readonly indexGateStrength: "indexGateStrength";
     readonly indexSmooth: "indexSmooth";
+    readonly indexSearchDevice: "indexSearchDevice";
     readonly protect: "protect";
     readonly forceFp32: "forceFp32";
     readonly disableJit: "disableJit";
@@ -222,6 +223,7 @@ export type VoiceChangerServerSetting = {
     indexTopK: number;
     indexGateStrength: number;
     indexSmooth: number;
+    indexSearchDevice: "auto" | "gpu" | "cpu";
     protect: number;
     silenceFront: number;
     forceFp32: number;

@@ -3441,6 +3441,121 @@ class TestAudioPipelineQuality(unittest.TestCase):
         self.assertAlmostEqual(float(gate_out_full.item()), 0.0, places=4)
         self.assertAlmostEqual(float(gate_out_off.item()), 1.0, places=4)
 
+    def test_index_search_device_setting_and_dispatch(self):
+        settings = VoiceChangerSettings()
+        self.assertEqual(settings.indexSearchDevice, "auto")
+
+        settings.indexSearchDevice = "CPU"
+        self.assertEqual(settings.indexSearchDevice, "cpu")
+        settings.indexSearchDevice = "Gpu"
+        self.assertEqual(settings.indexSearchDevice, "gpu")
+        settings.indexSearchDevice = "invalid_backend"
+        self.assertEqual(settings.indexSearchDevice, "gpu")
+        settings.indexSearchDevice = "auto"
+        self.assertEqual(settings.indexSearchDevice, "auto")
+
+        pipe = Pipeline.__new__(Pipeline)
+        pipe.device = torch.device("cpu")
+        pipe.use_gpu_index = False
+        pipe.use_torch_gpu_index = True
+        pipe.index_reconstruct = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=torch.float32)
+        pipe._gpu_index_norms = torch.sum(pipe.index_reconstruct ** 2, dim=1)
+
+        mock_index = MagicMock()
+        mock_index.ntotal = 2
+        mock_index.search.return_value = (
+            torch.tensor([[0.0]], dtype=torch.float32),
+            torch.tensor([[0]], dtype=torch.int64),
+        )
+        pipe.index = mock_index
+
+        q = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float32)
+
+        # Auto and GPU modes should use the PyTorch GPU path without calling CPU FAISS
+        out_auto, _ = pipe._search_index_with_gate(q, top_k=1, search_device="auto")
+        out_gpu, _ = pipe._search_index_with_gate(q, top_k=1, search_device="gpu")
+        self.assertEqual(mock_index.search.call_count, 0)
+        self.assertTrue(torch.allclose(out_auto, pipe.index_reconstruct[0]))
+        self.assertTrue(torch.allclose(out_gpu, pipe.index_reconstruct[0]))
+
+        # CPU mode should bypass use_torch_gpu_index and call self.index.search
+        out_cpu, _ = pipe._search_index_with_gate(q, top_k=1, search_device="cpu")
+        self.assertEqual(mock_index.search.call_count, 1)
+        self.assertTrue(torch.allclose(out_cpu, pipe.index_reconstruct[0]))
+
+    def test_realtime_gc_scheduler_idle_and_safety_cap(self):
+        import gc
+        from voice_changer.utils.RealtimeGC import RealtimeGCScheduler
+
+        was_enabled = gc.isenabled()
+        gc.enable()
+        sched = RealtimeGCScheduler(
+            min_voiced_for_idle_gc=3,
+            min_idle_interval_sec=0.0,
+            safety_gen0_chunks=5,
+            safety_gen1_chunks=10,
+            safety_max_interval_sec=999.0,
+        )
+        try:
+            sched.begin_voiced()
+            self.assertFalse(gc.isenabled())
+
+            # Before safety cap, end_voiced does not collect
+            for _ in range(4):
+                self.assertEqual(sched.end_voiced(), 0)
+
+            # On idle frame after >=3 voiced chunks, gc.collect runs and resets counter
+            with patch("voice_changer.utils.RealtimeGC.gc.collect", return_value=7) as mock_collect:
+                self.assertEqual(sched.on_idle_frame(), 7)
+                mock_collect.assert_called_once_with()
+                # Immediate second idle frame with 0 voiced chunks should not collect
+                self.assertEqual(sched.on_idle_frame(), 0)
+
+            # Safety cap triggers gen0 at 5 chunks and gen1 at 10 chunks
+            with patch("voice_changer.utils.RealtimeGC.gc.collect", return_value=3) as mock_collect:
+                for _ in range(5):
+                    sched.end_voiced()
+                mock_collect.assert_called_once_with(0)
+                for _ in range(5):
+                    sched.end_voiced()
+                self.assertEqual(mock_collect.call_args_list[-1].args, (1,))
+
+            sched.restore()
+            self.assertTrue(gc.isenabled())
+        finally:
+            sched.restore()
+            if was_enabled:
+                gc.enable()
+            else:
+                gc.disable()
+
+    def test_fused_addmm_gpu_index_search_matches_exact(self):
+        torch.manual_seed(42)
+        bank = torch.randn(32, 16, dtype=torch.float32)
+        queries = bank[:5] + 0.05 * torch.randn(5, 16, dtype=torch.float32)
+
+        pipe_ref = Pipeline.__new__(Pipeline)
+        pipe_ref.device = torch.device("cpu")
+        pipe_ref.use_gpu_index = False
+        pipe_ref.use_torch_gpu_index = True
+        pipe_ref.index_reconstruct = bank.clone()
+        pipe_ref._gpu_index_norms = torch.sum(bank ** 2, dim=1)
+        pipe_ref._gpu_index_norms_match = None
+
+        pipe_fused = Pipeline.__new__(Pipeline)
+        pipe_fused.device = torch.device("cpu")
+        pipe_fused.use_gpu_index = False
+        pipe_fused.use_torch_gpu_index = True
+        pipe_fused.index_reconstruct = bank.clone()
+        pipe_fused._gpu_index_norms = pipe_ref._gpu_index_norms.clone()
+        pipe_fused._gpu_index_norms_match = pipe_ref._gpu_index_norms.unsqueeze(0).contiguous()
+
+        for k in (1, 2, 8):
+            out_ref, gate_ref = pipe_ref._search_index_with_gate(queries, top_k=k, gate_strength=0.35)
+            out_fused, gate_fused = pipe_fused._search_index_with_gate(queries, top_k=k, gate_strength=0.35)
+            self.assertTrue(torch.allclose(out_ref, out_fused, atol=1e-5))
+            self.assertTrue(torch.allclose(gate_ref, gate_fused, atol=1e-5))
+
     def test_calibration_formant_shift_synergy(self):
         captured_exec = {}
 

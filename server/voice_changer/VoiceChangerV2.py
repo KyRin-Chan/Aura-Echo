@@ -11,6 +11,7 @@ from Exceptions import VoiceChangerIsNotSelectedException
 from voice_changer.common.AudioDSP import AdaptiveNoiseGate, StatefulAutoGainControl, StatefulPeakLimiter, soft_knee_limit_np
 from voice_changer.common.deviceManager.DeviceManager import DeviceManager
 from voice_changer.IORecorder import IORecorder
+from voice_changer.utils.RealtimeGC import RealtimeGCScheduler
 from voice_changer.utils.Timer import Timer2
 from voice_changer.utils.VoiceChangerModel import AudioInOutFloat, VoiceChangerModel
 from voice_changer.VoiceChangerSettings import VoiceChangerSettings
@@ -51,6 +52,15 @@ class VoiceChangerV2:
         self._pt_was_gated_open: bool = False
         self._pt_resampler = None
         self._vc_dirty: bool = False
+        self._gc_scheduler = RealtimeGCScheduler()
+
+    def __del__(self):
+        scheduler = getattr(self, "_gc_scheduler", None)
+        if scheduler is not None:
+            try:
+                scheduler.restore()
+            except Exception:
+                pass
 
     def begin_batch_update(self) -> None:
         self._suppress_warmup += 1
@@ -420,6 +430,7 @@ class VoiceChangerV2:
         else:
             mixed_np = self._apply_agc_np(gated_np)
             mixed_np = self._apply_limiter_np(mixed_np)
+        self._gc_scheduler.on_idle_frame()
         return mixed_np, vol
 
     def process_audio(self, audio_in: AudioInOutFloat) -> tuple[AudioInOutFloat, float]:
@@ -441,12 +452,14 @@ class VoiceChangerV2:
                 audio_in, sample_rate=self.settings.inputSampleRate
             )
 
+        self._gc_scheduler.begin_voiced()
         audio, vol = self.vcmodel.inference(audio_in)
         out_block_size = self._compute_out_block_size(block_size)
 
         if audio is None:
             mixed_np = self._flush_silence_sola_np(out_block_size)
             mixed_np = self._apply_post_cpu_chain(mixed_np, out_block_size)
+            self._gc_scheduler.on_idle_frame()
             return mixed_np, vol
 
         # Single-sync SOLA alignment
@@ -455,13 +468,14 @@ class VoiceChangerV2:
             is_cold_start = True
             sola_offset = 0
         else:
-            sola_energy = torch.mean(self.sola_buffer ** 2)
+            sola_sum_sq = torch.dot(self.sola_buffer, self.sola_buffer)
+            sola_energy = sola_sum_sq / float(self.crossfade_frame)
             conv_input = audio[None, None, : self.crossfade_frame + self.sola_search_frame]
             cor_nom = F.conv1d(conv_input, self.sola_buffer[None, None, :])
             cor_den = torch.sqrt(F.conv1d(conv_input ** 2, self.sola_ones) + 1e-8)
             scores = cor_nom[0, 0] / cor_den[0, 0]
             best_offset = torch.argmax(scores)
-            sola_l2 = torch.sqrt(torch.sum(self.sola_buffer ** 2) + 1e-8)
+            sola_l2 = torch.sqrt(sola_sum_sq + 1e-8)
             corr_peak = torch.clamp(scores[best_offset] / sola_l2, 0.0, 1.0)
             coherence = torch.clamp((corr_peak - 0.25) / 0.50, 0.0, 1.0)
             is_silent_buf_int, best_offset_val = torch.stack(
@@ -489,13 +503,12 @@ class VoiceChangerV2:
                 )
         else:
             if coherence is not None:
-                win_in = coherence * self.fade_in_window + (1.0 - coherence) * self.fade_in_power_window
-                win_out = coherence * self.fade_out_window + (1.0 - coherence) * self.fade_out_power_window
+                win_in = torch.lerp(self.fade_in_power_window, self.fade_in_window, coherence)
+                win_out = torch.lerp(self.fade_out_power_window, self.fade_out_window, coherence)
             else:
                 win_in = self.fade_in_window
                 win_out = self.fade_out_window
-            audio[: self.crossfade_frame] *= win_in
-            audio[: self.crossfade_frame] += self.sola_buffer * win_out
+            audio[: self.crossfade_frame].mul_(win_in).addcmul_(self.sola_buffer, win_out)
 
         self.sola_buffer[:] = audio[out_block_size : out_block_size + self.crossfade_frame]
         self._was_voiced = True
@@ -509,6 +522,7 @@ class VoiceChangerV2:
         # Single GPU->CPU transfer for the entire pipeline
         mixed_np = mixed.detach().cpu().numpy().astype(np.float32, copy=False)
         mixed_np = self._apply_post_cpu_chain(mixed_np, out_block_size)
+        self._gc_scheduler.end_voiced()
         return mixed_np, vol
 
     def skip_audio(self, audio_in: AudioInOutFloat) -> tuple[AudioInOutFloat, float]:
@@ -526,6 +540,7 @@ class VoiceChangerV2:
         mixed_np = self._flush_silence_sola_np(out_block_size)
         mixed_np = self._apply_post_cpu_chain(mixed_np, out_block_size)
         vol = float(np.sqrt(np.mean(np.square(audio_in, dtype=np.float32)))) if audio_in.size > 0 else 0.0
+        self._gc_scheduler.on_idle_frame()
         return mixed_np, vol
 
     @torch.no_grad()

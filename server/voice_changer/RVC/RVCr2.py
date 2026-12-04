@@ -558,6 +558,7 @@ class RVCr2(VoiceChangerModel):
                     exec_kwargs["index_top_k"] = int(getattr(self.settings, "indexTopK", 8))
                     exec_kwargs["index_gate_strength"] = float(getattr(self.settings, "indexGateStrength", 0.35))
                     exec_kwargs["index_smooth"] = float(getattr(self.settings, "indexSmooth", 0.15))
+                    exec_kwargs["index_search_device"] = str(getattr(self.settings, "indexSearchDevice", "auto"))
 
                 audio_model = self.pipeline.exec(
                     self.settings.dstId,
@@ -701,6 +702,7 @@ class RVCr2(VoiceChangerModel):
                 "index_top_k": int(getattr(self.settings, "indexTopK", 8)),
                 "index_gate_strength": float(getattr(self.settings, "indexGateStrength", 0.35)),
                 "index_smooth": float(getattr(self.settings, "indexSmooth", 0.15)),
+                "index_search_device": str(getattr(self.settings, "indexSearchDevice", "auto")),
             }
             if is_native_pipeline
             else {}

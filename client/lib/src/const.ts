@@ -172,6 +172,7 @@ export const ServerSettingKey = {
     indexTopK: "indexTopK",
     indexGateStrength: "indexGateStrength",
     indexSmooth: "indexSmooth",
+    indexSearchDevice: "indexSearchDevice",
     protect: "protect",
     forceFp32: "forceFp32",
     disableJit: "disableJit",
@@ -271,6 +272,7 @@ export type VoiceChangerServerSetting = {
     indexTopK: number; // RVC
     indexGateStrength: number; // RVC
     indexSmooth: number; // RVC
+    indexSearchDevice: "auto" | "gpu" | "cpu"; // RVC
     protect: number; // RVC
     silenceFront: number; // 0:off, 1:on
     forceFp32: number; // 0:off, 1:on
@@ -461,6 +463,7 @@ export const DefaultServerSetting: ServerInfo = {
     indexTopK: 8,
     indexGateStrength: 0.35,
     indexSmooth: 0.15,
+    indexSearchDevice: "auto",
     protect: 0.5,
     modelSamplingRate: 48000,
     silenceFront: 1,

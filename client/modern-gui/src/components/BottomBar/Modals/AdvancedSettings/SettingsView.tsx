@@ -229,6 +229,13 @@ function SettingsView(): JSX.Element {
     setLocalIndexSmooth(val);
   };
 
+  const handleIndexSearchDeviceChange = async (val: "auto" | "gpu" | "cpu") => {
+    await appState.serverSetting.updateServerSettings({
+      ...appState.serverSetting.serverSetting,
+      indexSearchDevice: val
+    });
+  };
+
   const handlePassThroughConfirmationSkipChange = async (val: boolean) => {
     appState.setVoiceChangerClientSetting({
       ...appState.setting.voiceChangerClientSetting,
@@ -283,6 +290,12 @@ function SettingsView(): JSX.Element {
     { value: 'zh', label: '简体中文' },
     { value: 'en', label: 'English' },
     { value: 'ja', label: '日本語' }
+  ];
+
+  const indexSearchDeviceOptions = [
+    { value: 'auto', label: t('indexSearchDeviceAutoOption') },
+    { value: 'gpu', label: t('indexSearchDeviceGpuOption') },
+    { value: 'cpu', label: t('indexSearchDeviceCpuOption') }
   ];
 
   return (
@@ -541,6 +554,17 @@ function SettingsView(): JSX.Element {
             {trtStatus && !trtStatus.installed && trtStatus.supported && !trtStatus.pendingDelete && (
               <p className="pl-1 text-[11px] text-on-surface-variant/75 leading-snug">{t('tensorRtGoToDownloaderHint')}</p>
             )}
+          </div>
+
+          <div className="pt-2 border-t border-outline-variant/40 space-y-1.5">
+            <MD3Select
+              id="indexSearchDevice"
+              label={t('indexSearchDeviceLabel')}
+              value={appState.serverSetting.serverSetting.indexSearchDevice ?? 'auto'}
+              onChange={(e) => handleIndexSearchDeviceChange(e.target.value as "auto" | "gpu" | "cpu")}
+              options={indexSearchDeviceOptions}
+            />
+            <p className="pl-1 text-[11px] text-on-surface-variant/75 leading-snug">{t('indexSearchDeviceHint')}</p>
           </div>
         </div>
       </div>
