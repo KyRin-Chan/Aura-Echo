@@ -295,6 +295,7 @@ class Pipeline:
         voicing_conf: Optional[torch.Tensor] = None,
         voicing_conf_scratch: Optional[torch.Tensor] = None,
         tail_frames: int = 0,
+        formant_pitch_comp: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if getattr(self.pitchExtractor, "type", "") in ("rmvpe_fcpe", "hpa_rmvpe_fcpe") and hasattr(
             self.pitchExtractor, "extract_with_confidence"
@@ -337,7 +338,7 @@ class Pipeline:
                 tgt_f0_p10=float(pitch_dist_cfg.get("tgt_p10", 0.0)),
                 tgt_f0_p90=float(pitch_dist_cfg.get("tgt_p90", 0.0)),
                 pitch_scale=float(pitch_dist_cfg.get("pitch_scale", 1.0)),
-                pitch_offset_semitones=float(pitch_dist_cfg.get("pitch_offset", 0.0)),
+                pitch_offset_semitones=float(pitch_dist_cfg.get("pitch_offset", 0.0)) - float(formant_pitch_comp),
                 pitch_mode=pitch_mode,
             )
         else:
@@ -739,9 +740,11 @@ class Pipeline:
             scaled_window = max(1, int(math.floor(formant_factor * self.model_window)))
             if scaled_window != self.model_window and return_length > 0:
                 formant_length = max(1, int(math.ceil(return_length * formant_factor)))
+                formant_pitch_comp = effective_formant_shift
                 effective_f0_up_key = f0_up_key - effective_formant_shift
             else:
                 formant_length = return_length
+                formant_pitch_comp = 0.0
                 effective_f0_up_key = f0_up_key
             t.record("pre-process")
 
@@ -784,6 +787,7 @@ class Pipeline:
                                 voicing_conf=voicing_conf,
                                 voicing_conf_scratch=voicing_conf_scratch,
                                 tail_frames=tail_frames,
+                                formant_pitch_comp=formant_pitch_comp,
                             )
                         cur.wait_stream(self._pitch_stream)
                     else:
@@ -799,6 +803,7 @@ class Pipeline:
                             voicing_conf=voicing_conf,
                             voicing_conf_scratch=voicing_conf_scratch,
                             tail_frames=tail_frames,
+                            formant_pitch_comp=formant_pitch_comp,
                         )
                     pitch_ok = True
                 finally:

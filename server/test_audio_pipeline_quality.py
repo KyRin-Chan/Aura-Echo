@@ -2694,6 +2694,94 @@ class TestAudioPipelineQuality(unittest.TestCase):
         finally:
             pipe._executor.shutdown(wait=True)
 
+    def test_calibration_mode_formant_shift_compensates_f0(self):
+        captured_exec = {}
+
+        class DummyEmbedder:
+            def extract_features(self, feats, embOutputLayer=9, useFinalProj=True):
+                return torch.zeros((1, feats.shape[1] // 320, 768), dtype=feats.dtype, device=feats.device)
+
+        class DummyPitchExtractor:
+            def extract(self, audio, sr, window):
+                n_frames = audio.shape[0] // window + 1
+                return torch.full((n_frames,), 120.0, dtype=torch.float32, device=audio.device)
+
+        class DummyInferencer:
+            is_refinegan = False
+
+            def infer(self, feats, p_len, pitch, pitchf, sid, skip_head, return_length, formant_length):
+                captured_exec["pitchf_mean"] = float(pitchf.mean().item())
+                captured_exec["formant_length"] = int(formant_length)
+                captured_exec["return_length"] = int(return_length)
+                return torch.zeros(formant_length * 400, dtype=torch.float32, device=feats.device)
+
+        pipe = Pipeline(
+            embedder=DummyEmbedder(),
+            inferencer=DummyInferencer(),
+            pitchExtractor=DummyPitchExtractor(),
+            index=None,
+            index_reconstruct=None,
+            use_f0=True,
+            model_sr=40000,
+            embChannels=768,
+        )
+
+        try:
+            settings = VoiceChangerSettings()
+            settings.inputSampleRate = 16000
+            settings.outputSampleRate = 40000
+            settings.tran = 12.0
+            settings.formantProfileActive = True
+            settings.formantProfilePitchStats = json.dumps({
+                "src_mean": math.log2(120.0),
+                "src_std": 0.25,
+                "tgt_mean": math.log2(220.0),
+                "tgt_std": 0.20,
+                "tgt_p10": 180.0,
+                "tgt_p90": 270.0,
+            })
+            settings.formantProfilePitchScale = 1.0
+            settings.formantProfilePitchOffset = 0.0
+            settings.formantProfilePitchMode = "speech"
+            settings.formantProfileFormantShift = 2.0
+
+            slot = RVCModelSlot(modelId="0", samplingRate=40000, f0=True, embChannels=768)
+            rvc = RVCr2(slot, settings)
+            rvc.pipeline = pipe
+            rvc.resampler_in = lambda x: x
+            rvc.resampler_out = BypassResampler()
+            rvc.realloc(1600, 1600, 640, 192)
+
+            audio_chunk = np.full(1600, 0.1, dtype=np.float32)
+
+            # Case 1 (speech): formantProfileFormantShift=+2.0 must subtract 2.0 st from F0 prior to formant_length scaling.
+            rvc.inference(audio_chunk, bypass_silence_gate=True)
+            expected_fl_speech = math.ceil(rvc.return_length * (2.0 ** (2.0 / 12.0)))
+            self.assertEqual(captured_exec["formant_length"], expected_fl_speech)
+            expected_pitchf_speech = (
+                220.0 * (2.0 ** (-2.0 / 12.0)) * (expected_fl_speech / float(rvc.return_length))
+            )
+            self.assertAlmostEqual(captured_exec["pitchf_mean"], expected_pitchf_speech, delta=3.0)
+
+            # Case 2 (singing): integer semitone snap (+10 st) + pitchOffset (+1.0 st) - formantShift (-1.5 st).
+            rvc.reset_state()
+            settings.formantProfilePitchMode = "singing"
+            settings.formantProfileFormantShift = -1.5
+            settings.formantProfilePitchOffset = 1.0
+            settings.formantProfilePitchScale = 0.5
+            captured_exec.clear()
+            rvc.inference(audio_chunk, bypass_silence_gate=True)
+            expected_fl_singing = math.ceil(rvc.return_length * (2.0 ** (-1.5 / 12.0)))
+            self.assertEqual(captured_exec["formant_length"], expected_fl_singing)
+            expected_pitchf_singing = (
+                120.0
+                * (2.0 ** ((10.0 + 1.0 - (-1.5)) / 12.0))
+                * (expected_fl_singing / float(rvc.return_length))
+            )
+            self.assertAlmostEqual(captured_exec["pitchf_mean"], expected_pitchf_singing, delta=3.0)
+        finally:
+            pipe._executor.shutdown(wait=True)
+
     def test_analyze_voice_acoustics_uses_pitch_extractor_and_filters_octave_outliers(self):
         sr = 16000
         t = np.arange(sr, dtype=np.float32) / float(sr)
