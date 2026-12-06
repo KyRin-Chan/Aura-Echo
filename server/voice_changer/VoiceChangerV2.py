@@ -1,5 +1,6 @@
 import logging
-from typing import Any, Union
+import math
+from typing import Any, Optional, Union
 
 import numpy as np
 import torch
@@ -347,6 +348,26 @@ class VoiceChangerV2:
 
         return self._apply_limiter_np(mixed_np)
 
+    def _extract_voicing_gate(
+        self, sola_offset: int, out_block_size: int, pre_sola_len: int
+    ) -> Optional[torch.Tensor]:
+        vc_ret = getattr(self.vcmodel, "_last_voicing_conf", None)
+        if (
+            vc_ret is None
+            or not isinstance(vc_ret, torch.Tensor)
+            or vc_ret.numel() == 0
+            or pre_sola_len <= 0
+            or out_block_size <= 0
+        ):
+            return None
+        n_frames = int(vc_ret.shape[0])
+        samples_per_frame = pre_sola_len / float(n_frames)
+        if samples_per_frame <= 0.0:
+            return None
+        i0 = max(0, min(n_frames - 1, int(math.floor(sola_offset / samples_per_frame))))
+        i1 = max(i0 + 1, min(n_frames, int(math.ceil((sola_offset + out_block_size) / samples_per_frame))))
+        return vc_ret[i0:i1]
+
     def _apply_passthrough_gate_np(self, audio_in: np.ndarray) -> tuple[np.ndarray, float]:
         if audio_in.size == 0:
             return np.empty(0, dtype=np.float32), 0.0
@@ -484,6 +505,7 @@ class VoiceChangerV2:
             is_cold_start = bool(is_silent_buf_int)
             sola_offset = 0 if is_cold_start else int(best_offset_val)
 
+        pre_sola_len = int(audio.shape[0])
         audio = audio[sola_offset:]
         needed = out_block_size + self.crossfade_frame
         if audio.shape[0] < needed:
@@ -517,7 +539,8 @@ class VoiceChangerV2:
 
         # Post-filter (minimum-phase formant filter) on SOLA-stitched continuous stream
         if hasattr(self.vcmodel, "formant_filter") and self.vcmodel.formant_filter is not None:
-            mixed = self.vcmodel.formant_filter.apply_post(mixed)
+            voicing_gate = self._extract_voicing_gate(sola_offset, out_block_size, pre_sola_len)
+            mixed = self.vcmodel.formant_filter.apply_post(mixed, voicing_conf=voicing_gate)
 
         # Single GPU->CPU transfer for the entire pipeline
         mixed_np = mixed.detach().cpu().numpy().astype(np.float32, copy=False)

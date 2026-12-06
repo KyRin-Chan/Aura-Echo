@@ -25,6 +25,7 @@ from voice_changer.common.AudioDSP import (
     MinimumPhaseFormantFilter,
     StatefulAutoGainControl,
     StatefulPeakLimiter,
+    _select_uniform_active_audio,
     analyze_voice_acoustics,
     compute_residual_match_eq_curve,
     map_f0_distribution,
@@ -1346,6 +1347,81 @@ class TestAudioPipelineQuality(unittest.TestCase):
             )
             chunk_out = filt.apply_post(torch.from_numpy(speech_like[:1024])).numpy()
             self.assertTrue(np.all(np.isfinite(chunk_out)))
+
+    def test_match_eq_hf_cap_and_voicing_gate(self):
+        sr = 48000
+        n_bins = 1025
+        freqs = np.linspace(0.0, sr / 2.0, n_bins)
+        base_env = np.ones_like(freqs)
+        extreme_tgt = (
+            1.0
+            + 9.0 * np.exp(-0.5 * ((freqs - 2200.0) / 250.0) ** 2)
+            + 9.0 * np.exp(-0.5 * ((freqs - 6000.0) / 350.0) ** 2)
+        )
+        delta_hf, _, _, _ = compute_residual_match_eq_curve(
+            extreme_tgt.tolist(),
+            sr,
+            base_env.tolist(),
+            sr,
+            post_sr=sr,
+            max_db=6.0,
+            hf_max_db=3.0,
+        )
+        f_grid = np.linspace(0.0, sr / 2.0, delta_hf.shape[0])
+        ln_to_db = 20.0 / math.log(10.0)
+        band_2k = (f_grid >= 1800.0) & (f_grid <= 2600.0)
+        band_6k = (f_grid >= 5500.0) & (f_grid <= 6500.0)
+        max_2k_db = float(np.max(np.abs(delta_hf[band_2k])) * ln_to_db)
+        max_6k_db = float(np.max(np.abs(delta_hf[band_6k])) * ln_to_db)
+        self.assertGreater(max_2k_db, 5.0)
+        self.assertLessEqual(max_2k_db, 6.05)
+        self.assertGreater(max_6k_db, 2.0)
+        self.assertLessEqual(max_6k_db, 3.05)
+
+        # Voicing gate: unvoiced chunks stay dry while voiced chunks receive full EQ
+        t = np.arange(1024 * 20, dtype=np.float32) / float(sr)
+        sig = (0.20 * np.sin(2.0 * math.pi * 350.0 * t) + 0.25 * np.sin(2.0 * math.pi * 3000.0 * t)).astype(
+            np.float32
+        )
+        env_base = np.ones_like(freqs)
+        tilt_db = 4.0 * (1.0 / (1.0 + np.exp(-(freqs - 1500.0) / 350.0)) - 0.5)
+        env_tgt = env_base * (10.0 ** (tilt_db / 20.0))
+
+        filt_gated = MinimumPhaseFormantFilter()
+        filt_ref = MinimumPhaseFormantFilter()
+        for f in (filt_gated, filt_ref):
+            f.update_config(
+                active=True,
+                target_env=json.dumps(env_tgt.tolist()),
+                target_sr=sr,
+                input_env=json.dumps(env_base.tolist()),
+                input_sr=sr,
+                strength=1.0,
+                pre_sr=16000,
+                post_sr=sr,
+                device=torch.device("cpu"),
+            )
+
+        out_gated_chunks = []
+        out_ref_chunks = []
+        for idx in range(20):
+            s = idx * 1024
+            chunk = torch.from_numpy(sig[s : s + 1024])
+            vc = torch.zeros(4, dtype=torch.float32) if idx < 10 else torch.ones(4, dtype=torch.float32)
+            og = filt_gated.apply_post(chunk, voicing_conf=vc).numpy()
+            oref = filt_ref.apply_post(chunk, voicing_conf=None).numpy()
+            self.assertTrue(np.all(np.isfinite(og)))
+            out_gated_chunks.append(og)
+            out_ref_chunks.append(oref)
+
+        # Settled unvoiced chunk (idx=9) closely matches dry input
+        dry_unvoiced = sig[9 * 1024 : 10 * 1024]
+        self.assertLess(float(np.max(np.abs(out_gated_chunks[9] - dry_unvoiced))), 0.015)
+
+        # Settled voiced chunk (idx=19) matches ungated reference and differs from dry input
+        dry_voiced = sig[19 * 1024 : 20 * 1024]
+        self.assertLess(float(np.max(np.abs(out_gated_chunks[19] - out_ref_chunks[19]))), 0.015)
+        self.assertGreater(float(np.max(np.abs(out_gated_chunks[19] - dry_voiced))), 0.03)
 
     def test_refinegan_formant_shift_pitch_invariance(self):
         gen = _RefineGANGenerator(
@@ -2824,6 +2900,83 @@ class TestAudioPipelineQuality(unittest.TestCase):
         res = analyze_voice_acoustics(y, sr, max_duration_sec=5.0)
         self.assertGreater(res["f0"], 105.0)
         self.assertLess(res["f0"], 135.0)
+
+    def test_long_sample_uniform_active_selection_and_sublinear_envelope_weighting(self):
+        import inspect
+
+        sr = 16000
+        # 1. <= max_duration_sec is returned untouched
+        y_20 = (0.1 * np.sin(2.0 * math.pi * 150.0 * (np.arange(20 * sr, dtype=np.float32) / sr))).astype(
+            np.float32
+        )
+        self.assertIs(_select_uniform_active_audio(y_20, sr, 30.0), y_20)
+
+        # 2. Leading/trailing silence is trimmed so 30s active speech inside 40s file is preserved
+        sil_5 = np.zeros(5 * sr, dtype=np.float32)
+        act_30 = (0.2 * np.sin(2.0 * math.pi * 160.0 * (np.arange(30 * sr, dtype=np.float32) / sr))).astype(
+            np.float32
+        )
+        y_40 = np.concatenate([sil_5, act_30, sil_5])
+        trimmed = _select_uniform_active_audio(y_40, sr, 30.0)
+        self.assertGreaterEqual(trimmed.shape[0], int(29.0 * sr))
+        self.assertLessEqual(trimmed.shape[0], int(30.5 * sr))
+        self.assertGreater(float(np.sqrt(np.mean(trimmed[:sr] ** 2))), 0.05)
+        self.assertGreater(float(np.sqrt(np.mean(trimmed[-sr:] ** 2))), 0.05)
+
+        # 3. Very long audio with end loud burst samples across full active span rather than locking on burst
+        t_42 = np.arange(42 * sr, dtype=np.float32) / float(sr)
+        y_42 = (0.08 * np.sin(2.0 * math.pi * 130.0 * t_42)).astype(np.float32)
+        t_3 = np.arange(3 * sr, dtype=np.float32) / float(sr)
+        y_burst_end = (0.65 * np.sin(2.0 * math.pi * 400.0 * t_3)).astype(np.float32)
+        sampled = _select_uniform_active_audio(np.concatenate([y_42, y_burst_end]), sr, 12.0)
+        self.assertAlmostEqual(sampled.shape[0] / float(sr), 12.0, delta=0.2)
+        self.assertLess(float(np.sqrt(np.mean(sampled[: 4 * sr] ** 2))), 0.12)
+
+        # 4. P75-capped sublinear RMS weighting prevents a short loud bright burst from hijacking centroid
+        t_12 = np.arange(12 * sr, dtype=np.float32) / float(sr)
+        y_clean = (
+            0.12 * np.sin(2.0 * math.pi * 140.0 * t_12)
+            + 0.06 * np.sin(2.0 * math.pi * 280.0 * t_12)
+            + 0.03 * np.sin(2.0 * math.pi * 420.0 * t_12)
+        ).astype(np.float32)
+        t_2 = np.arange(2 * sr, dtype=np.float32) / float(sr)
+        y_bright_burst = (
+            0.05 * np.sin(2.0 * math.pi * 140.0 * t_2)
+            + 0.65 * np.sin(2.0 * math.pi * 2800.0 * t_2)
+        ).astype(np.float32)
+        res_clean = analyze_voice_acoustics(y_clean, sr, max_duration_sec=30.0)
+        res_with_burst = analyze_voice_acoustics(
+            np.concatenate([y_clean, y_bright_burst]), sr, max_duration_sec=30.0
+        )
+        rel_cent_shift = abs(res_with_burst["centroid"] - res_clean["centroid"]) / max(
+            res_clean["centroid"], 1.0
+        )
+        self.assertLess(rel_cent_shift, 0.25)
+
+        # 5. RVCr2.convert_offline defaults to 30.0s and processes a 15s sample without 12s truncation
+        default_dur = inspect.signature(RVCr2.convert_offline).parameters["max_duration_sec"].default
+        self.assertEqual(default_dur, 30.0)
+
+        settings = VoiceChangerSettings()
+        settings.inputSampleRate = 16000
+        settings.outputSampleRate = 48000
+        slot = RVCModelSlot(samplingRate=48000, f0=True)
+        rvc = RVCr2(slot, settings)
+        mock_pipeline = MagicMock()
+        mock_pipeline.last_f0_smoothed = None
+        mock_pipeline.exec.side_effect = lambda sid, audio, pitch, pitchf, f0_up_key, index_rate, audio_feats_len, silence_front, embOutputLayer, useFinalProj, skip_head, return_length, protect, **kwargs: torch.zeros(
+            return_length * 480, dtype=torch.float32, device=audio.device
+        )
+        rvc.pipeline = mock_pipeline
+        rvc.resampler_in = CausalPolyphaseResampler(16000, 16000)
+        rvc.resampler_out = BypassResampler()
+        rvc.realloc(1600, 1600, 640, 192)
+        y_15 = (0.1 * np.sin(2.0 * math.pi * 150.0 * (np.arange(15 * sr, dtype=np.float32) / sr))).astype(
+            np.float32
+        )
+        out_15, out_sr = rvc.convert_offline(y_15, sr)
+        self.assertEqual(out_sr, 48000)
+        self.assertEqual(out_15.shape[0], 15 * 48000)
 
     def test_map_f0_distribution_singing_mode(self):
         src_mean = math.log2(120.0)

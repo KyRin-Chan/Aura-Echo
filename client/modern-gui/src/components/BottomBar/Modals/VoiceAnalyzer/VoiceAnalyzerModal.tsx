@@ -31,6 +31,8 @@ import {
   serializeProfileEnvelope
 } from '../../../../utils/formantStorage';
 
+const MAX_RECORDING_SECONDS = 30;
+
 interface VoiceAnalyzerModalProps {
   appState: ClientState;
   guiState: UIContextType;
@@ -498,7 +500,7 @@ const VoiceAnalyzerModal = ({
       opts.timerRef.current = setInterval(() => {
         elapsed += 1;
         opts.setSeconds(elapsed);
-        if (elapsed >= 10) {
+        if (elapsed >= MAX_RECORDING_SECONDS) {
           opts.onStop();
         }
       }, 1000);
@@ -1064,7 +1066,7 @@ const VoiceAnalyzerModal = ({
                               : t('voiceAnalyzerRecordStartStatus') || 'Click to Record'}
                           </span>
                           <span className="text-xs font-mono font-bold text-on-surface mt-0.5">
-                            {recordingSeconds}s / 10s
+                            {recordingSeconds}s / {MAX_RECORDING_SECONDS}s
                           </span>
                         </div>
                       </div>
@@ -1334,7 +1336,7 @@ const VoiceAnalyzerModal = ({
                                 : t('voiceAnalyzerRecordStartStatus')}
                             </span>
                             <span className="text-xs font-mono font-bold text-on-surface">
-                              {calRecordingSeconds}s / 10s
+                              {calRecordingSeconds}s / {MAX_RECORDING_SECONDS}s
                             </span>
                           </div>
                         </div>

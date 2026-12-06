@@ -23,7 +23,7 @@ from voice_changer.common.AudioDSP import (
     MinimumPhaseFormantFilter,
     ReflectKaiserResampler,
     StatefulHighPassFilter,
-    _select_highest_energy_segment,
+    _select_uniform_active_audio,
     _to_mono_float32,
     apply_speech_rms_envelope,
 )
@@ -66,6 +66,8 @@ class RVCr2(VoiceChangerModel):
         self._pitch_scratch: torch.Tensor | None = None
         self._pitchf_scratch: torch.Tensor | None = None
         self._voicing_conf_scratch: torch.Tensor | None = None
+        self._last_voicing_conf: Optional[torch.Tensor] = None
+        self._last_voicing_audio_len: int = 0
 
         self.return_length = 0
         self.skip_head = 0
@@ -297,6 +299,8 @@ class RVCr2(VoiceChangerModel):
 
         self._pitch_sample_acc = 0
         self._rms_gain_ema_t = None
+        self._last_voicing_conf = None
+        self._last_voicing_audio_len = 0
         self._noise_gate.reset()
         self._input_hpf.reset()
         if self.resampler_in is not None and hasattr(self.resampler_in, "reset"):
@@ -315,6 +319,8 @@ class RVCr2(VoiceChangerModel):
                 buf.zero_()
         self._pitch_sample_acc = 0
         self._rms_gain_ema_t = None
+        self._last_voicing_conf = None
+        self._last_voicing_audio_len = 0
         self._noise_gate.reset()
         self._input_hpf.reset()
         if self.resampler_in is not None and hasattr(self.resampler_in, "reset"):
@@ -436,7 +442,7 @@ class RVCr2(VoiceChangerModel):
         self,
         audio_in: AudioInOutFloat,
         sample_rate: int,
-        max_duration_sec: float = 12.0,
+        max_duration_sec: float = 30.0,
         pitch_dist_cfg: Optional[dict] = None,
         formant_shift_override: Optional[float] = None,
     ) -> tuple[np.ndarray, int]:
@@ -459,7 +465,7 @@ class RVCr2(VoiceChangerModel):
         if audio_np.size == 0:
             return np.empty(0, dtype=np.float32), out_sr
 
-        audio_np = _select_highest_energy_segment(audio_np, sr_in, max_duration_sec)
+        audio_np = _select_uniform_active_audio(audio_np, sr_in, max_duration_sec)
         dev = self.device_manager.device
 
         audio_t = torch.as_tensor(audio_np, dtype=torch.float32, device=dev)
@@ -677,6 +683,8 @@ class RVCr2(VoiceChangerModel):
                     self.pipeline.reset_index_state()
                 if self._rms_gain_ema_t is not None:
                     self._rms_gain_ema_t = 0.9 * self._rms_gain_ema_t + 0.1
+                self._last_voicing_conf = None
+                self._last_voicing_audio_len = 0
                 return None, vol
 
         audio_in_16k, pitch_hop_frames = self._prepare_16k_input(audio_in)
@@ -765,6 +773,20 @@ class RVCr2(VoiceChangerModel):
                 audio_out = audio_out[:expected_len]
             else:
                 audio_out = F.pad(audio_out, (0, expected_len - audio_out.shape[-1]))
+
+        if (
+            self.slotInfo.f0
+            and self.voicing_conf_buffer is not None
+            and self.return_length > 0
+            and self.convert_feature_size_16k > 0
+        ):
+            vc_all = self.voicing_conf_buffer[-self.convert_feature_size_16k :]
+            vc_ret = vc_all[self.skip_head : self.skip_head + self.return_length]
+            self._last_voicing_conf = vc_ret.detach() if vc_ret.numel() > 0 else None
+            self._last_voicing_audio_len = int(audio_out.shape[-1])
+        else:
+            self._last_voicing_conf = None
+            self._last_voicing_audio_len = 0
 
         return audio_out, vol
 

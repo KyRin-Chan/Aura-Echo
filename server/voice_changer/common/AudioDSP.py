@@ -376,6 +376,58 @@ def _select_highest_energy_segment(y: np.ndarray, sr: int, max_duration_sec: flo
     return y[best_start : best_start + max_len]
 
 
+def _select_uniform_active_audio(
+    y: np.ndarray, sr: int, max_duration_sec: float, n_segments: int = 6
+) -> np.ndarray:
+    """Trim leading/trailing silence and uniformly sample active speech segments with smooth splices."""
+    max_len = int(round(max_duration_sec * sr))
+    if max_len <= 0 or y.shape[0] <= max_len:
+        return y
+
+    win = max(1, sr // 2)
+    n_blocks = y.shape[0] // win
+    if n_blocks >= 2:
+        blocks = y[: n_blocks * win].reshape(n_blocks, win).astype(np.float64, copy=False)
+        block_rms = np.sqrt(np.mean(blocks * blocks, axis=1))
+        thresh = max(1e-4, 0.05 * float(np.percentile(block_rms, 95)))
+        active_idx = np.flatnonzero(block_rms > thresh)
+        if active_idx.size > 0:
+            active_start = int(active_idx[0]) * win
+            active_end = min(y.shape[0], int(active_idx[-1] + 1) * win)
+            y_act = y[active_start:active_end]
+        else:
+            y_act = y
+    else:
+        y_act = y
+
+    if y_act.shape[0] <= max_len:
+        return y_act
+
+    n_seg = max(1, int(n_segments))
+    seg_len = max(sr, max_len // n_seg)
+    if seg_len >= y_act.shape[0]:
+        return y_act[:max_len]
+
+    starts = np.linspace(0, y_act.shape[0] - seg_len, n_seg, dtype=np.int64)
+    fade = min(int(round(0.01 * sr)), seg_len // 10)
+    fade_in = (
+        (0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fade, dtype=np.float32)))).astype(np.float32)
+        if fade > 1
+        else None
+    )
+    fade_out = fade_in[::-1] if fade_in is not None else None
+
+    segs = []
+    for idx, s in enumerate(starts):
+        seg = np.array(y_act[int(s) : int(s) + seg_len], dtype=np.float32, copy=True)
+        if fade_in is not None and idx > 0:
+            seg[:fade] *= fade_in
+        if fade_out is not None and idx < n_seg - 1:
+            seg[-fade:] *= fade_out
+        segs.append(seg)
+    return np.concatenate(segs)
+
+
 def _select_uniform_f0_audio(y: np.ndarray, sr: int, max_f0_duration_sec: float = 90.0) -> np.ndarray:
     """Sample evenly spaced contiguous segments across the full recording for unbiased F0 statistics."""
     max_len = int(round(max_f0_duration_sec * sr))
@@ -513,9 +565,9 @@ def analyze_voice_acoustics(
             "voiced_ratio": 0.0,
         }
 
-    # Spectral envelope uses the highest-energy segment for high SNR;
+    # Spectral envelope uniformly samples active speech to represent varied phonemes without loud-burst bias;
     # F0 statistics cover the full recording (or uniform slices if very long) to avoid loud-burst pitch bias.
-    y_env = _select_highest_energy_segment(y_mono, sr_int, max_duration_sec)
+    y_env = _select_uniform_active_audio(y_mono, sr_int, max_duration_sec)
     y_f0 = _select_uniform_f0_audio(y_mono, sr_int, max_f0_duration_sec=max(90.0, max_duration_sec))
 
     y_16k_env = _resample_to_16k(y_env, sr_int)
@@ -643,7 +695,12 @@ def analyze_voice_acoustics(
     frame_means = np.mean(log_env_frames[core_mask, :], axis=0, keepdims=True)
     log_env_norm = log_env_frames - frame_means
 
-    weights = rms_stft[use_mask].astype(np.float64)
+    rms_use = rms_stft[use_mask].astype(np.float64)
+    if rms_use.size > 0:
+        rms_cap = max(float(np.percentile(rms_use, 75)), 1e-8)
+        weights = np.sqrt(np.minimum(rms_use, rms_cap))
+    else:
+        weights = rms_use
     w_sum = float(np.sum(weights))
     if w_sum > 1e-12:
         mean_log_env = np.sum(log_env_norm * weights[np.newaxis, :], axis=1) / w_sum
@@ -782,6 +839,9 @@ def compute_residual_match_eq_curve(
     post_sr: int,
     n_fft_design: int = 4096,
     max_db: float = 6.0,
+    hf_max_db: float = 3.0,
+    hf_trans_start_hz: float = 3800.0,
+    hf_trans_end_hz: float = 5200.0,
 ) -> Tuple[np.ndarray, np.ndarray, float, float]:
     """
     Compute 1/3-octave smoothed, band-limited residual Match EQ log-response
@@ -835,8 +895,19 @@ def compute_residual_match_eq_curve(
         f_out, f_log, smoothed_on_log, left=smoothed_on_log[0], right=smoothed_on_log[-1]
     )
 
-    max_ln = float(max_db) * math.log(10.0) / 20.0
-    delta_capped = np.clip(delta_smooth, -max_ln, max_ln)
+    max_db_f = max(0.0, float(max_db))
+    eff_hf_max_db = max(0.0, min(max_db_f, float(hf_max_db)))
+    cap_db = np.full_like(f_out, max_db_f, dtype=np.float64)
+    if eff_hf_max_db < max_db_f and hf_trans_end_hz > hf_trans_start_hz:
+        hf_trans = (f_out > hf_trans_start_hz) & (f_out < hf_trans_end_hz)
+        if np.any(hf_trans):
+            t_hf = (f_out[hf_trans] - hf_trans_start_hz) / (hf_trans_end_hz - hf_trans_start_hz)
+            cap_db[hf_trans] = eff_hf_max_db + (max_db_f - eff_hf_max_db) * 0.5 * (
+                1.0 + np.cos(math.pi * t_hf)
+            )
+        cap_db[f_out >= hf_trans_end_hz] = eff_hf_max_db
+    cap_ln = cap_db * (math.log(10.0) / 20.0)
+    delta_capped = np.clip(delta_smooth, -cap_ln, cap_ln)
 
     # Raised-cosine band limits [60..100 Hz] -> [f_high_pass..f_high_stop]
     band_mask = np.ones_like(f_out)
@@ -882,15 +953,22 @@ class MinimumPhaseFormantFilter(nn.Module):
         num_taps_post: int = 512,
         n_fft_design: int = 4096,
         max_db: float = 6.0,
+        hf_max_db: float = 3.0,
     ):
         super().__init__()
         self.num_taps_post = int(num_taps_post)
         self.n_fft_design = int(n_fft_design)
         self.max_db = float(max_db)
+        self.hf_max_db = float(hf_max_db)
 
         self.register_buffer(
             "post_history",
             torch.zeros(self.num_taps_post - 1, dtype=torch.float32),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_prev_voicing_mix",
+            torch.tensor(1.0, dtype=torch.float32),
             persistent=False,
         )
 
@@ -904,6 +982,7 @@ class MinimumPhaseFormantFilter(nn.Module):
     def reset(self) -> None:
         if self.post_history.numel() > 0:
             self.post_history.zero_()
+        self._prev_voicing_mix.fill_(1.0)
         self._h_post_xfade_from = None
 
     def _clear_filters(self) -> None:
@@ -911,6 +990,7 @@ class MinimumPhaseFormantFilter(nn.Module):
         self._h_post_xfade_from = None
         if self.post_history.numel() > 0:
             self.post_history.zero_()
+        self._prev_voicing_mix.fill_(1.0)
 
     def update_config(
         self,
@@ -968,6 +1048,7 @@ class MinimumPhaseFormantFilter(nn.Module):
                 int(post_sr),
                 n_fft_design=self.n_fft_design,
                 max_db=self.max_db,
+                hf_max_db=self.hf_max_db,
             )
 
             delta_t = torch.tensor(delta_masked, dtype=torch.float32, device=device)
@@ -1000,7 +1081,9 @@ class MinimumPhaseFormantFilter(nn.Module):
         return x
 
     @torch.no_grad()
-    def apply_post(self, x: torch.Tensor) -> torch.Tensor:
+    def apply_post(
+        self, x: torch.Tensor, voicing_conf: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         if self._h_post_conv is None or x.numel() == 0:
             return x
 
@@ -1029,6 +1112,31 @@ class MinimumPhaseFormantFilter(nn.Module):
             self._h_post_xfade_from = None
 
         self.post_history = buf[-hist_len:].detach().clone()
+
+        if voicing_conf is not None and voicing_conf.numel() > 0:
+            vc = voicing_conf.reshape(-1).to(device=x_f32.device, dtype=torch.float32)
+            target_mix = ((vc - 0.15) / 0.55).clamp(0.0, 1.0)
+            cur_m = self._prev_voicing_mix.to(device=x_f32.device, dtype=torch.float32).detach()
+            knots = [cur_m]
+            for i in range(int(target_mix.shape[0])):
+                tm = target_mix[i]
+                alpha = torch.where(
+                    tm > cur_m, torch.full_like(cur_m, 0.50), torch.full_like(cur_m, 0.25)
+                )
+                cur_m = cur_m + alpha * (tm - cur_m)
+                knots.append(cur_m)
+            self._prev_voicing_mix.copy_(cur_m.detach())
+            if n > 1:
+                knot_t = torch.stack(knots).view(1, 1, -1)
+                mix_curve = F.interpolate(
+                    knot_t, size=n, mode="linear", align_corners=True
+                ).view(-1)
+            else:
+                mix_curve = cur_m.view(1)
+            y = x_f32 + mix_curve * (y - x_f32)
+        else:
+            self._prev_voicing_mix.fill_(1.0)
+
         return y.to(dtype=orig_dtype)
 
 
