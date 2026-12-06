@@ -1,4 +1,4 @@
-import { VoiceChangerServerSetting, ServerInfo, OnnxExporterInfo, MergeModelRequest, VoiceChangerType, TensorRTStatus } from "../const";
+import { VoiceChangerServerSetting, ServerInfo, OnnxExporterInfo, MergeModelRequest, ModelLayoutItem, VoiceChangerType, TensorRTStatus } from "../const";
 import { VoiceChangerClient } from "../VoiceChangerClient";
 export declare const ModelAssetName: {
     readonly iconFile: "iconFile";
@@ -58,6 +58,7 @@ export type ServerSettingState = {
     uploadModel: (setting: ModelUploadSetting) => Promise<ServerInfo>;
     deleteModel: (modelId: string) => Promise<void>;
     reorderModels: (order: string[]) => Promise<ServerInfo>;
+    updateModelLayout: (layout: ModelLayoutItem[]) => Promise<ServerInfo>;
     uploadProgress: number;
     isUploading: boolean;
     getOnnx: () => Promise<OnnxExporterInfo>;

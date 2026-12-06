@@ -1,4 +1,4 @@
-import { MergeModelRequest, OnnxExporterInfo, ServerInfo, ServerSettingKey, TensorRTStatus } from "../const";
+import { MergeModelRequest, ModelLayoutItem, OnnxExporterInfo, ServerInfo, ServerSettingKey, TensorRTStatus } from "../const";
 import { pack, unpack } from 'msgpackr';
 
 type FileChunk = {
@@ -188,6 +188,22 @@ export class ServerRestClient {
         const info = new Promise<ServerInfo>(async (resolve) => {
             const formData = new FormData();
             formData.append("order", JSON.stringify(order));
+
+            const request = new Request(url, {
+                method: "POST",
+                body: formData,
+            });
+            const res = (await (await fetch(request)).json()) as ServerInfo;
+            resolve(res);
+        });
+        return info;
+    };
+
+    updateModelLayout = async (layout: ModelLayoutItem[]) => {
+        const url = this.serverUrl + "/update_model_layout";
+        const info = new Promise<ServerInfo>(async (resolve) => {
+            const formData = new FormData();
+            formData.append("layout", JSON.stringify(layout));
 
             const request = new Request(url, {
                 method: "POST",

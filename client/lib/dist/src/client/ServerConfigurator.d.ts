@@ -1,4 +1,4 @@
-import { MergeModelRequest, ServerSettingKey } from "../const";
+import { MergeModelRequest, ModelLayoutItem, ServerSettingKey } from "../const";
 export declare class ServerConfigurator {
     private restClient;
     constructor(serverUrl: string);
@@ -11,6 +11,7 @@ export declare class ServerConfigurator {
     loadModel: (isHalf: boolean, params?: string) => Promise<import("../const").ServerInfo>;
     deleteModel: (modelId: string) => Promise<import("../const").ServerInfo>;
     reorderModels: (order: string[]) => Promise<import("../const").ServerInfo>;
+    updateModelLayout: (layout: ModelLayoutItem[]) => Promise<import("../const").ServerInfo>;
     uploadAssets: (params: string) => Promise<import("../const").ServerInfo>;
     loadSound: (params?: string) => Promise<import("../const").ServerInfo>;
     updateSoundInfo: (slot: string, key: string, val: string) => Promise<import("../const").ServerInfo>;

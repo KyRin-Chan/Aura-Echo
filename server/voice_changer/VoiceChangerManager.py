@@ -237,6 +237,7 @@ class VoiceChangerManager(ServerAudioCallbacks):
         data = self.settings.to_dict()
         data["gpus"] = self.devices
         data["modelSlots"] = self.modelSlotManager.getAllSlotInfo(reload=True)
+        data["modelLayout"] = self.modelSlotManager.get_model_layout()
         data["python"] = sys.version
         data["voiceChangerParams"] = self.params
         data["status"] = "OK"
@@ -570,6 +571,10 @@ class VoiceChangerManager(ServerAudioCallbacks):
 
     def reorder_models(self, order: list[str]) -> dict:
         self.modelSlotManager.reorder_models(order)
+        return self.get_info()
+
+    def update_model_layout(self, layout: list[dict]) -> dict:
+        self.modelSlotManager.update_model_layout(layout)
         return self.get_info()
 
     # ---------------- Sounds (Background Assets) ----------------

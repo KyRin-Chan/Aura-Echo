@@ -3,7 +3,10 @@ from data.ModelSlot import (
     ModelSlots,
     _validate_model_id,
     loadAllSlotInfo,
+    loadModelLayout,
     loadModelOrder,
+    normalizeModelLayout,
+    saveModelLayout,
     saveModelOrder,
     saveSlotInfo,
 )
@@ -66,22 +69,40 @@ class ModelSlotManager:
             setattr(slotInfo, key, val)
         self._save_model_slot(model_id, slotInfo)
 
+    def get_model_layout(self) -> list[dict]:
+        existing_ids = [s.modelId for s in self.modelSlots]
+        return normalizeModelLayout(loadModelLayout(self.model_dir), existing_ids)
+
+    def update_model_layout(self, items: list[dict]) -> list[dict]:
+        current_slots = loadAllSlotInfo(self.model_dir)
+        existing_ids = [s.modelId for s in current_slots]
+        normalized = normalizeModelLayout(items, existing_ids)
+        saveModelLayout(self.model_dir, normalized)
+        self.modelSlots = loadAllSlotInfo(self.model_dir)
+        return normalized
+
     def append_to_order(self, model_id: str):
         model_id = _validate_model_id(model_id)
         self.modelSlots = loadAllSlotInfo(self.model_dir)
         existing_ids = [s.modelId for s in self.modelSlots]
-        order = loadModelOrder(self.model_dir)
-        if not order:
-            order = list(existing_ids)
-        if model_id not in order:
-            order.append(model_id)
-        saveModelOrder(self.model_dir, order)
+        layout = loadModelLayout(self.model_dir)
+        if not layout:
+            layout = [{"type": "model", "id": mid} for mid in existing_ids]
+        normalized = normalizeModelLayout(layout, existing_ids)
+        if not any(item.get("type") == "model" and item.get("id") == model_id for item in normalized):
+            normalized.append({"type": "model", "id": model_id})
+        saveModelLayout(self.model_dir, normalized)
         self.modelSlots = loadAllSlotInfo(self.model_dir)
 
     def remove_from_order(self, model_id: str):
         model_id = _validate_model_id(model_id)
-        order = [mid for mid in loadModelOrder(self.model_dir) if mid != model_id]
-        saveModelOrder(self.model_dir, order)
+        layout = loadModelLayout(self.model_dir)
+        filtered = [
+            item
+            for item in layout
+            if not (item.get("type") == "model" and item.get("id") == model_id)
+        ]
+        saveModelLayout(self.model_dir, filtered)
         self.modelSlots = loadAllSlotInfo(self.model_dir)
 
     def reorder_models(self, order: list[str]) -> list[ModelSlots]:
@@ -89,22 +110,39 @@ class ModelSlotManager:
         existing_ids = [s.modelId for s in current_slots]
         existing_set = set(existing_ids)
 
-        normalized: list[str] = []
+        normalized_order: list[str] = []
         seen: set[str] = set()
         for raw_id in order:
             if not isinstance(raw_id, str):
                 continue
             mid = raw_id.strip()
             if mid in existing_set and mid not in seen:
-                normalized.append(mid)
+                normalized_order.append(mid)
                 seen.add(mid)
 
         for mid in existing_ids:
             if mid not in seen:
-                normalized.append(mid)
+                normalized_order.append(mid)
                 seen.add(mid)
 
-        saveModelOrder(self.model_dir, normalized)
+        current_layout = loadModelLayout(self.model_dir)
+        if any(item.get("type") == "group" for item in current_layout):
+            order_iter = iter(normalized_order)
+            merged_layout: list[dict] = []
+            for item in current_layout:
+                if item.get("type") == "group":
+                    merged_layout.append(item)
+                elif item.get("type") == "model":
+                    next_mid = next(order_iter, None)
+                    if next_mid is not None:
+                        merged_layout.append({"type": "model", "id": next_mid})
+            for remaining_mid in order_iter:
+                merged_layout.append({"type": "model", "id": remaining_mid})
+            final_layout = normalizeModelLayout(merged_layout, existing_ids)
+            saveModelLayout(self.model_dir, final_layout)
+        else:
+            saveModelOrder(self.model_dir, normalized_order)
+
         self.modelSlots = loadAllSlotInfo(self.model_dir)
         return self.modelSlots
 

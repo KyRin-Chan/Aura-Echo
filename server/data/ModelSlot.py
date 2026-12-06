@@ -6,6 +6,7 @@ from dataclasses import dataclass, asdict, field
 import os
 import json
 import logging
+import uuid
 logger = logging.getLogger(__name__)
 
 from voice_changer.utils.ZipUtils import sanitize_filename
@@ -191,42 +192,149 @@ def sanitize_and_rename_slot_files(model_dir: str, slotInfo: ModelSlots):
         saveSlotInfo(model_dir, model_id, slotInfo)
 
 
-def loadModelOrder(model_dir: str) -> list[str]:
+def _clean_layout_items(raw_items: list) -> list[dict]:
+    cleaned: list[dict] = []
+    seen_models: set[str] = set()
+    seen_groups: set[str] = set()
+
+    for item in raw_items:
+        if isinstance(item, str):
+            mid = item.strip()
+            if mid and mid not in seen_models:
+                seen_models.add(mid)
+                cleaned.append({"type": "model", "id": mid})
+            continue
+
+        if not isinstance(item, dict):
+            continue
+
+        item_type = item.get("type")
+        if item_type == "model":
+            raw_id = item.get("id")
+            if isinstance(raw_id, str):
+                mid = raw_id.strip()
+                if mid and mid not in seen_models:
+                    seen_models.add(mid)
+                    cleaned.append({"type": "model", "id": mid})
+        elif item_type == "group":
+            raw_id = item.get("id")
+            gid = raw_id.strip() if isinstance(raw_id, str) else ""
+            if not gid or gid in seen_groups:
+                continue
+            seen_groups.add(gid)
+            raw_name = item.get("name", "")
+            name = str(raw_name).strip() if raw_name is not None else ""
+            if not name:
+                name = "Group"
+            collapsed = bool(item.get("collapsed", False))
+            cleaned.append({
+                "type": "group",
+                "id": gid,
+                "name": name,
+                "collapsed": collapsed,
+            })
+
+    return cleaned
+
+
+def loadModelLayout(model_dir: str) -> list[dict]:
     order_file = os.path.join(model_dir, MODEL_ORDER_FILENAME)
     if not os.path.exists(order_file):
         return []
     try:
         with open(order_file, encoding="utf-8") as f:
             data = json.load(f)
-        if not isinstance(data, list):
-            return []
-        result: list[str] = []
-        seen: set[str] = set()
-        for item in data:
-            if isinstance(item, str):
-                cleaned = item.strip()
-                if cleaned and cleaned not in seen:
-                    seen.add(cleaned)
-                    result.append(cleaned)
-        return result
+        if isinstance(data, list):
+            return _clean_layout_items(data)
+        if isinstance(data, dict) and isinstance(data.get("items"), list):
+            return _clean_layout_items(data["items"])
+        return []
     except Exception as e:
         logger.warning(f"Failed to load {MODEL_ORDER_FILENAME}: {e}")
         return []
 
 
-def saveModelOrder(model_dir: str, order: list[str]) -> None:
+def normalizeModelLayout(raw_items: list[dict], existing_model_ids: list[str]) -> list[dict]:
+    existing_set = set(existing_model_ids)
+    normalized: list[dict] = []
+    seen_models: set[str] = set()
+    seen_groups: set[str] = set()
+
+    if isinstance(raw_items, list):
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("type")
+            if item_type == "model":
+                raw_id = item.get("id")
+                if isinstance(raw_id, str):
+                    mid = raw_id.strip()
+                    if mid in existing_set and mid not in seen_models:
+                        seen_models.add(mid)
+                        normalized.append({"type": "model", "id": mid})
+            elif item_type == "group":
+                raw_id = item.get("id")
+                gid = raw_id.strip() if isinstance(raw_id, str) else ""
+                if not gid:
+                    gid = f"grp_{uuid.uuid4().hex[:8]}"
+                    while gid in seen_groups:
+                        gid = f"grp_{uuid.uuid4().hex[:8]}"
+                elif gid in seen_groups:
+                    continue
+                seen_groups.add(gid)
+                raw_name = item.get("name", "")
+                name = str(raw_name).strip() if raw_name is not None else ""
+                if not name:
+                    name = "Group"
+                collapsed = bool(item.get("collapsed", False))
+                normalized.append({
+                    "type": "group",
+                    "id": gid,
+                    "name": name,
+                    "collapsed": collapsed,
+                })
+
+    remaining_ids = sorted(
+        (mid for mid in existing_model_ids if mid not in seen_models),
+        key=_natural_model_id_key,
+    )
+    for mid in remaining_ids:
+        seen_models.add(mid)
+        normalized.append({"type": "model", "id": mid})
+
+    return normalized
+
+
+def saveModelLayout(model_dir: str, items: list[dict]) -> None:
     os.makedirs(model_dir, exist_ok=True)
     order_file = os.path.join(model_dir, MODEL_ORDER_FILENAME)
+    cleaned_items = _clean_layout_items(items if isinstance(items, list) else [])
+    payload = {
+        "version": 2,
+        "items": cleaned_items,
+    }
+    with open(order_file, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=4, ensure_ascii=False)
+
+
+def loadModelOrder(model_dir: str) -> list[str]:
+    return [
+        item["id"]
+        for item in loadModelLayout(model_dir)
+        if item.get("type") == "model" and isinstance(item.get("id"), str)
+    ]
+
+
+def saveModelOrder(model_dir: str, order: list[str]) -> None:
+    model_items: list[dict] = []
     seen: set[str] = set()
-    cleaned_order: list[str] = []
     for item in order:
         if isinstance(item, str):
             cleaned = item.strip()
             if cleaned and cleaned not in seen:
                 seen.add(cleaned)
-                cleaned_order.append(cleaned)
-    with open(order_file, "w", encoding="utf-8") as f:
-        json.dump(cleaned_order, f, indent=4, ensure_ascii=False)
+                model_items.append({"type": "model", "id": cleaned})
+    saveModelLayout(model_dir, model_items)
 
 
 def _natural_model_id_key(model_id: str) -> tuple[int, int | str]:

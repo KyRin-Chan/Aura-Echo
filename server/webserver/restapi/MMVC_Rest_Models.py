@@ -21,6 +21,7 @@ class MMVC_Rest_Models:
         self.router.add_api_route("/upload_model_assets", self.post_upload_model_assets, methods=["POST"])
         self.router.add_api_route("/delete_model", self.delete_model, methods=["POST"])
         self.router.add_api_route("/reorder_models", self.post_reorder_models, methods=["POST"])
+        self.router.add_api_route("/update_model_layout", self.post_update_model_layout, methods=["POST"])
 
     async def post_load_model(
         self,
@@ -104,6 +105,24 @@ class MMVC_Rest_Models:
                     content={"status": "error", "message": "order must be a JSON array"},
                 )
             info = self.voiceChangerManager.reorder_models(order_list)
+            json_compatible_item_data = jsonable_encoder(info)
+            return JSONResponse(content=json_compatible_item_data)
+        except Exception as e:
+            logger.exception(e)
+            return JSONResponse(
+                status_code=400,
+                content={"status": "error", "message": str(e)},
+            )
+
+    def post_update_model_layout(self, layout: str = Form(...)):
+        try:
+            layout_list = json.loads(layout)
+            if not isinstance(layout_list, list):
+                return JSONResponse(
+                    status_code=400,
+                    content={"status": "error", "message": "layout must be a JSON array"},
+                )
+            info = self.voiceChangerManager.update_model_layout(layout_list)
             json_compatible_item_data = jsonable_encoder(info)
             return JSONResponse(content=json_compatible_item_data)
         except Exception as e:

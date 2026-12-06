@@ -1,4 +1,4 @@
-import { MergeModelRequest, OnnxExporterInfo, ServerInfo, ServerSettingKey, TensorRTStatus } from "../const";
+import { MergeModelRequest, ModelLayoutItem, OnnxExporterInfo, ServerInfo, ServerSettingKey, TensorRTStatus } from "../const";
 export declare class ServerRestClient {
     private serverUrl;
     constructor(serverUrl: string);
@@ -12,6 +12,7 @@ export declare class ServerRestClient {
     loadModel: (isHalf: boolean, params?: string) => Promise<ServerInfo>;
     deleteModel: (modelId: string) => Promise<ServerInfo>;
     reorderModels: (order: string[]) => Promise<ServerInfo>;
+    updateModelLayout: (layout: ModelLayoutItem[]) => Promise<ServerInfo>;
     uploadAssets: (params: string) => Promise<ServerInfo>;
     getModelType: () => Promise<ServerInfo>;
     export2onnx: () => Promise<OnnxExporterInfo>;

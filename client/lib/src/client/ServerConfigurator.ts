@@ -1,4 +1,4 @@
-import { MergeModelRequest, ServerSettingKey } from "../const";
+import { MergeModelRequest, ModelLayoutItem, ServerSettingKey } from "../const";
 import { ServerRestClient } from "./ServerRestClient";
 
 export class ServerConfigurator {
@@ -42,6 +42,10 @@ export class ServerConfigurator {
 
     reorderModels = async (order: string[]) => {
         return this.restClient.reorderModels(order);
+    };
+
+    updateModelLayout = async (layout: ModelLayoutItem[]) => {
+        return this.restClient.updateModelLayout(layout);
     };
 
     uploadAssets = async (params: string) => {

@@ -314,6 +314,17 @@ export type RVCModelSlot = ModelSlot & {
     samplingRate: number;
     deprecated: boolean;
 };
+export type ModelLayoutModelItem = {
+    type: "model";
+    id: string;
+};
+export type ModelLayoutGroupItem = {
+    type: "group";
+    id: string;
+    name: string;
+    collapsed: boolean;
+};
+export type ModelLayoutItem = ModelLayoutModelItem | ModelLayoutGroupItem;
 export type ModelSlotUnion = RVCModelSlot;
 export type ServerAudioDevice = {
     index: number;
@@ -326,6 +337,7 @@ export type ServerAudioDevice = {
 export type ServerInfo = VoiceChangerServerSetting & {
     status: string;
     modelSlots: ModelSlotUnion[];
+    modelLayout?: ModelLayoutItem[];
     uploadedModelId?: string;
     serverAudioInputDevices: ServerAudioDevice[];
     serverAudioOutputDevices: ServerAudioDevice[];

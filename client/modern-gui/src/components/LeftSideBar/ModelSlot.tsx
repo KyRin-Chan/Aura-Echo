@@ -17,6 +17,7 @@ interface ModelSlotProps {
   modelDir: string;
   handleSelectModel: (model: RVCModelSlot) => void;
   isDragSortEnabled: boolean;
+  sortableId?: string;
 }
 
 function ModelSlot(props: ModelSlotProps) {
@@ -34,7 +35,7 @@ function ModelSlot(props: ModelSlotProps) {
     transition,
     isDragging
   } = useSortable({
-    id: props.model.modelId,
+    id: props.sortableId ?? props.model.modelId,
     disabled: !props.isDragSortEnabled
   });
 

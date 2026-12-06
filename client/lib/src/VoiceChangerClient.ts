@@ -3,7 +3,7 @@ import { VoiceChangerWorkletNode, VoiceChangerWorkletListener } from "./client/V
 import workerjs from "raw-loader!../worklet/dist/index.js";
 import { VoiceFocusDeviceTransformer, VoiceFocusTransformDevice } from "amazon-chime-sdk-js";
 import { createDummyMediaStream, validateUrl } from "./util";
-import { DefaultClientSettng, MergeModelRequest, ServerSettingKey, VoiceChangerClientSetting, WorkletNodeSetting, WorkletSetting } from "./const";
+import { DefaultClientSettng, MergeModelRequest, ModelLayoutItem, ServerSettingKey, VoiceChangerClientSetting, WorkletNodeSetting, WorkletSetting } from "./const";
 import { ServerConfigurator } from "./client/ServerConfigurator";
 
 // オーディオデータの流れ
@@ -389,6 +389,9 @@ export class VoiceChangerClient {
     };
     reorderModels = async (order: string[]) => {
         return this.configurator.reorderModels(order);
+    };
+    updateModelLayout = async (layout: ModelLayoutItem[]) => {
+        return this.configurator.updateModelLayout(layout);
     };
 
     updateServerSettings = (key: ServerSettingKey, val: string) => {

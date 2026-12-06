@@ -1,5 +1,5 @@
 import { VoiceChangerWorkletListener } from "./client/VoiceChangerWorkletNode";
-import { MergeModelRequest, ServerSettingKey, VoiceChangerClientSetting, WorkletNodeSetting, WorkletSetting } from "./const";
+import { MergeModelRequest, ModelLayoutItem, ServerSettingKey, VoiceChangerClientSetting, WorkletNodeSetting, WorkletSetting } from "./const";
 export declare class VoiceChangerClient {
     private configurator;
     private ctx;
@@ -45,6 +45,7 @@ export declare class VoiceChangerClient {
     loadModel: (isHalf: boolean, params: string) => Promise<import("./const").ServerInfo>;
     deleteModel: (modelId: string) => Promise<import("./const").ServerInfo>;
     reorderModels: (order: string[]) => Promise<import("./const").ServerInfo>;
+    updateModelLayout: (layout: ModelLayoutItem[]) => Promise<import("./const").ServerInfo>;
     updateServerSettings: (key: ServerSettingKey, val: string) => Promise<import("./const").ServerInfo>;
     uploadFile: (buf: ArrayBuffer, filename: string, onprogress: (progress: number, end: boolean) => void) => Promise<number>;
     uploadFile2: (dir: string, file: File, onprogress: (progress: number, end: boolean) => void) => Promise<unknown>;

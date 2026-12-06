@@ -1,5 +1,5 @@
 import { useState, useMemo, useRef } from "react";
-import { VoiceChangerServerSetting, ServerInfo, ServerSettingKey, OnnxExporterInfo, MergeModelRequest, VoiceChangerType, DefaultServerSetting, TensorRTStatus } from "../const";
+import { VoiceChangerServerSetting, ServerInfo, ServerSettingKey, OnnxExporterInfo, MergeModelRequest, ModelLayoutItem, VoiceChangerType, DefaultServerSetting, TensorRTStatus } from "../const";
 import { VoiceChangerClient } from "../VoiceChangerClient";
 
 export const ModelAssetName = {
@@ -118,6 +118,7 @@ export type ServerSettingState = {
     uploadModel: (setting: ModelUploadSetting) => Promise<ServerInfo>;
     deleteModel: (modelId: string) => Promise<void>;
     reorderModels: (order: string[]) => Promise<ServerInfo>;
+    updateModelLayout: (layout: ModelLayoutItem[]) => Promise<ServerInfo>;
     uploadProgress: number;
     isUploading: boolean;
 
@@ -155,7 +156,11 @@ export const useServerSetting = (props: UseServerSettingProps): ServerSettingSta
         const nextSlots = (info as ServerInfo).modelSlots ?? [];
         const slotsEqual = JSON.stringify(prevSlots) === JSON.stringify(nextSlots);
         const stableSlots = slotsEqual ? prevSlots : nextSlots;
-        const next = { ...(info as ServerInfo), modelSlots: stableSlots } as ServerInfo;
+        const prevLayout = prev?.modelLayout ?? [];
+        const nextLayout = (info as ServerInfo).modelLayout ?? [];
+        const layoutEqual = JSON.stringify(prevLayout) === JSON.stringify(nextLayout);
+        const stableLayout = layoutEqual ? prevLayout : nextLayout;
+        const next = { ...(info as ServerInfo), modelSlots: stableSlots, modelLayout: stableLayout } as ServerInfo;
         serverSettingRef.current = next;
         _setServerSetting(next);
     };
@@ -280,6 +285,17 @@ export const useServerSetting = (props: UseServerSettingProps): ServerSettingSta
                 throw new Error('Voice changer client not initialized');
             }
             const serverInfo = await props.voiceChangerClient.reorderModels(order);
+            setServerSetting(serverInfo);
+            return serverInfo;
+        };
+    }, [props.voiceChangerClient]);
+
+    const updateModelLayout = useMemo(() => {
+        return async (layout: ModelLayoutItem[]): Promise<ServerInfo> => {
+            if (!props.voiceChangerClient) {
+                throw new Error('Voice changer client not initialized');
+            }
+            const serverInfo = await props.voiceChangerClient.updateModelLayout(layout);
             setServerSetting(serverInfo);
             return serverInfo;
         };
@@ -419,5 +435,6 @@ export const useServerSetting = (props: UseServerSettingProps): ServerSettingSta
         deleteTensorRT,
         deleteModel,
         reorderModels,
+        updateModelLayout,
     };
 };
