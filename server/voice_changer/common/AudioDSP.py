@@ -848,7 +848,7 @@ def map_f0_distribution(
         lo_min_comfort = tgt_center - 6.0 / 12.0
         hi_min_comfort = tgt_center + 7.0 / 12.0
         if tgt_f0_p10 > 0.0 and tgt_f0_p90 > tgt_f0_p10:
-            lo = max(math.log2(float(tgt_f0_p10)) + offset_oct - 2.0 / 12.0, lo_min_comfort)
+            lo = min(math.log2(float(tgt_f0_p10)) + offset_oct - 2.0 / 12.0, lo_min_comfort)
             hi = max(math.log2(float(tgt_f0_p90)) + offset_oct + 2.0 / 12.0, hi_min_comfort)
         else:
             lo = lo_min_comfort
@@ -1022,6 +1022,58 @@ def compute_residual_match_eq_curve(
     max_correction_db = float(np.max(np.abs(delta_masked)) * ln_to_db)
 
     return delta_masked, log_base_c.astype(np.float32), rms_residual_db, max_correction_db
+
+
+def compute_formant_envelope_distance(
+    target_env: Any,
+    target_sr: int,
+    cand_env: Any,
+    cand_sr: int,
+    f_lo: float = 200.0,
+    f_hi: float = 4000.0,
+    smooth_octaves: float = 0.25,
+    n_log: int = 192,
+) -> float:
+    """
+    Compute uncapped log-frequency RMS distance (in dB) between target and
+    candidate spectral envelopes across the speech formant band.
+    """
+    log_tgt_src = _parse_envelope_to_log(target_env)
+    log_cand_src = _parse_envelope_to_log(cand_env)
+    if log_tgt_src is None or log_cand_src is None:
+        raise ValueError("Invalid target or candidate spectral envelope.")
+
+    nyq_common = min(float(target_sr) / 2.0, float(cand_sr) / 2.0)
+    eff_lo = float(f_lo)
+    eff_hi = min(float(f_hi), 0.85 * nyq_common)
+    if eff_hi <= eff_lo:
+        eff_lo = min(80.0, 0.25 * nyq_common)
+        eff_hi = max(eff_lo * 1.5, 0.85 * nyq_common)
+
+    f_tgt = np.linspace(0.0, float(target_sr) / 2.0, log_tgt_src.shape[0])
+    f_cand = np.linspace(0.0, float(cand_sr) / 2.0, log_cand_src.shape[0])
+    f_log = np.geomspace(eff_lo, eff_hi, n_log)
+
+    log_tgt = np.interp(f_log, f_tgt, log_tgt_src)
+    log_cand = np.interp(f_log, f_cand, log_cand_src)
+
+    log_tgt_c = log_tgt - float(np.mean(log_tgt))
+    log_cand_c = log_cand - float(np.mean(log_cand))
+    delta = log_tgt_c - log_cand_c
+
+    octaves_span = math.log2(eff_hi / eff_lo)
+    d_oct = octaves_span / float(max(1, n_log - 1))
+    sigma_bins = max(0.05, float(smooth_octaves)) / max(d_oct, 1e-6)
+    half_k = max(1, int(math.ceil(3.0 * sigma_bins)))
+    kx = np.arange(-half_k, half_k + 1, dtype=np.float64)
+    gauss_k = np.exp(-0.5 * (kx / max(sigma_bins, 1e-6)) ** 2)
+    gauss_k /= np.sum(gauss_k)
+
+    padded = np.pad(delta, (half_k, half_k), mode="edge")
+    delta_smooth = np.convolve(padded, gauss_k, mode="valid")
+
+    ln_to_db = 20.0 / math.log(10.0)
+    return float(np.sqrt(np.mean(delta_smooth ** 2)) * ln_to_db)
 
 
 _VOICING_ALPHA_CONSTS: Dict[torch.device, Tuple[torch.Tensor, torch.Tensor]] = {}

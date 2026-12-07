@@ -252,10 +252,14 @@ const VoiceAnalyzerModal = ({
   const [calInputFile, setCalInputFile] = useState<File | null>(null);
   const [calInputPreviewUrl, setCalInputPreviewUrl] = useState<string>('');
   const [runRvcConversion, setRunRvcConversion] = useState<boolean>(true);
-  const [calFormantShift, setCalFormantShift] = useState<number>(
-    appState.serverSetting?.serverSetting?.formantProfileFormantShift ?? 0.0
-  );
   const [isCalibrating, setIsCalibrating] = useState<boolean>(false);
+  const [calProgress, setCalProgress] = useState<{
+    stage: string;
+    progress: number;
+    step: number;
+    total_steps: number;
+    detail: string;
+  } | null>(null);
   const [calResult, setCalResult] = useState<CalibrationResult | null>(null);
 
   // Live recording for Tab 2 Calibration Input
@@ -853,14 +857,37 @@ const VoiceAnalyzerModal = ({
       return;
     }
 
+    const jobId = `cal-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    let stopped = false;
+
     setIsCalibrating(true);
+    setCalProgress({ stage: 'analyzing', progress: 5, step: 0, total_steps: 0, detail: '' });
     setCalResult(null);
 
     const formData = new FormData();
     formData.append('target_file', calTargetFile);
     formData.append('input_file', calInputFile);
     formData.append('run_rvc', String(runRvcConversion));
-    formData.append('formant_shift', String(calFormantShift));
+    formData.append('job_id', jobId);
+
+    const pollTimer = window.setInterval(async () => {
+      try {
+        const res = await fetch(`/calibrate_match_eq_progress?job_id=${encodeURIComponent(jobId)}`);
+        if (!res.ok || stopped) return;
+        const p = await res.json();
+        if (!stopped && p && p.stage && p.stage !== 'idle') {
+          setCalProgress({
+            stage: String(p.stage),
+            progress: Number(p.progress ?? 0),
+            step: Number(p.step ?? 0),
+            total_steps: Number(p.total_steps ?? 0),
+            detail: String(p.detail ?? ''),
+          });
+        }
+      } catch {
+        // ignore transient polling errors
+      }
+    }, 250);
 
     try {
       const response = await fetch('/calibrate_match_eq', {
@@ -920,7 +947,7 @@ const VoiceAnalyzerModal = ({
       const defaultPitchScale = 1.0;
       const defaultPitchOffset = 0.0;
       const defaultPitchMode: 'speech' | 'singing' = 'speech';
-      const appliedFormantShift = Number(calData.calibrated_formant_shift ?? calFormantShift ?? 0.0);
+      const appliedFormantShift = Number(calData.calibrated_formant_shift ?? 0.0);
       const serializedPitchStats = serializePitchStats(baselineProfile, targetProfile);
       if (activeModelId) {
         saveFormantBinding(activeModelId, {
@@ -963,7 +990,10 @@ const VoiceAnalyzerModal = ({
         'Error'
       );
     } finally {
+      stopped = true;
+      window.clearInterval(pollTimer);
       setIsCalibrating(false);
+      setCalProgress(null);
     }
   };
 
@@ -1453,7 +1483,7 @@ const VoiceAnalyzerModal = ({
                 </div>
               </div>
 
-              {/* Run RVC Toggle & Calibration Formant Shift */}
+              {/* Run RVC Toggle */}
               <div className="space-y-2.5 pt-1">
                 <label className="flex items-center space-x-2.5 text-xs text-on-surface cursor-pointer select-none">
                   <input
@@ -1464,28 +1494,6 @@ const VoiceAnalyzerModal = ({
                   />
                   <span className="font-medium">{t('matchEqRunRvcLabel')}</span>
                 </label>
-
-                {runRvcConversion && (
-                  <div className="flex items-center justify-between gap-3 bg-surface-container/60 px-3 py-2 rounded-lg border border-outline-variant/40">
-                    <span className="text-xs font-medium text-on-surface shrink-0">
-                      {t('formantShiftLabel')}
-                    </span>
-                    <div className="flex items-center gap-2 flex-1 max-w-[240px]">
-                      <input
-                        type="range"
-                        min={-3}
-                        max={3}
-                        step={0.05}
-                        value={calFormantShift}
-                        onChange={(e) => setCalFormantShift(parseFloat(e.target.value))}
-                        className="w-full accent-primary cursor-pointer"
-                      />
-                      <span className="text-xs font-mono font-semibold text-on-surface-variant w-12 text-right tabular-nums">
-                        {calFormantShift > 0 ? '+' : ''}{calFormantShift.toFixed(2)}
-                      </span>
-                    </div>
-                  </div>
-                )}
               </div>
 
               {/* Calibrate Button */}
@@ -1513,6 +1521,37 @@ const VoiceAnalyzerModal = ({
                   </span>
                 </button>
               </div>
+
+              {isCalibrating && calProgress && (
+                <div className="space-y-1.5 px-1 animate-fadeIn">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-on-surface-variant">
+                      {calProgress.stage === 'analyzing'
+                        ? t('matchEqStageAnalyzing')
+                        : calProgress.stage === 'searching_formant'
+                          ? `${t('matchEqStageSearching')}${
+                              calProgress.total_steps > 0
+                                ? ` (${calProgress.step}/${calProgress.total_steps}${
+                                    calProgress.detail ? `, ${calProgress.detail}` : ''
+                                  })`
+                                : ''
+                            }`
+                          : calProgress.stage === 'converting'
+                            ? t('matchEqStageConverting')
+                            : t('matchEqStageComputingEq')}
+                    </span>
+                    <span className="font-mono font-semibold text-primary tabular-nums">
+                      {Math.max(0, Math.min(100, Math.round(calProgress.progress)))}%
+                    </span>
+                  </div>
+                  <div className="w-full h-2 rounded-full bg-surface-container-highest overflow-hidden">
+                    <div
+                      className="h-full bg-primary transition-all duration-300 rounded-full"
+                      style={{ width: `${Math.max(0, Math.min(100, calProgress.progress))}%` }}
+                    />
+                  </div>
+                </div>
+              )}
 
               {/* Calibration Residual Diagnostics */}
               {calResult && (
@@ -1543,6 +1582,13 @@ const VoiceAnalyzerModal = ({
                       <span className="text-on-surface-variant">{t('matchEqBaselineSuffix')}</span>
                       <span className="font-mono font-semibold text-on-surface">
                         {Math.round(calResult.baseline_centroid)} Hz
+                      </span>
+                    </div>
+                    <div className="flex justify-between md:col-span-2">
+                      <span className="text-on-surface-variant">{t('formantShiftLabel')}</span>
+                      <span className="font-mono font-semibold text-on-surface">
+                        {Number(calResult.calibrated_formant_shift ?? 0) > 0 ? '+' : ''}
+                        {Number(calResult.calibrated_formant_shift ?? 0).toFixed(2)}
                       </span>
                     </div>
                     {Boolean(calResult.input_f0_p90 && calResult.target_f0_p90) && (

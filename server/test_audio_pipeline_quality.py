@@ -2676,7 +2676,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
         # Soft-clipped bounds: extreme outliers stay strictly monotonic and inside [lo - lo_margin, hi + margin]
         lo_comfort = math.log2(220.0) - 6.0 / 12.0
         hi_comfort = math.log2(220.0) + 7.0 / 12.0
-        lo = max(math.log2(tgt_p10) - 2.0 / 12.0, lo_comfort)
+        lo = min(math.log2(tgt_p10) - 2.0 / 12.0, lo_comfort)
         hi = max(math.log2(tgt_p90) + 2.0 / 12.0, hi_comfort)
         margin_oct = 4.0 / 12.0
         lo_margin_oct = min(margin_oct, 2.5 / 12.0)
@@ -2685,6 +2685,22 @@ class TestAudioPipelineQuality(unittest.TestCase):
         self.assertLess(float(mapped[1].item()), float(mapped[2].item()))
         self.assertLess(float(mapped[2].item()), float(mapped[3].item()))
         self.assertLess(float(mapped[3].item()), float(mapped[4].item()))
+
+        # Normal downward inflection (-5 semitones) is preserved 1:1 even when tgt_p10 is narrow
+        down_f0 = torch.tensor([120.0 * (2.0 ** (-5.0 / 12.0))], dtype=torch.float32)
+        mapped_down = map_f0_distribution(
+            down_f0,
+            src_log2_mean=src_mean,
+            src_log2_std=src_std,
+            tgt_log2_mean=tgt_mean,
+            tgt_log2_std=tgt_std,
+            tgt_f0_p10=tgt_p10,
+            tgt_f0_p90=tgt_p90,
+            pitch_scale=1.0,
+            pitch_offset_semitones=0.0,
+            soft_margin_semitones=4.0,
+        )
+        self.assertAlmostEqual(float(mapped_down[0].item()), 220.0 * (2.0 ** (-5.0 / 12.0)), delta=0.5)
 
         # Fine-tune offset (+2 semitones) shifts median cleanly
         mapped_up = map_f0_distribution(
@@ -5909,6 +5925,260 @@ class TestAudioPipelineQuality(unittest.TestCase):
         self.assertTrue(payload["success"], payload)
         self.assertAlmostEqual(payload["calibrated_formant_shift"], 1.0, places=3)
         self.assertEqual(fake_model.calls[-1][1], 1.0)
+
+    def test_calibrate_match_eq_auto_formant_shift_selects_negative_when_model_too_bright(self):
+        import io
+        import threading
+        import wave
+        from webserver.restapi.MMVC_Rest_VoiceChanger import MMVC_Rest_VoiceChanger
+
+        def _make_formant_wav_bytes(f0_hz: float, peak_hz: float, dur_sec: float = 0.8, sr: int = 16000) -> bytes:
+            t = np.arange(int(sr * dur_sec), dtype=np.float32) / float(sr)
+            sig = np.zeros_like(t)
+            for k in range(1, 25):
+                fk = k * f0_hz
+                if fk >= sr * 0.45:
+                    break
+                amp = math.exp(-0.5 * ((fk - peak_hz) / 300.0) ** 2) + 0.1 / k
+                sig += amp * np.sin(2.0 * math.pi * fk * t)
+            sig *= 0.25 / max(float(np.max(np.abs(sig))), 1e-6)
+            pcm = (np.clip(sig, -1.0, 1.0) * 32767.0).astype(np.int16)
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm.tobytes())
+            return buf.getvalue()
+
+        class DummyUpload:
+            def __init__(self, filename: str, data: bytes):
+                self.filename = filename
+                self._data = data
+
+            async def read(self) -> bytes:
+                return self._data
+
+        class FakeBrightVCModel:
+            def __init__(self):
+                self.pipeline = MagicMock()
+                self.pipeline.pitchExtractor = None
+                self.device_manager = MagicMock()
+                self.device_manager.device = torch.device("cpu")
+                self.calls = []
+
+            def convert_offline(self, audio_in, sample_rate, pitch_dist_cfg=None, formant_shift_override=None):
+                fs = float(formant_shift_override or 0.0)
+                self.calls.append((len(audio_in), fs))
+                sr = 16000
+                dur = max(0.4, len(audio_in) / float(sample_rate))
+                t = np.arange(int(sr * dur), dtype=np.float32) / float(sr)
+                peak = 1200.0 if abs(fs + 1.0) < 1e-3 else (1800.0 + 400.0 * fs)
+                sig = np.zeros_like(t)
+                for k in range(1, 25):
+                    fk = k * 240.0
+                    if fk >= sr * 0.45:
+                        break
+                    amp = math.exp(-0.5 * ((fk - peak) / 300.0) ** 2) + 0.1 / k
+                    sig += amp * np.sin(2.0 * math.pi * fk * t)
+                sig *= 0.25 / max(float(np.max(np.abs(sig))), 1e-6)
+                return sig.astype(np.float32), sr
+
+        vc_mgr = MagicMock()
+        vc_mgr.settings = VoiceChangerSettings()
+        vc_mgr.settings.outputSampleRate = 48000
+        vc_mgr.settings.activeModelId = "m_auto_neg"
+        vc_mgr.device_manager = MagicMock()
+        vc_mgr.device_manager.lock = threading.Lock()
+        vc_mgr.vc = MagicMock()
+        fake_model = FakeBrightVCModel()
+        vc_mgr.vc.vcmodel = fake_model
+
+        rest = MMVC_Rest_VoiceChanger(vc_mgr)
+        resp = _run_coro(
+            rest.post_calibrate_match_eq(
+                target_file=DummyUpload("tgt.wav", _make_formant_wav_bytes(240.0, 1200.0)),
+                input_file=DummyUpload("in.wav", _make_formant_wav_bytes(130.0, 900.0)),
+                run_rvc=True,
+                formant_shift=0.0,
+                auto_formant_shift=True,
+            )
+        )
+        payload = json.loads(resp.body.decode("utf-8"))
+        self.assertTrue(payload["success"], payload)
+        self.assertAlmostEqual(payload["calibrated_formant_shift"], -1.0, places=3)
+        self.assertEqual(fake_model.calls[-1][1], -1.0)
+
+    def test_calibrate_match_eq_auto_formant_shift_fine_search_and_progress(self):
+        import io
+        import threading
+        import wave
+        from webserver.restapi.MMVC_Rest_VoiceChanger import MMVC_Rest_VoiceChanger
+
+        def _make_formant_wav_bytes(f0_hz: float, peak_hz: float, dur_sec: float = 0.8, sr: int = 16000) -> bytes:
+            t = np.arange(int(sr * dur_sec), dtype=np.float32) / float(sr)
+            sig = np.zeros_like(t)
+            for k in range(1, 25):
+                fk = k * f0_hz
+                if fk >= sr * 0.45:
+                    break
+                amp = math.exp(-0.5 * ((fk - peak_hz) / 300.0) ** 2) + 0.1 / k
+                sig += amp * np.sin(2.0 * math.pi * fk * t)
+            sig *= 0.25 / max(float(np.max(np.abs(sig))), 1e-6)
+            pcm = (np.clip(sig, -1.0, 1.0) * 32767.0).astype(np.int16)
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm.tobytes())
+            return buf.getvalue()
+
+        class DummyUpload:
+            def __init__(self, filename: str, data: bytes):
+                self.filename = filename
+                self._data = data
+
+            async def read(self) -> bytes:
+                return self._data
+
+        class FakeFineVCModel:
+            def __init__(self):
+                self.pipeline = MagicMock()
+                self.pipeline.pitchExtractor = None
+                self.device_manager = MagicMock()
+                self.device_manager.device = torch.device("cpu")
+                self.calls = []
+
+            def convert_offline(self, audio_in, sample_rate, pitch_dist_cfg=None, formant_shift_override=None):
+                fs = float(formant_shift_override or 0.0)
+                self.calls.append((len(audio_in), fs))
+                sr = 16000
+                dur = max(0.4, len(audio_in) / float(sample_rate))
+                t = np.arange(int(sr * dur), dtype=np.float32) / float(sr)
+                peak = 1200.0 + 600.0 * (fs + 0.75)
+                sig = np.zeros_like(t)
+                for k in range(1, 25):
+                    fk = k * 240.0
+                    if fk >= sr * 0.45:
+                        break
+                    amp = math.exp(-0.5 * ((fk - peak) / 300.0) ** 2) + 0.1 / k
+                    sig += amp * np.sin(2.0 * math.pi * fk * t)
+                sig *= 0.25 / max(float(np.max(np.abs(sig))), 1e-6)
+                return sig.astype(np.float32), sr
+
+        vc_mgr = MagicMock()
+        vc_mgr.settings = VoiceChangerSettings()
+        vc_mgr.settings.outputSampleRate = 48000
+        vc_mgr.settings.activeModelId = "m_auto_fine"
+        vc_mgr.device_manager = MagicMock()
+        vc_mgr.device_manager.lock = threading.Lock()
+        vc_mgr.vc = MagicMock()
+        fake_model = FakeFineVCModel()
+        vc_mgr.vc.vcmodel = fake_model
+
+        rest = MMVC_Rest_VoiceChanger(vc_mgr)
+        resp = _run_coro(
+            rest.post_calibrate_match_eq(
+                target_file=DummyUpload("tgt.wav", _make_formant_wav_bytes(240.0, 1200.0)),
+                input_file=DummyUpload("in.wav", _make_formant_wav_bytes(130.0, 900.0)),
+                run_rvc=True,
+                formant_shift=0.0,
+                auto_formant_shift=True,
+                job_id="job-fine-test",
+            )
+        )
+        payload = json.loads(resp.body.decode("utf-8"))
+        self.assertTrue(payload["success"], payload)
+        self.assertAlmostEqual(payload["calibrated_formant_shift"], -0.75, places=3)
+        self.assertEqual(fake_model.calls[-1][1], -0.75)
+        prog = json.loads(rest.get_calibrate_match_eq_progress("job-fine-test").body.decode("utf-8"))
+        self.assertEqual(prog["stage"], "done")
+        self.assertEqual(prog["progress"], 100)
+
+    def test_calibrate_match_eq_auto_formant_shift_wide_range_and_0125_step(self):
+        import io
+        import threading
+        import wave
+        from webserver.restapi.MMVC_Rest_VoiceChanger import MMVC_Rest_VoiceChanger
+
+        def _make_formant_wav_bytes(f0_hz: float, peak_hz: float, dur_sec: float = 0.8, sr: int = 16000) -> bytes:
+            t = np.arange(int(sr * dur_sec), dtype=np.float32) / float(sr)
+            sig = np.zeros_like(t)
+            for k in range(1, 25):
+                fk = k * f0_hz
+                if fk >= sr * 0.45:
+                    break
+                amp = math.exp(-0.5 * ((fk - peak_hz) / 300.0) ** 2) + 0.1 / k
+                sig += amp * np.sin(2.0 * math.pi * fk * t)
+            sig *= 0.25 / max(float(np.max(np.abs(sig))), 1e-6)
+            pcm = (np.clip(sig, -1.0, 1.0) * 32767.0).astype(np.int16)
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm.tobytes())
+            return buf.getvalue()
+
+        class DummyUpload:
+            def __init__(self, filename: str, data: bytes):
+                self.filename = filename
+                self._data = data
+
+            async def read(self) -> bytes:
+                return self._data
+
+        class FakeWideFineVCModel:
+            def __init__(self):
+                self.pipeline = MagicMock()
+                self.pipeline.pitchExtractor = None
+                self.device_manager = MagicMock()
+                self.device_manager.device = torch.device("cpu")
+                self.calls = []
+
+            def convert_offline(self, audio_in, sample_rate, pitch_dist_cfg=None, formant_shift_override=None):
+                fs = float(formant_shift_override or 0.0)
+                self.calls.append((len(audio_in), fs))
+                sr = 16000
+                dur = max(0.4, len(audio_in) / float(sample_rate))
+                t = np.arange(int(sr * dur), dtype=np.float32) / float(sr)
+                peak = 1200.0 + 400.0 * (fs + 2.125)
+                sig = np.zeros_like(t)
+                for k in range(1, 25):
+                    fk = k * 240.0
+                    if fk >= sr * 0.45:
+                        break
+                    amp = math.exp(-0.5 * ((fk - peak) / 300.0) ** 2) + 0.1 / k
+                    sig += amp * np.sin(2.0 * math.pi * fk * t)
+                sig *= 0.25 / max(float(np.max(np.abs(sig))), 1e-6)
+                return sig.astype(np.float32), sr
+
+        vc_mgr = MagicMock()
+        vc_mgr.settings = VoiceChangerSettings()
+        vc_mgr.settings.outputSampleRate = 48000
+        vc_mgr.settings.activeModelId = "m_auto_wide_0125"
+        vc_mgr.device_manager = MagicMock()
+        vc_mgr.device_manager.lock = threading.Lock()
+        vc_mgr.vc = MagicMock()
+        fake_model = FakeWideFineVCModel()
+        vc_mgr.vc.vcmodel = fake_model
+
+        rest = MMVC_Rest_VoiceChanger(vc_mgr)
+        resp = _run_coro(
+            rest.post_calibrate_match_eq(
+                target_file=DummyUpload("tgt.wav", _make_formant_wav_bytes(240.0, 1200.0)),
+                input_file=DummyUpload("in.wav", _make_formant_wav_bytes(130.0, 900.0)),
+                run_rvc=True,
+                formant_shift=0.0,
+                auto_formant_shift=True,
+                job_id="job-wide-0125",
+            )
+        )
+        payload = json.loads(resp.body.decode("utf-8"))
+        self.assertTrue(payload["success"], payload)
+        self.assertAlmostEqual(payload["calibrated_formant_shift"], -2.125, places=3)
+        self.assertEqual(fake_model.calls[-1][1], -2.125)
 
     def test_edge_preserving_temporal_smoothing_blocks_consonant_vowel_bleed(self):
         # Sharp orthogonal jump between frames 0..3 (consonant) and 4..7 (vowel)

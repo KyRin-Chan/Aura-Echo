@@ -13,6 +13,7 @@ from voice_changer.FormantProfileManager import FormantProfileManager
 from voice_changer.common.AudioDSP import (
     _select_uniform_active_audio,
     analyze_voice_acoustics,
+    compute_formant_envelope_distance,
     compute_residual_match_eq_curve,
     normalize_audio_loudness,
 )
@@ -27,6 +28,7 @@ logger = logging.getLogger(__name__)
 class MMVC_Rest_VoiceChanger:
     def __init__(self, voiceChangerManager: VoiceChangerManager):
         self.voiceChangerManager = voiceChangerManager
+        self._calibration_progress: dict[str, dict] = {}
         self.router = APIRouter()
         self.router.add_api_route("/test", self.test, methods=["POST"])
         self.router.add_api_route("/edition", self.edition, methods=["GET"])
@@ -36,6 +38,7 @@ class MMVC_Rest_VoiceChanger:
         self.router.add_api_route("/upload_file", self.post_upload_file, methods=["POST"])
         self.router.add_api_route("/analyze_voice", self.post_analyze_voice, methods=["POST"])
         self.router.add_api_route("/calibrate_match_eq", self.post_calibrate_match_eq, methods=["POST"])
+        self.router.add_api_route("/calibrate_match_eq_progress", self.get_calibrate_match_eq_progress, methods=["GET"])
         self.router.add_api_route("/test_audio/upload", self.post_test_audio_upload, methods=["POST"])
         self.router.add_api_route("/test_audio/control", self.post_test_audio_control, methods=["POST"])
         self.router.add_api_route("/test_audio/status", self.get_test_audio_status, methods=["GET"])
@@ -229,6 +232,14 @@ class MMVC_Rest_VoiceChanger:
                 except Exception as ex:
                     logger.warning(f"Failed to remove temp file {input_path}: {ex}")
 
+    def get_calibrate_match_eq_progress(self, job_id: str = ""):
+        return JSONResponse(
+            self._calibration_progress.get(
+                str(job_id or "").strip(),
+                {"stage": "idle", "progress": 0, "step": 0, "total_steps": 0, "detail": ""},
+            )
+        )
+
     async def post_calibrate_match_eq(
         self,
         target_file: UploadFile,
@@ -236,11 +247,28 @@ class MMVC_Rest_VoiceChanger:
         run_rvc: bool = Form(True),
         formant_shift: float = Form(0.0),
         auto_formant_shift: bool = Form(True),
+        job_id: str = Form(""),
     ):
         import uuid
         import os
         from const import TMP_DIR
         import librosa
+
+        _job_id = str(getattr(job_id, "default", job_id) or "").strip()
+
+        def _set_progress(stage: str, progress: int, step: int = 0, total_steps: int = 0, detail: str = "") -> None:
+            if not _job_id:
+                return
+            if len(self._calibration_progress) >= 32 and _job_id not in self._calibration_progress:
+                oldest_key = next(iter(self._calibration_progress))
+                self._calibration_progress.pop(oldest_key, None)
+            self._calibration_progress[_job_id] = {
+                "stage": stage,
+                "progress": int(progress),
+                "step": int(step),
+                "total_steps": int(total_steps),
+                "detail": str(detail),
+            }
 
         os.makedirs(TMP_DIR, exist_ok=True)
         target_ext = os.path.splitext(target_file.filename or "")[1] or ".wav"
@@ -253,6 +281,7 @@ class MMVC_Rest_VoiceChanger:
                 f.write(await target_file.read())
             with open(input_path, "wb") as f:
                 f.write(await input_file.read())
+            _set_progress("analyzing", 8)
 
             vcmodel = getattr(self.voiceChangerManager.vc, "vcmodel", None)
             pe = getattr(getattr(vcmodel, "pipeline", None), "pitchExtractor", None)
@@ -274,6 +303,7 @@ class MMVC_Rest_VoiceChanger:
             tgt_res = await asyncio.to_thread(_analyze_with_active_pe, y_tgt, sr_tgt)
             y_in, sr_in = await asyncio.to_thread(lambda p: librosa.load(p, sr=None, mono=True), input_path)
             y_in = normalize_audio_loudness(y_in, int(sr_in))
+            _set_progress("analyzing", 15)
 
             dry_in_res = None
             pitch_dist_cfg = None
@@ -314,58 +344,91 @@ class MMVC_Rest_VoiceChanger:
 
                 if auto_fs_enabled and abs(eff_formant_shift) < 1e-4:
                     y_probe = _select_uniform_active_audio(y_in, int(sr_in), 5.0, n_segments=3)
-                    if pitch_dist_cfg is not None:
-                        delta_st = (pitch_dist_cfg["tgt_mean"] - pitch_dist_cfg["src_mean"]) * 12.0
-                    else:
-                        delta_st = float(getattr(settings, "tran", 0.0))
-                    if delta_st >= 4.0:
-                        candidates = (0.0, 0.5, 1.0, 1.5)
-                    elif delta_st <= -4.0:
-                        candidates = (-1.5, -1.0, -0.5, 0.0)
-                    else:
-                        candidates = (-0.5, 0.0, 0.5)
+                    coarse_candidates = (-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0)
+                    refine_deltas = (0.5, 0.25, 0.125)
 
-                    def _search_best_formant_shift() -> float:
+                    def _fmt_fs(val: float) -> str:
+                        return f"{val:+.3f}" if abs(val * 100.0 - round(val * 100.0)) > 1e-3 else f"{val:+.2f}"
+
+                    def _evaluate_candidate(cand_fs: float, step_idx: int, cur_total: int) -> float:
+                        _set_progress(
+                            "searching_formant",
+                            15 + int(round(60.0 * float(step_idx - 1) / float(max(1, cur_total)))),
+                            step=step_idx,
+                            total_steps=cur_total,
+                            detail=_fmt_fs(cand_fs),
+                        )
+                        with self.voiceChangerManager.device_manager.lock:
+                            y_cand, sr_cand = vcmodel.convert_offline(
+                                y_probe,
+                                int(sr_in),
+                                pitch_dist_cfg=pitch_dist_cfg,
+                                formant_shift_override=cand_fs,
+                            )
+                        if y_cand is None or y_cand.size == 0:
+                            return float("inf")
+                        cand_res = (
+                            analyze_voice_acoustics(
+                                y_cand,
+                                int(sr_cand),
+                                pitch_extractor=pe,
+                                pitch_extractor_device=pe_device,
+                            )
+                            if pe is not None
+                            else analyze_voice_acoustics(y_cand, int(sr_cand))
+                        )
+                        cand_dist_db = compute_formant_envelope_distance(
+                            tgt_res["envelope"],
+                            int(tgt_res["sr"]),
+                            cand_res["envelope"],
+                            int(cand_res["sr"]),
+                        )
+                        return float(cand_dist_db) + 0.04 * abs(float(cand_fs))
+
+                    def _search_best_formant_shift() -> tuple[float, int]:
                         best_fs = 0.0
                         best_score = float("inf")
-                        for cand_fs in candidates:
-                            with self.voiceChangerManager.device_manager.lock:
-                                y_cand, sr_cand = vcmodel.convert_offline(
-                                    y_probe,
-                                    int(sr_in),
-                                    pitch_dist_cfg=pitch_dist_cfg,
-                                    formant_shift_override=cand_fs,
-                                )
-                            if y_cand is None or y_cand.size == 0:
-                                continue
-                            cand_res = (
-                                analyze_voice_acoustics(
-                                    y_cand,
-                                    int(sr_cand),
-                                    pitch_extractor=pe,
-                                    pitch_extractor_device=pe_device,
-                                )
-                                if pe is not None
-                                else analyze_voice_acoustics(y_cand, int(sr_cand))
-                            )
-                            _, _, cand_rms_db, _ = compute_residual_match_eq_curve(
-                                tgt_res["envelope"],
-                                int(tgt_res["sr"]),
-                                cand_res["envelope"],
-                                int(cand_res["sr"]),
-                                post_sr=post_sr,
-                                max_db=3.5,
-                                hf_max_db=2.0,
-                                smooth_octaves=0.75,
-                                low_boost_max_db=1.0,
-                            )
-                            score = float(cand_rms_db) + (0.0 if abs(cand_fs) < 1e-4 else 0.15)
+                        evaluated: set[float] = set()
+                        step_idx = 0
+                        cur_total = len(coarse_candidates) + 2 * len(refine_deltas)
+
+                        for cand_fs in coarse_candidates:
+                            cand_r = round(float(cand_fs), 3)
+                            evaluated.add(cand_r)
+                            step_idx += 1
+                            score = _evaluate_candidate(cand_r, step_idx, cur_total)
                             if score < best_score:
                                 best_score = score
-                                best_fs = float(cand_fs)
-                        return best_fs
+                                best_fs = cand_r
 
-                    eff_formant_shift = await asyncio.to_thread(_search_best_formant_shift)
+                        for idx, delta in enumerate(refine_deltas):
+                            stage_cands = []
+                            for d in (-delta, delta):
+                                cand_r = round(best_fs + d, 3)
+                                if -3.0 <= cand_r <= 3.0 and cand_r not in evaluated:
+                                    stage_cands.append(cand_r)
+                            remaining_stages = len(refine_deltas) - idx - 1
+                            cur_total = step_idx + len(stage_cands) + 2 * remaining_stages
+                            for cand_r in stage_cands:
+                                evaluated.add(cand_r)
+                                step_idx += 1
+                                score = _evaluate_candidate(cand_r, step_idx, cur_total)
+                                if score < best_score:
+                                    best_score = score
+                                    best_fs = cand_r
+
+                        return best_fs, step_idx
+
+                    eff_formant_shift, total_steps = await asyncio.to_thread(_search_best_formant_shift)
+                    _set_progress(
+                        "converting",
+                        75,
+                        step=total_steps,
+                        total_steps=total_steps,
+                        detail=_fmt_fs(eff_formant_shift),
+                    )
+                else:
+                    _set_progress("converting", 40)
 
                 def _run_offline():
                     with self.voiceChangerManager.device_manager.lock:
@@ -378,6 +441,7 @@ class MMVC_Rest_VoiceChanger:
 
                 y_base, sr_base = await asyncio.to_thread(_run_offline)
                 if y_base is None or y_base.size == 0:
+                    _set_progress("error", 0)
                     return JSONResponse({
                         "success": False,
                         "error": "Offline RVC conversion returned empty audio.",
@@ -385,6 +449,7 @@ class MMVC_Rest_VoiceChanger:
             else:
                 y_base, sr_base = y_in, int(sr_in)
 
+            _set_progress("computing_eq", 92)
             base_res = await asyncio.to_thread(_analyze_with_active_pe, y_base, sr_base)
 
             _, _, rms_residual_db, max_correction_db = compute_residual_match_eq_curve(
@@ -400,6 +465,7 @@ class MMVC_Rest_VoiceChanger:
             )
 
             _fs_resp = float(eff_formant_shift)
+            _set_progress("done", 100)
 
             return JSONResponse({
                 "success": True,
@@ -428,6 +494,7 @@ class MMVC_Rest_VoiceChanger:
             })
 
         except Exception as e:
+            _set_progress("error", 0)
             logger.exception(e)
             error_msg = str(e)
             if "NoBackendError" in type(e).__name__ or "NoBackendError" in error_msg:
