@@ -60,13 +60,24 @@ function ModelSettings({
   const [immediatePitchMode, setImmediatePitchMode] = useState<'speech' | 'singing'>(
     appState.serverSetting?.serverSetting?.formantProfilePitchMode === 'singing' ? 'singing' : 'speech'
   );
-  const [immediateCalFormantShift, setImmediateCalFormantShift] = useState<number>(
-    appState.serverSetting?.serverSetting?.formantProfileFormantShift ?? 0.0
-  );
+  const [immediateCalFormantShift, setImmediateCalFormantShift] = useState<number>(0.0);
 
   const [profiles, setProfiles] = useState<FormantProfile[]>([]);
   const [bindings, setBindings] = useState<Record<string, ModelFormantBinding>>({});
   const [isCalibrationSlidersCollapsed, setIsCalibrationSlidersCollapsed] = useState<boolean>(true);
+
+  const isCalibrationMode = Boolean(appState.serverSetting?.serverSetting?.formantProfileActive);
+  const activeModelId = appState.serverSetting?.serverSetting?.activeModelId || "";
+  const activeBinding = activeModelId ? bindings[activeModelId] : undefined;
+  const boundInputProfile = activeBinding?.inputProfileId
+    ? profiles.find((p) => p.id === activeBinding.inputProfileId)
+    : undefined;
+  const boundTargetProfile = activeBinding?.targetProfileId
+    ? profiles.find((p) => p.id === activeBinding.targetProfileId)
+    : undefined;
+  const hasBoundPair = Boolean(boundInputProfile && boundTargetProfile);
+  const hasPitchMappingStats = serializePitchStats(boundInputProfile, boundTargetProfile) !== "{}";
+  const baseFormantShift = Number(boundInputProfile?.calibratedFormantShift ?? 0.0);
 
   useEffect(() => {
     const loadProfilesAndBindings = async () => {
@@ -103,9 +114,9 @@ function ModelSettings({
       setImmediatePitchMode(
         appState.serverSetting.serverSetting.formantProfilePitchMode === 'singing' ? 'singing' : 'speech'
       );
-      setImmediateCalFormantShift(
-        appState.serverSetting.serverSetting.formantProfileFormantShift ?? 0.0
-      );
+      const totalFs = appState.serverSetting.serverSetting.formantProfileFormantShift ?? baseFormantShift;
+      const relFs = Math.round((totalFs - baseFormantShift) * 1000) / 1000;
+      setImmediateCalFormantShift(relFs);
     }
   }, [
     appState.serverSetting?.serverSetting?.tran,
@@ -115,7 +126,8 @@ function ModelSettings({
     appState.serverSetting?.serverSetting?.formantProfilePitchScale,
     appState.serverSetting?.serverSetting?.formantProfilePitchOffset,
     appState.serverSetting?.serverSetting?.formantProfilePitchMode,
-    appState.serverSetting?.serverSetting?.formantProfileFormantShift
+    appState.serverSetting?.serverSetting?.formantProfileFormantShift,
+    baseFormantShift
   ]);
 
   const handleModeChange = (isCalibration: boolean) => {
@@ -180,11 +192,15 @@ function ModelSettings({
     } else {
       const inputProfile = profiles.find((p) => p.id === inputProfileId);
       if (inputProfile) {
+        const nextBase = Number(inputProfile.calibratedFormantShift ?? 0.0);
+        saveFormantBinding(activeModelId, { formantShift: nextBase });
+        setBindings(getAllFormantBindings());
         appState.serverSetting.updateServerSettings({
           ...appState.serverSetting.serverSetting,
           formantProfileInputEnvelope: serializeProfileEnvelope(inputProfile),
           formantProfileInputSr: inputProfile.sr,
-          formantProfilePitchStats: serializePitchStats(inputProfile, pairedTargetProfile)
+          formantProfilePitchStats: serializePitchStats(inputProfile, pairedTargetProfile),
+          formantProfileFormantShift: nextBase
         });
       }
     }
@@ -279,30 +295,22 @@ function ModelSettings({
     });
   };
 
-  const handleCalFormantShiftChange = (val: number) => {
-    const activeModelId = appState.serverSetting?.serverSetting?.activeModelId;
-    if (activeModelId) {
-      saveFormantBinding(activeModelId, { formantShift: val });
+  const handleCalFormantShiftChange = (delta: number) => {
+    const effectiveTotal = Math.max(
+      -3.0,
+      Math.min(3.0, Math.round((baseFormantShift + delta) * 1000) / 1000)
+    );
+    const currentModelId = appState.serverSetting?.serverSetting?.activeModelId;
+    if (currentModelId) {
+      saveFormantBinding(currentModelId, { formantShift: effectiveTotal });
       setBindings(getAllFormantBindings());
     }
 
     appState.serverSetting.updateServerSettings({
       ...appState.serverSetting.serverSetting,
-      formantProfileFormantShift: val
+      formantProfileFormantShift: effectiveTotal
     });
   };
-
-  const isCalibrationMode = Boolean(appState.serverSetting?.serverSetting?.formantProfileActive);
-  const activeModelId = appState.serverSetting?.serverSetting?.activeModelId || "";
-  const activeBinding = activeModelId ? bindings[activeModelId] : undefined;
-  const boundInputProfile = activeBinding?.inputProfileId
-    ? profiles.find((p) => p.id === activeBinding.inputProfileId)
-    : undefined;
-  const boundTargetProfile = activeBinding?.targetProfileId
-    ? profiles.find((p) => p.id === activeBinding.targetProfileId)
-    : undefined;
-  const hasBoundPair = Boolean(boundInputProfile && boundTargetProfile);
-  const hasPitchMappingStats = serializePitchStats(boundInputProfile, boundTargetProfile) !== "{}";
 
   const speakerOptions =
     model && model.speakers && Object.keys(model.speakers).length > 0
@@ -526,10 +534,10 @@ function ModelSettings({
                   />
                 </div>
 
-                {/* Formant Shift (tract length) in Calibration Mode */}
+                {/* Formant Fine-Tune (relative to calibrated profile baseline) in Calibration Mode */}
                 <div>
                   <label htmlFor="formantProfileFormantShift" className={CSS_CLASSES.label}>
-                    {t('formantShiftLabel')}
+                    {t('formantFineTuneLabel')}
                   </label>
                   <MD3Slider
                     id="formantProfileFormantShift"
@@ -541,7 +549,10 @@ function ModelSettings({
                     onImmediateChange={setImmediateCalFormantShift}
                     disabled={!model}
                     showValue={true}
-                    valueFormatter={(val) => `${val > 0 ? '+' : ''}${val.toFixed(2)}`}
+                    valueFormatter={(val) => {
+                      const v = Math.abs(val) < 1e-4 ? 0 : val;
+                      return `${v > 0 ? '+' : ''}${v.toFixed(2)}`;
+                    }}
                   />
                 </div>
 
