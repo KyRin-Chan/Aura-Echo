@@ -53,7 +53,7 @@ class DeviceManager(object):
         self.dml_enabled: bool = torch_directml.is_available()
         self.fp16_available = False
         self.bf16_available = False
-        self.inference_precision: str = "amp_fp16"
+        self.inference_precision: str = "fp16"
         self.force_fp32 = False
         self.disable_jit = False
         self.use_tensorrt = False
@@ -79,7 +79,7 @@ class DeviceManager(object):
         if inference_precision is not None and str(inference_precision).strip().lower() in VALID_INFERENCE_PRECISIONS:
             self.inference_precision = str(inference_precision).strip().lower()
         else:
-            self.inference_precision = "fp32" if bool(force_fp32) else "amp_fp16"
+            self.inference_precision = "fp32" if bool(force_fp32) else "fp16"
         self.force_fp32 = self.inference_precision == "fp32"
         self.disable_jit = disable_jit
         self.use_tensorrt = bool(use_tensorrt)
@@ -175,6 +175,9 @@ class DeviceManager(object):
 
     def use_fp16(self):
         return self.fp16_available and self.get_effective_precision() != "fp32"
+
+    def use_onnx_fp16(self) -> bool:
+        return self.fp16_available and self.get_effective_precision() in ("fp16", "amp_fp16")
 
     def use_bf16(self) -> bool:
         return self.get_effective_precision() == "bf16"
@@ -356,7 +359,7 @@ class DeviceManager(object):
                 providers.append("TensorrtExecutionProvider")
                 options.append({
                     "device_id": self.device.index,
-                    "trt_fp16_enable": self.use_fp16(),
+                    "trt_fp16_enable": self.use_onnx_fp16(),
                     "trt_engine_cache_enable": True,
                     "trt_engine_cache_path": trt_cache_dir,
                     "trt_timing_cache_enable": True,
@@ -397,9 +400,9 @@ class DeviceManager(object):
             torch.mps.empty_cache()
         elif self.cuda_enabled:
             torch.cuda.empty_cache()
-        p = str(precision or "amp_fp16").strip().lower()
+        p = str(precision or "fp16").strip().lower()
         if p not in VALID_INFERENCE_PRECISIONS:
-            p = "amp_fp16"
+            p = "fp16"
         self.inference_precision = p
         self.force_fp32 = p == "fp32"
         logger.info(
@@ -410,7 +413,7 @@ class DeviceManager(object):
         if force_fp32:
             self.set_inference_precision("fp32")
         else:
-            target = "amp_fp16" if self.inference_precision == "fp32" else self.inference_precision
+            target = "fp16" if self.inference_precision == "fp32" else self.inference_precision
             self.set_inference_precision(target)
 
     def set_use_tensorrt(self, use_tensorrt: bool):

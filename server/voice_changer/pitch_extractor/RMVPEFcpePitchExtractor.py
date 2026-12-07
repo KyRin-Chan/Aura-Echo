@@ -57,9 +57,13 @@ class RMVPEFcpePitchExtractor(PitchExtractor):
             is_half=False,
         ).to(self.device)
 
-        self._fcpe_stream: Optional[torch.cuda.Stream] = (
-            torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
-        )
+        if self.device.type == "cuda":
+            _, greatest_p = torch.cuda.Stream.priority_range()
+            self._fcpe_stream: Optional[torch.cuda.Stream] = torch.cuda.Stream(
+                device=self.device, priority=greatest_p
+            )
+        else:
+            self._fcpe_stream = None
 
     def reset(self) -> None:
         """Reset cross-chunk F0 continuity state."""
@@ -96,18 +100,29 @@ class RMVPEFcpePitchExtractor(PitchExtractor):
         s1_l: list[float],
         s2_l: list[float],
         cent_tail_blend_l: list[float],
+        start_prev_cent: Optional[float] = None,
+        start_unvoiced_run: Optional[int] = None,
+        allow_hist_seed: bool = True,
     ) -> tuple[list[float], list[bool], list[bool]]:
         """HPA-RMVPE primary / FCPE backup causal arbitration."""
         cent_out_l = [0.0] * T
         voiced_out_l = [False] * T
         used_backup_l = [False] * T
 
-        prev_cent = float(initial_prev_cent) if (hist_end == 0 and initial_prev_cent > 0.0) else 0.0
-        unvoiced_run = 0 if prev_cent > 0.0 else 4
+        if start_prev_cent is not None:
+            prev_cent = float(start_prev_cent)
+            unvoiced_run = (
+                int(start_unvoiced_run)
+                if start_unvoiced_run is not None
+                else (0 if prev_cent > 0.0 else 4)
+            )
+        else:
+            prev_cent = float(initial_prev_cent) if (hist_end == 0 and initial_prev_cent > 0.0) else 0.0
+            unvoiced_run = 0 if prev_cent > 0.0 else 4
         tail_start = max(0, T - 4)
 
         for t in range(T):
-            if t == hist_end and hist_end > 0 and hist_end <= 2 and prev_cent == 0.0 and initial_prev_cent > 0.0:
+            if allow_hist_seed and t == hist_end and hist_end > 0 and hist_end <= 2 and prev_cent == 0.0 and initial_prev_cent > 0.0:
                 prev_cent = float(initial_prev_cent)
                 unvoiced_run = 0
 
@@ -314,161 +329,220 @@ class RMVPEFcpePitchExtractor(PitchExtractor):
                     np.clip(np.maximum(s1, s2), np.float32(0.0), np.float32(1.0)),
                     np.float32(0.0),
                 ).astype(np.float32, copy=False)
-        elif primary_backup:
-            cent_out_l, voiced_out_l, used_backup_l = cls._arbitrate_primary_backup(
-                T=T,
-                hist_end=hist_end,
-                initial_prev_cent=initial_prev_cent,
-                v1_high_l=v1_high.tolist(),
-                v2_high_l=v2_high.tolist(),
-                v1_low_l=v1_low.tolist(),
-                v2_low_l=v2_low.tolist(),
-                cent1_l=cent1.tolist(),
-                cent2_l=cent2.tolist(),
-                diff_l=diff_cents.tolist(),
-                s1_l=s1.tolist(),
-                s2_l=s2.tolist(),
-                cent_tail_blend_l=cent_tail_blend.tolist(),
-            )
-            cent_final = np.asarray(cent_out_l, dtype=np.float32)
-            voiced_final = np.asarray(voiced_out_l, dtype=bool)
-            f0_np = np.where(
-                voiced_final,
-                np.float32(10.0) * np.power(np.float32(2.0), cent_final / np.float32(1200.0)),
-                np.float32(0.0),
-            ).astype(np.float32, copy=False)
-            used_backup_np = np.asarray(used_backup_l, dtype=bool)
-            raw_out_conf = np.where(used_backup_np, s2, s1)
-            conf_np = np.where(
-                f0_np > np.float32(0.0),
-                np.clip(raw_out_conf, np.float32(0.0), np.float32(1.0)),
-                np.float32(0.0),
-            ).astype(np.float32, copy=False)
         else:
-            cent_out = np.where(v1_low & v2_low, cent_fused, np.where(v1_low, cent1, cent2))
+            first_arb = int(np.argmax(need_arb))
+            can_skip_prefix = first_arb > 0 and not (0 < hist_end <= 2 and first_arb > hist_end)
+            start_t = first_arb if can_skip_prefix else 0
+            tail_start = max(0, T - 4)
 
-            v1_high_l = v1_high.tolist()
-            v2_high_l = v2_high.tolist()
-            v1_low_l = v1_low.tolist()
-            v2_low_l = v2_low.tolist()
-            cent1_l = cent1.tolist()
-            cent2_l = cent2.tolist()
-            diff_l = diff_cents.tolist()
-            s1_l = s1.tolist()
-            s2_l = s2.tolist()
-            cent_fused_l = cent_fused.tolist()
-            cent_out_l = cent_out.tolist()
-            voiced_out_l = [False] * T
-
-            prev_cent = seed_at_start
-            unvoiced_run = 0 if prev_cent > 0.0 else 4
-
-            for t in range(T):
-                if t == hist_end and hist_end > 0 and hist_end <= 2 and prev_cent == 0.0 and initial_prev_cent > 0.0:
-                    prev_cent = float(initial_prev_cent)
-                    unvoiced_run = 0
-
-                if v1_high_l[t] and v2_high_l[t]:
-                    if diff_l[t] <= 50.0:
-                        c_val = cent_fused_l[t]
+            if primary_backup:
+                if start_t > 0:
+                    cent_pre = np.where(both_high[:start_t], cent1[:start_t], np.float32(0.0))
+                    if start_t > tail_start:
+                        ts = max(0, tail_start)
+                        cent_pre[ts:start_t] = np.where(
+                            both_high[ts:start_t], cent_tail_blend[ts:start_t], np.float32(0.0)
+                        )
+                    voiced_pre = both_high[:start_t]
+                    v_idx = np.flatnonzero(voiced_pre)
+                    if v_idx.size > 0:
+                        last_v = int(v_idx[-1])
+                        prefix_unvoiced = (start_t - 1) - last_v
+                        prefix_prev_cent = 0.0 if prefix_unvoiced > 3 else float(cent_pre[last_v])
                     else:
-                        # Large divergence (e.g. octave error): never average; hard-switch using causal continuity
-                        if prev_cent > 0.0:
-                            p1 = math.exp(-abs(cent1_l[t] - prev_cent) / 250.0)
-                            p2 = math.exp(-abs(cent2_l[t] - prev_cent) / 250.0)
-                            score1 = s1_l[t] * (0.35 + 0.65 * p1)
-                            score2 = s2_l[t] * (0.35 + 0.65 * p2)
-                        else:
-                            score1 = s1_l[t]
-                            score2 = s2_l[t]
-                        c_val = cent1_l[t] if score1 >= score2 else cent2_l[t]
-                    cent_out_l[t] = c_val
-                    voiced_out_l[t] = True
-                    prev_cent = c_val
-                    unvoiced_run = 0
-                    continue
+                        prefix_unvoiced = (0 if seed_at_start > 0.0 else 4) + start_t
+                        prefix_prev_cent = seed_at_start if prefix_unvoiced <= 3 else 0.0
 
-                if v1_high_l[t] or v2_high_l[t]:
-                    if v1_low_l[t] and v2_low_l[t] and diff_l[t] <= 50.0:
-                        c_val = cent_fused_l[t]
-                        cent_out_l[t] = c_val
-                        voiced_out_l[t] = True
+                    cent_rem, voiced_rem, used_rem = cls._arbitrate_primary_backup(
+                        T=T - start_t,
+                        hist_end=hist_end - start_t if hist_end > start_t else 0,
+                        initial_prev_cent=initial_prev_cent,
+                        v1_high_l=v1_high[start_t:].tolist(),
+                        v2_high_l=v2_high[start_t:].tolist(),
+                        v1_low_l=v1_low[start_t:].tolist(),
+                        v2_low_l=v2_low[start_t:].tolist(),
+                        cent1_l=cent1[start_t:].tolist(),
+                        cent2_l=cent2[start_t:].tolist(),
+                        diff_l=diff_cents[start_t:].tolist(),
+                        s1_l=s1[start_t:].tolist(),
+                        s2_l=s2[start_t:].tolist(),
+                        cent_tail_blend_l=cent_tail_blend[start_t:].tolist(),
+                        start_prev_cent=prefix_prev_cent,
+                        start_unvoiced_run=prefix_unvoiced,
+                        allow_hist_seed=(0 < hist_end <= 2),
+                    )
+                    cent_final = np.concatenate((cent_pre.astype(np.float32), np.asarray(cent_rem, dtype=np.float32)))
+                    voiced_final = np.concatenate((voiced_pre, np.asarray(voiced_rem, dtype=bool)))
+                    used_backup_np = np.concatenate((np.zeros(start_t, dtype=bool), np.asarray(used_rem, dtype=bool)))
+                else:
+                    cent_out_l, voiced_out_l, used_backup_l = cls._arbitrate_primary_backup(
+                        T=T,
+                        hist_end=hist_end,
+                        initial_prev_cent=initial_prev_cent,
+                        v1_high_l=v1_high.tolist(),
+                        v2_high_l=v2_high.tolist(),
+                        v1_low_l=v1_low.tolist(),
+                        v2_low_l=v2_low.tolist(),
+                        cent1_l=cent1.tolist(),
+                        cent2_l=cent2.tolist(),
+                        diff_l=diff_cents.tolist(),
+                        s1_l=s1.tolist(),
+                        s2_l=s2.tolist(),
+                        cent_tail_blend_l=cent_tail_blend.tolist(),
+                    )
+                    cent_final = np.asarray(cent_out_l, dtype=np.float32)
+                    voiced_final = np.asarray(voiced_out_l, dtype=bool)
+                    used_backup_np = np.asarray(used_backup_l, dtype=bool)
+
+                f0_np = np.where(
+                    voiced_final,
+                    np.float32(10.0) * np.power(np.float32(2.0), cent_final / np.float32(1200.0)),
+                    np.float32(0.0),
+                ).astype(np.float32, copy=False)
+                raw_out_conf = np.where(used_backup_np, s2, s1)
+                conf_np = np.where(
+                    f0_np > np.float32(0.0),
+                    np.clip(raw_out_conf, np.float32(0.0), np.float32(1.0)),
+                    np.float32(0.0),
+                ).astype(np.float32, copy=False)
+            else:
+                cent_out = np.where(v1_low & v2_low, cent_fused, np.where(v1_low, cent1, cent2))
+                voiced_final = np.zeros(T, dtype=bool)
+                if start_t > 0:
+                    voiced_final[:start_t] = both_high[:start_t]
+                    v_idx = np.flatnonzero(voiced_final[:start_t])
+                    if v_idx.size > 0:
+                        last_v = int(v_idx[-1])
+                        unvoiced_run = (start_t - 1) - last_v
+                        prev_cent = 0.0 if unvoiced_run > 3 else float(cent_out[last_v])
+                    else:
+                        unvoiced_run = (0 if seed_at_start > 0.0 else 4) + start_t
+                        prev_cent = seed_at_start if unvoiced_run <= 3 else 0.0
+                else:
+                    prev_cent = seed_at_start
+                    unvoiced_run = 0 if prev_cent > 0.0 else 4
+
+                v1_high_l = v1_high[start_t:].tolist()
+                v2_high_l = v2_high[start_t:].tolist()
+                v1_low_l = v1_low[start_t:].tolist()
+                v2_low_l = v2_low[start_t:].tolist()
+                cent1_l = cent1[start_t:].tolist()
+                cent2_l = cent2[start_t:].tolist()
+                diff_l = diff_cents[start_t:].tolist()
+                s1_l = s1[start_t:].tolist()
+                s2_l = s2[start_t:].tolist()
+                cent_fused_l = cent_fused[start_t:].tolist()
+                cent_out_l = cent_out[start_t:].tolist()
+                rem_len = T - start_t
+                voiced_out_l = [False] * rem_len
+
+                for idx in range(rem_len):
+                    t = start_t + idx
+                    if t == hist_end and hist_end > 0 and hist_end <= 2 and prev_cent == 0.0 and initial_prev_cent > 0.0:
+                        prev_cent = float(initial_prev_cent)
+                        unvoiced_run = 0
+
+                    if v1_high_l[idx] and v2_high_l[idx]:
+                        if diff_l[idx] <= 50.0:
+                            c_val = cent_fused_l[idx]
+                        else:
+                            # Large divergence (e.g. octave error): never average; hard-switch using causal continuity
+                            if prev_cent > 0.0:
+                                p1 = math.exp(-abs(cent1_l[idx] - prev_cent) / 250.0)
+                                p2 = math.exp(-abs(cent2_l[idx] - prev_cent) / 250.0)
+                                score1 = s1_l[idx] * (0.35 + 0.65 * p1)
+                                score2 = s2_l[idx] * (0.35 + 0.65 * p2)
+                            else:
+                                score1 = s1_l[idx]
+                                score2 = s2_l[idx]
+                            c_val = cent1_l[idx] if score1 >= score2 else cent2_l[idx]
+                        cent_out_l[idx] = c_val
+                        voiced_out_l[idx] = True
                         prev_cent = c_val
                         unvoiced_run = 0
-                    else:
-                        c_act = cent1_l[t] if v1_high_l[t] else cent2_l[t]
-                        s_act = s1_l[t] if v1_high_l[t] else s2_l[t]
-                        is_tail = t >= T - 4
-                        max_cont_cents = 260.0 if (is_tail and v2_high_l[t]) else 220.0
-                        if prev_cent > 0.0 and unvoiced_run <= 2:
-                            if abs(c_act - prev_cent) <= max_cont_cents:
-                                accept = True
-                            else:
-                                accept = s_act >= 0.45
-                        else:
-                            accept = s_act >= 0.30
+                        continue
 
-                        if accept:
-                            cent_out_l[t] = c_act
-                            voiced_out_l[t] = True
-                            prev_cent = c_act
+                    if v1_high_l[idx] or v2_high_l[idx]:
+                        if v1_low_l[idx] and v2_low_l[idx] and diff_l[idx] <= 50.0:
+                            c_val = cent_fused_l[idx]
+                            cent_out_l[idx] = c_val
+                            voiced_out_l[idx] = True
+                            prev_cent = c_val
                             unvoiced_run = 0
                         else:
-                            voiced_out_l[t] = False
+                            c_act = cent1_l[idx] if v1_high_l[idx] else cent2_l[idx]
+                            s_act = s1_l[idx] if v1_high_l[idx] else s2_l[idx]
+                            is_tail = t >= T - 4
+                            max_cont_cents = 260.0 if (is_tail and v2_high_l[idx]) else 220.0
+                            if prev_cent > 0.0 and unvoiced_run <= 2:
+                                if abs(c_act - prev_cent) <= max_cont_cents:
+                                    accept = True
+                                else:
+                                    accept = s_act >= 0.45
+                            else:
+                                accept = s_act >= 0.30
+
+                            if accept:
+                                cent_out_l[idx] = c_act
+                                voiced_out_l[idx] = True
+                                prev_cent = c_act
+                                unvoiced_run = 0
+                            else:
+                                voiced_out_l[idx] = False
+                                unvoiced_run += 1
+                                if unvoiced_run > 3:
+                                    prev_cent = 0.0
+                        continue
+
+                    if v1_low_l[idx] or v2_low_l[idx]:
+                        # Hysteresis sustain band: allow keeping voice alive when continuous with active pitch
+                        accepted = False
+                        c_cand = 0.0
+                        if prev_cent > 0.0 and unvoiced_run <= 2:
+                            if v1_low_l[idx] and v2_low_l[idx] and diff_l[idx] <= 80.0:
+                                c_cand = cent_fused_l[idx]
+                                accepted = abs(c_cand - prev_cent) <= 200.0
+                            else:
+                                if v1_low_l[idx] and v2_low_l[idx]:
+                                    if abs(cent1_l[idx] - prev_cent) <= abs(cent2_l[idx] - prev_cent):
+                                        c_cand, s_cand = cent1_l[idx], s1_l[idx]
+                                    else:
+                                        c_cand, s_cand = cent2_l[idx], s2_l[idx]
+                                elif v1_low_l[idx]:
+                                    c_cand, s_cand = cent1_l[idx], s1_l[idx]
+                                else:
+                                    c_cand, s_cand = cent2_l[idx], s2_l[idx]
+                                accepted = abs(c_cand - prev_cent) <= 180.0 and s_cand >= 0.035
+
+                        if accepted:
+                            cent_out_l[idx] = c_cand
+                            voiced_out_l[idx] = True
+                            prev_cent = c_cand
+                            unvoiced_run = 0
+                        else:
+                            voiced_out_l[idx] = False
                             unvoiced_run += 1
                             if unvoiced_run > 3:
                                 prev_cent = 0.0
-                    continue
+                        continue
 
-                if v1_low_l[t] or v2_low_l[t]:
-                    # Hysteresis sustain band: allow keeping voice alive when continuous with active pitch
-                    accepted = False
-                    c_cand = 0.0
-                    if prev_cent > 0.0 and unvoiced_run <= 2:
-                        if v1_low_l[t] and v2_low_l[t] and diff_l[t] <= 80.0:
-                            c_cand = cent_fused_l[t]
-                            accepted = abs(c_cand - prev_cent) <= 200.0
-                        else:
-                            if v1_low_l[t] and v2_low_l[t]:
-                                if abs(cent1_l[t] - prev_cent) <= abs(cent2_l[t] - prev_cent):
-                                    c_cand, s_cand = cent1_l[t], s1_l[t]
-                                else:
-                                    c_cand, s_cand = cent2_l[t], s2_l[t]
-                            elif v1_low_l[t]:
-                                c_cand, s_cand = cent1_l[t], s1_l[t]
-                            else:
-                                c_cand, s_cand = cent2_l[t], s2_l[t]
-                            accepted = abs(c_cand - prev_cent) <= 180.0 and s_cand >= 0.035
+                    voiced_out_l[idx] = False
+                    unvoiced_run += 1
+                    if unvoiced_run > 3:
+                        prev_cent = 0.0
 
-                    if accepted:
-                        cent_out_l[t] = c_cand
-                        voiced_out_l[t] = True
-                        prev_cent = c_cand
-                        unvoiced_run = 0
-                    else:
-                        voiced_out_l[t] = False
-                        unvoiced_run += 1
-                        if unvoiced_run > 3:
-                            prev_cent = 0.0
-                    continue
-
-                voiced_out_l[t] = False
-                unvoiced_run += 1
-                if unvoiced_run > 3:
-                    prev_cent = 0.0
-
-            cent_final = np.asarray(cent_out_l, dtype=np.float32)
-            voiced_final = np.asarray(voiced_out_l, dtype=bool)
-            f0_np = np.where(
-                voiced_final,
-                np.float32(10.0) * np.power(np.float32(2.0), cent_final / np.float32(1200.0)),
-                np.float32(0.0),
-            ).astype(np.float32, copy=False)
-            conf_np = np.where(
-                f0_np > np.float32(0.0),
-                np.clip(np.maximum(s1, s2), np.float32(0.0), np.float32(1.0)),
-                np.float32(0.0),
-            ).astype(np.float32, copy=False)
+                cent_final = np.concatenate((cent_out[:start_t], np.asarray(cent_out_l, dtype=np.float32))) if start_t > 0 else np.asarray(cent_out_l, dtype=np.float32)
+                voiced_final[start_t:] = np.asarray(voiced_out_l, dtype=bool)
+                f0_np = np.where(
+                    voiced_final,
+                    np.float32(10.0) * np.power(np.float32(2.0), cent_final / np.float32(1200.0)),
+                    np.float32(0.0),
+                ).astype(np.float32, copy=False)
+                conf_np = np.where(
+                    f0_np > np.float32(0.0),
+                    np.clip(np.maximum(s1, s2), np.float32(0.0), np.float32(1.0)),
+                    np.float32(0.0),
+                ).astype(np.float32, copy=False)
 
         commit_end = T - max(0, int(tail_frames))
         if commit_end <= 0:
@@ -604,6 +678,10 @@ class RMVPEFcpePitchExtractor(PitchExtractor):
         if f0_np.size == 0:
             empty = torch.empty(0, dtype=audio.dtype, device=audio.device)
             return empty, empty
+        if audio.device.type == "cuda":
+            packed_host = torch.from_numpy(np.ascontiguousarray(np.stack((f0_np, conf_np), axis=0), dtype=np.float32))
+            packed_dev = packed_host.pin_memory().to(device=audio.device, non_blocking=True)
+            return packed_dev[0].to(dtype=audio.dtype), packed_dev[1]
         return (
             torch.from_numpy(f0_np).to(device=audio.device, dtype=audio.dtype),
             torch.from_numpy(conf_np).to(device=audio.device, dtype=torch.float32),

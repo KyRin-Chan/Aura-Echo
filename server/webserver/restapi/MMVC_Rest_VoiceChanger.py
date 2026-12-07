@@ -11,8 +11,10 @@ from const import get_edition, get_version
 from voice_changer.VoiceChangerManager import VoiceChangerManager
 from voice_changer.FormantProfileManager import FormantProfileManager
 from voice_changer.common.AudioDSP import (
+    _select_uniform_active_audio,
     analyze_voice_acoustics,
     compute_residual_match_eq_curve,
+    normalize_audio_loudness,
 )
 from webserver.restapi.mods.FileUploader import upload_file
 
@@ -135,6 +137,7 @@ class MMVC_Rest_VoiceChanger:
         import librosa
 
         y, sr = librosa.load(path, sr=None, mono=True)
+        y = normalize_audio_loudness(y, int(sr))
         res = analyze_voice_acoustics(y, sr)
         return y, int(sr), res
 
@@ -232,6 +235,7 @@ class MMVC_Rest_VoiceChanger:
         input_file: UploadFile,
         run_rvc: bool = Form(True),
         formant_shift: float = Form(0.0),
+        auto_formant_shift: bool = Form(True),
     ):
         import uuid
         import os
@@ -266,11 +270,23 @@ class MMVC_Rest_VoiceChanger:
                 return analyze_voice_acoustics(y_arr, int(sr_val))
 
             y_tgt, sr_tgt = await asyncio.to_thread(lambda p: librosa.load(p, sr=None, mono=True), target_path)
+            y_tgt = normalize_audio_loudness(y_tgt, int(sr_tgt))
             tgt_res = await asyncio.to_thread(_analyze_with_active_pe, y_tgt, sr_tgt)
             y_in, sr_in = await asyncio.to_thread(lambda p: librosa.load(p, sr=None, mono=True), input_path)
+            y_in = normalize_audio_loudness(y_in, int(sr_in))
 
             dry_in_res = None
             pitch_dist_cfg = None
+            settings = self.voiceChangerManager.settings
+            post_sr = int(getattr(settings, "outputSampleRate", 48000) or 48000)
+            _fs_raw = getattr(formant_shift, "default", formant_shift)
+            eff_formant_shift = max(-3.0, min(3.0, float(_fs_raw if _fs_raw is not None else 0.0)))
+            _auto_fs_raw = getattr(auto_formant_shift, "default", auto_formant_shift)
+            if isinstance(_auto_fs_raw, str):
+                auto_fs_enabled = _auto_fs_raw.strip().lower() not in ("0", "false", "no", "off")
+            else:
+                auto_fs_enabled = bool(_auto_fs_raw)
+
             if run_rvc:
                 if (
                     vcmodel is None
@@ -296,8 +312,60 @@ class MMVC_Rest_VoiceChanger:
                         "pitch_mode": "speech",
                     }
 
-                _fs_raw = getattr(formant_shift, "default", formant_shift)
-                eff_formant_shift = max(-3.0, min(3.0, float(_fs_raw if _fs_raw is not None else 0.0)))
+                if auto_fs_enabled and abs(eff_formant_shift) < 1e-4:
+                    y_probe = _select_uniform_active_audio(y_in, int(sr_in), 5.0, n_segments=3)
+                    if pitch_dist_cfg is not None:
+                        delta_st = (pitch_dist_cfg["tgt_mean"] - pitch_dist_cfg["src_mean"]) * 12.0
+                    else:
+                        delta_st = float(getattr(settings, "tran", 0.0))
+                    if delta_st >= 4.0:
+                        candidates = (0.0, 0.5, 1.0, 1.5)
+                    elif delta_st <= -4.0:
+                        candidates = (-1.5, -1.0, -0.5, 0.0)
+                    else:
+                        candidates = (-0.5, 0.0, 0.5)
+
+                    def _search_best_formant_shift() -> float:
+                        best_fs = 0.0
+                        best_score = float("inf")
+                        for cand_fs in candidates:
+                            with self.voiceChangerManager.device_manager.lock:
+                                y_cand, sr_cand = vcmodel.convert_offline(
+                                    y_probe,
+                                    int(sr_in),
+                                    pitch_dist_cfg=pitch_dist_cfg,
+                                    formant_shift_override=cand_fs,
+                                )
+                            if y_cand is None or y_cand.size == 0:
+                                continue
+                            cand_res = (
+                                analyze_voice_acoustics(
+                                    y_cand,
+                                    int(sr_cand),
+                                    pitch_extractor=pe,
+                                    pitch_extractor_device=pe_device,
+                                )
+                                if pe is not None
+                                else analyze_voice_acoustics(y_cand, int(sr_cand))
+                            )
+                            _, _, cand_rms_db, _ = compute_residual_match_eq_curve(
+                                tgt_res["envelope"],
+                                int(tgt_res["sr"]),
+                                cand_res["envelope"],
+                                int(cand_res["sr"]),
+                                post_sr=post_sr,
+                                max_db=3.5,
+                                hf_max_db=2.0,
+                                smooth_octaves=0.75,
+                                low_boost_max_db=1.0,
+                            )
+                            score = float(cand_rms_db) + (0.0 if abs(cand_fs) < 1e-4 else 0.15)
+                            if score < best_score:
+                                best_score = score
+                                best_fs = float(cand_fs)
+                        return best_fs
+
+                    eff_formant_shift = await asyncio.to_thread(_search_best_formant_shift)
 
                 def _run_offline():
                     with self.voiceChangerManager.device_manager.lock:
@@ -319,18 +387,19 @@ class MMVC_Rest_VoiceChanger:
 
             base_res = await asyncio.to_thread(_analyze_with_active_pe, y_base, sr_base)
 
-            settings = self.voiceChangerManager.settings
-            post_sr = int(getattr(settings, "outputSampleRate", 48000) or 48000)
             _, _, rms_residual_db, max_correction_db = compute_residual_match_eq_curve(
                 tgt_res["envelope"],
                 int(tgt_res["sr"]),
                 base_res["envelope"],
                 int(base_res["sr"]),
                 post_sr=post_sr,
+                max_db=3.5,
+                hf_max_db=2.0,
+                smooth_octaves=0.75,
+                low_boost_max_db=1.0,
             )
 
-            _fs_resp_raw = getattr(formant_shift, "default", formant_shift)
-            _fs_resp = max(-3.0, min(3.0, float(_fs_resp_raw if _fs_resp_raw is not None else 0.0)))
+            _fs_resp = float(eff_formant_shift)
 
             return JSONResponse({
                 "success": True,

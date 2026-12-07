@@ -339,9 +339,9 @@ class MelSpectrogram(torch.nn.Module):
                 magnitude = F.pad(magnitude, (0, 0, 0, size - resize))
             magnitude = magnitude[:, :size, :] * self.win_length / win_length_new
         mel_output = torch.matmul(self.mel_basis, magnitude)
-        if self.target_dtype != torch.float32:
-            mel_output = mel_output.to(dtype=self.target_dtype)
         log_mel_spec = torch.log(torch.clamp(mel_output, min=self.clamp))
+        if self.target_dtype != torch.float32:
+            log_mel_spec = log_mel_spec.to(dtype=self.target_dtype)
         return log_mel_spec
 
 

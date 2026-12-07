@@ -111,6 +111,8 @@ class VoiceChangerV2:
             mixed = F.pad(audio, (0, needed_out - audio.shape[0]))[: out_block_frame]
         else:
             mixed = audio[: out_block_frame]
+        if self.vcmodel is not None and getattr(type(self.vcmodel), "apply_post_sola_rms", None) is not None:
+            mixed = self.vcmodel.apply_post_sola_rms(mixed, 0, out_block_frame, int(audio.shape[0]))
         if self.vcmodel is not None and hasattr(self.vcmodel, "formant_filter") and self.vcmodel.formant_filter is not None:
             _ = self.vcmodel.formant_filter.apply_post(mixed)
 
@@ -312,6 +314,10 @@ class VoiceChangerV2:
             fade_len = min(block_size, self.crossfade_frame)
             if fade_len > 0:
                 tail_t = self.sola_buffer[:fade_len] * self.fade_out_window[:fade_len]
+                if self.vcmodel is not None:
+                    last_g = getattr(self.vcmodel, "_rms_gain_ema_t", None)
+                    if isinstance(last_g, torch.Tensor) and last_g.numel() == 1:
+                        tail_t = tail_t * last_g.to(device=tail_t.device, dtype=tail_t.dtype)
                 mixed_np[:fade_len] = tail_t.detach().cpu().numpy()
             self.sola_buffer.zero_()
             self._was_voiced = False
@@ -474,7 +480,11 @@ class VoiceChangerV2:
             )
 
         self._gc_scheduler.begin_voiced()
-        audio, vol = self.vcmodel.inference(audio_in)
+        supports_post_rms = getattr(type(self.vcmodel), "apply_post_sola_rms", None) is not None
+        if supports_post_rms:
+            audio, vol = self.vcmodel.inference(audio_in, defer_rms_envelope=True)
+        else:
+            audio, vol = self.vcmodel.inference(audio_in)
         out_block_size = self._compute_out_block_size(block_size)
 
         if audio is None:
@@ -484,6 +494,10 @@ class VoiceChangerV2:
             return mixed_np, vol
 
         # Single-sync SOLA alignment
+        tail_ratio_t = None
+        if getattr(type(self.vcmodel), "_compute_tail_voiced_ratio_tensor", None) is not None:
+            tail_ratio_t = self.vcmodel._compute_tail_voiced_ratio_tensor()
+
         coherence = None
         if not self._was_voiced:
             is_cold_start = True
@@ -499,11 +513,17 @@ class VoiceChangerV2:
             sola_l2 = torch.sqrt(sola_sum_sq + 1e-8)
             corr_peak = torch.clamp(scores[best_offset] / sola_l2, 0.0, 1.0)
             coherence = torch.clamp((corr_peak - 0.25) / 0.50, 0.0, 1.0)
-            is_silent_buf_int, best_offset_val = torch.stack(
-                [(sola_energy < 1e-6).to(torch.int64), best_offset]
-            ).tolist()
-            is_cold_start = bool(is_silent_buf_int)
-            sola_offset = 0 if is_cold_start else int(best_offset_val)
+            sync_items = [
+                (sola_energy < 1e-6).to(torch.float32),
+                best_offset.to(torch.float32),
+            ]
+            if tail_ratio_t is not None:
+                sync_items.append(tail_ratio_t.to(device=self.sola_buffer.device, dtype=torch.float32))
+            sync_vals = torch.stack(sync_items).tolist()
+            is_cold_start = bool(int(round(sync_vals[0])))
+            sola_offset = 0 if is_cold_start else int(round(sync_vals[1]))
+            if tail_ratio_t is not None and len(sync_vals) > 2:
+                self.vcmodel._last_tail_voiced_ratio = float(sync_vals[2])
 
         pre_sola_len = int(audio.shape[0])
         audio = audio[sola_offset:]
@@ -536,6 +556,9 @@ class VoiceChangerV2:
         self._was_voiced = True
 
         mixed = audio[: out_block_size]
+
+        if supports_post_rms:
+            mixed = self.vcmodel.apply_post_sola_rms(mixed, sola_offset, out_block_size, pre_sola_len)
 
         # Post-filter (minimum-phase formant filter) on SOLA-stitched continuous stream
         if hasattr(self.vcmodel, "formant_filter") and self.vcmodel.formant_filter is not None:

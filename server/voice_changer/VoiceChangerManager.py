@@ -274,6 +274,92 @@ class VoiceChangerManager(ServerAudioCallbacks):
 
         return data
 
+    def _restore_bound_formant_profile(self, slotInfo: Any) -> None:
+        """Restore calibration envelopes, pitch stats, and formant shift from disk-persisted slot bindings."""
+        def _clear_calibration_state() -> None:
+            self.settings.set_properties({
+                'formantProfileActive': False,
+                'formantProfileTargetEnvelope': '[]',
+                'formantProfileTargetSr': 0,
+                'formantProfileInputEnvelope': '[]',
+                'formantProfileInputSr': 0,
+                'formantProfilePitchStats': '{}',
+                'formantProfileFormantShift': 0.0,
+            })
+
+        def _serialize_profile_envelope(profile: dict) -> str:
+            env = profile.get("envelope")
+            if isinstance(env, list) and len(env) > 0:
+                return json.dumps(env)
+            envs = profile.get("envelopes")
+            return json.dumps(envs if envs is not None else [])
+
+        input_id = str(getattr(slotInfo, "formantInputProfileId", "") or "").strip()
+        target_id = str(getattr(slotInfo, "formantTargetProfileId", "") or "").strip()
+        binding_active = bool(getattr(slotInfo, "formantProfileActive", False))
+
+        if not input_id or not target_id:
+            if binding_active:
+                logger.warning(
+                    f"Model {getattr(slotInfo, 'modelId', '')} has formantProfileActive=True without both bound profile IDs; disabling calibration."
+                )
+            _clear_calibration_state()
+            return
+
+        try:
+            from voice_changer.FormantProfileManager import FormantProfileManager
+            fpm = FormantProfileManager.get_instance()
+            input_profile = fpm.get_profile(input_id)
+            target_profile = fpm.get_profile(target_id)
+        except Exception as e:
+            logger.warning(f"Failed to load bound formant profiles ({input_id}, {target_id}): {e}")
+            _clear_calibration_state()
+            return
+
+        if not isinstance(input_profile, dict) or not isinstance(target_profile, dict):
+            if binding_active:
+                logger.warning(
+                    f"Bound formant profiles missing on disk (input={input_id}, target={target_id}); disabling calibration."
+                )
+            _clear_calibration_state()
+            return
+
+        src_mean = float(input_profile.get("f0Log2Mean") or 0.0)
+        tgt_mean = float(target_profile.get("f0Log2Mean") or 0.0)
+        if src_mean > 0.0 and tgt_mean > 0.0:
+            pitch_stats_json = json.dumps({
+                "src_mean": src_mean,
+                "src_std": float(input_profile.get("f0Log2Std") or 0.0),
+                "tgt_mean": tgt_mean,
+                "tgt_std": float(target_profile.get("f0Log2Std") or 0.0),
+                "tgt_p10": float(target_profile.get("f0P10") or 0.0),
+                "tgt_p90": float(target_profile.get("f0P90") or 0.0),
+            })
+        else:
+            pitch_stats_json = "{}"
+
+        pitch_mode_raw = str(getattr(slotInfo, "formantProfilePitchMode", "speech") or "speech").strip().lower()
+        pitch_mode = "singing" if pitch_mode_raw == "singing" else "speech"
+
+        self.settings.set_properties({
+            'formantProfileActive': binding_active,
+            'formantProfileTargetEnvelope': _serialize_profile_envelope(target_profile),
+            'formantProfileTargetSr': int(target_profile.get("sr") or 0),
+            'formantProfileInputEnvelope': _serialize_profile_envelope(input_profile),
+            'formantProfileInputSr': int(input_profile.get("sr") or 0),
+            'formantProfileStrength': float(getattr(slotInfo, "formantProfileStrength", 0.35)),
+            'formantProfilePitchStats': pitch_stats_json,
+            'formantProfilePitchScale': float(getattr(slotInfo, "formantProfilePitchScale", 1.0)),
+            'formantProfilePitchOffset': float(getattr(slotInfo, "formantProfilePitchOffset", 0.0)),
+            'formantProfilePitchMode': pitch_mode,
+            'formantProfileFormantShift': float(getattr(slotInfo, "formantProfileFormantShift", 0.0)),
+        })
+        logger.info(
+            f"Restored bound calibration profile for model {getattr(slotInfo, 'modelId', '')}: "
+            f"active={binding_active}, formantShift={getattr(slotInfo, 'formantProfileFormantShift', 0.0)}, "
+            f"pitchStats={'present' if pitch_stats_json != '{}' else 'empty'}"
+        )
+
     def initialize(self, model_id: str):
         if not model_id:
             return
@@ -289,6 +375,7 @@ class VoiceChangerManager(ServerAudioCallbacks):
                     'formantShift': slotInfo.defaultFormantShift,
                     'indexRatio': slotInfo.defaultIndexRatio,
                 })
+                self._restore_bound_formant_profile(slotInfo)
 
                 # Build a progress callback that fans out to all registered emitters
                 def _progress_callback(step: int, total: int, label: str):

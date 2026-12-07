@@ -93,6 +93,7 @@ def createPipeline(
         modelSlot.embChannels,
         audio_effects_manager=audio_effects_manager,
         index_search_device=index_search_device,
+        index_path=index_path,
     )
 
     return pipeline

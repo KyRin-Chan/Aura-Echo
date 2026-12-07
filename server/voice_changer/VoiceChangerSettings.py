@@ -96,7 +96,7 @@ class VoiceChangerSettings:
     _rmsMixRate: float = 0.40
     _gpu: int = -1
     _forceFp32: int = 0
-    _inferencePrecision: str = "amp_fp16"
+    _inferencePrecision: str = "fp16"
     _disableJit: int = 0
     _useTensorRT: int = 0
 
@@ -208,7 +208,7 @@ class VoiceChangerSettings:
         if v == 1:
             self._inferencePrecision = "fp32"
         elif self._inferencePrecision == "fp32":
-            self._inferencePrecision = "amp_fp16"
+            self._inferencePrecision = "fp16"
 
     @property
     def inferencePrecision(self) -> str:
@@ -216,7 +216,7 @@ class VoiceChangerSettings:
 
     @inferencePrecision.setter
     def inferencePrecision(self, val: Any):
-        normalized = str(val or "amp_fp16").strip().lower()
+        normalized = str(val or "fp16").strip().lower()
         if normalized in ("amp_fp16", "amp_bf16", "fp32", "fp16", "bf16"):
             self._inferencePrecision = normalized
             self._forceFp32 = 1 if normalized == "fp32" else 0

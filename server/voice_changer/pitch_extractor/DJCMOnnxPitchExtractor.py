@@ -34,7 +34,7 @@ class DJCMOnnxPitchExtractor(PitchExtractor):
 
         device_manager = DeviceManager.get_instance()
         self._cuda_stream = device_manager.pitch_stream
-        model, self.is_half = load_onnx_model_safe(file, device_manager.use_fp16())
+        model, self.is_half = load_onnx_model_safe(file, device_manager.use_onnx_fp16())
 
         so = onnxruntime.SessionOptions()
         so.log_severity_level = 3

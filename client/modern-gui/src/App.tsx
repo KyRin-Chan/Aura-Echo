@@ -64,7 +64,8 @@ function App(): JSX.Element {
               formantProfilePitchStats: serializePitchStats(inputProfile, targetProfile),
               formantProfilePitchScale: binding.pitchScale !== undefined ? binding.pitchScale : (currentSetting.formantProfilePitchScale ?? 1.0),
               formantProfilePitchOffset: binding.pitchOffset !== undefined ? binding.pitchOffset : (currentSetting.formantProfilePitchOffset ?? 0.0),
-              formantProfilePitchMode: binding.pitchMode ?? currentSetting.formantProfilePitchMode ?? 'speech'
+              formantProfilePitchMode: binding.pitchMode ?? currentSetting.formantProfilePitchMode ?? 'speech',
+              formantProfileFormantShift: binding.formantShift !== undefined ? binding.formantShift : (currentSetting.formantProfileFormantShift ?? 0.0)
             });
             console.log(`Auto-loaded Match EQ profiles for model ${activeModelId}, active: ${isActive}`);
           } else if (appState.serverSetting?.serverSetting?.formantProfileActive) {

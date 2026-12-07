@@ -90,3 +90,4 @@ start_trainer.sh
 # venv
 venv/
 
+/server/formant_profiles

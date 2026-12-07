@@ -92,6 +92,8 @@ class RVCr2(VoiceChangerModel):
 
         self._pitch_sample_acc: int = 0
         self._rms_gain_ema_t: torch.Tensor | None = None
+        self._last_rms_ref_16k: Optional[torch.Tensor] = None
+        self._last_tail_voiced_ratio: Optional[float] = None
         self._noise_gate = AdaptiveNoiseGate()
         self._last_block_frame: int = 0
         self._last_pitch_hop_frames: int = 4
@@ -299,6 +301,8 @@ class RVCr2(VoiceChangerModel):
 
         self._pitch_sample_acc = 0
         self._rms_gain_ema_t = None
+        self._last_rms_ref_16k = None
+        self._last_tail_voiced_ratio = None
         self._last_voicing_conf = None
         self._last_voicing_audio_len = 0
         self._noise_gate.reset()
@@ -306,6 +310,8 @@ class RVCr2(VoiceChangerModel):
         if self.resampler_in is not None and hasattr(self.resampler_in, "reset"):
             self.resampler_in.reset()
         self.formant_filter.reset()
+        if self.pipeline is not None and hasattr(self.pipeline, "reset_online_pitch_state"):
+            self.pipeline.reset_online_pitch_state()
 
         logger.info(f'Allocated audio buffer size: {audio_buffer_size}')
         logger.info(f'Allocated convert buffer size: {convert_size_16k} (tail_frames={tail_frames})')
@@ -319,6 +325,8 @@ class RVCr2(VoiceChangerModel):
                 buf.zero_()
         self._pitch_sample_acc = 0
         self._rms_gain_ema_t = None
+        self._last_rms_ref_16k = None
+        self._last_tail_voiced_ratio = None
         self._last_voicing_conf = None
         self._last_voicing_audio_len = 0
         self._noise_gate.reset()
@@ -327,8 +335,11 @@ class RVCr2(VoiceChangerModel):
             self.resampler_in.reset()
         if self.formant_filter is not None:
             self.formant_filter.reset()
+        self._last_tail_voiced_ratio = None
         if self.pipeline is not None:
             self.pipeline.last_f0_smoothed = None
+            if hasattr(self.pipeline, "reset_online_pitch_state"):
+                self.pipeline.reset_online_pitch_state()
             if hasattr(self.pipeline.pitchExtractor, "reset"):
                 self.pipeline.pitchExtractor.reset()
 
@@ -353,6 +364,7 @@ class RVCr2(VoiceChangerModel):
         pitch_mode = "singing" if pitch_mode.strip().lower() == "singing" else "speech"
         pitch_key = (active, stats_str, pitch_scale, pitch_offset, pitch_mode)
         if pitch_key != self._pitch_dist_cache_key:
+            prev_cfg = self._pitch_dist_cfg
             self._pitch_dist_cache_key = pitch_key
             if not active:
                 self._pitch_dist_cfg = None
@@ -379,6 +391,19 @@ class RVCr2(VoiceChangerModel):
                         self._pitch_dist_cfg = None
                 except Exception:
                     self._pitch_dist_cfg = None
+
+            prev_pair = (
+                (round(float(prev_cfg["src_mean"]), 4), round(float(prev_cfg["tgt_mean"]), 4))
+                if isinstance(prev_cfg, dict)
+                else None
+            )
+            new_pair = (
+                (round(float(self._pitch_dist_cfg["src_mean"]), 4), round(float(self._pitch_dist_cfg["tgt_mean"]), 4))
+                if isinstance(self._pitch_dist_cfg, dict)
+                else None
+            )
+            if prev_pair != new_pair and self.pipeline is not None and hasattr(self.pipeline, "reset_online_pitch_state"):
+                self.pipeline.reset_online_pitch_state()
 
     def _shift_pitch_buffers_zero(self, pitch_hop_frames: int) -> None:
         if self.pitch_buffer is None or self.pitchf_buffer is None:
@@ -407,8 +432,11 @@ class RVCr2(VoiceChangerModel):
             self.pitchf_buffer[-hop:].zero_()
             if self.voicing_conf_buffer is not None:
                 self.voicing_conf_buffer[-hop:].zero_()
+        self._last_tail_voiced_ratio = None
         if self.pipeline is not None:
             self.pipeline.last_f0_smoothed = None
+            if hasattr(self.pipeline, "reset_online_pitch_state"):
+                self.pipeline.reset_online_pitch_state()
             if hasattr(self.pipeline.pitchExtractor, "reset"):
                 self.pipeline.pitchExtractor.reset()
 
@@ -637,17 +665,64 @@ class RVCr2(VoiceChangerModel):
         out_np, _ = self.convert_offline(audio_in, sample_rate)
         return torch.as_tensor(out_np, dtype=torch.float32, device=self.device_manager.device)
 
+    def _compute_tail_voiced_ratio_tensor(self) -> Optional[torch.Tensor]:
+        if self.pipeline is None or not getattr(self.pipeline, "use_f0", False):
+            return None
+        if not hasattr(self, "pitchf_buffer") or self.pitchf_buffer is None or self.pitchf_buffer.numel() == 0:
+            return None
+        hop = min(max(2, int(self._last_pitch_hop_frames)), int(self.pitchf_buffer.shape[0]))
+        tail = self.pitchf_buffer[-hop:]
+        return (tail > 0.0).float().mean()
+
     def _has_sustained_f0(self) -> bool:
         if self.pipeline is None or not getattr(self.pipeline, "use_f0", False):
             return False
-        if not hasattr(self, "pitchf_buffer") or self.pitchf_buffer is None or self.pitchf_buffer.numel() == 0:
+        if self._last_tail_voiced_ratio is not None:
+            return self._last_tail_voiced_ratio >= 0.25
+        ratio_t = self._compute_tail_voiced_ratio_tensor()
+        if ratio_t is None:
             return False
-        hop = min(max(2, int(self._last_pitch_hop_frames)), int(self.pitchf_buffer.shape[0]))
-        tail = self.pitchf_buffer[-hop:]
-        voiced_ratio = float((tail > 0.0).float().mean().item())
-        return voiced_ratio >= 0.25
+        return float(ratio_t.item()) >= 0.25
 
-    def inference(self, audio_in: AudioInOutFloat, bypass_silence_gate: bool = False):
+    def apply_post_sola_rms(
+        self,
+        mixed: torch.Tensor,
+        sola_offset: int,
+        out_block_size: int,
+        pre_sola_len: int,
+    ) -> torch.Tensor:
+        ref = self._last_rms_ref_16k
+        if (
+            ref is None
+            or not isinstance(ref, torch.Tensor)
+            or ref.numel() == 0
+            or pre_sola_len <= 0
+            or out_block_size <= 0
+        ):
+            return mixed
+        n_ref = int(ref.shape[0])
+        scale = n_ref / float(pre_sola_len)
+        s0 = max(0, min(n_ref - 1, int(round(sola_offset * scale))))
+        s1 = max(s0 + 1, min(n_ref, int(round((sola_offset + out_block_size) * scale))))
+        ref_slice = ref[s0:s1]
+        rms_model_sr = int(self.output_sample_rate or self.slotInfo.samplingRate or 40000)
+        rms_mix_rate = float(getattr(self.settings, "rmsMixRate", 0.40))
+        scaled, self._rms_gain_ema_t = apply_speech_rms_envelope(
+            ref_slice,
+            mixed,
+            model_sr=rms_model_sr,
+            rms_mix_rate=rms_mix_rate,
+            prev_gain=self._rms_gain_ema_t,
+            hop_samples=None,
+        )
+        return scaled
+
+    def inference(
+        self,
+        audio_in: AudioInOutFloat,
+        bypass_silence_gate: bool = False,
+        defer_rms_envelope: bool = False,
+    ):
         if self.pipeline is None:
             raise PipelineNotInitializedException()
 
@@ -685,6 +760,8 @@ class RVCr2(VoiceChangerModel):
                     self._rms_gain_ema_t = 0.9 * self._rms_gain_ema_t + 0.1
                 self._last_voicing_conf = None
                 self._last_voicing_audio_len = 0
+                self._last_rms_ref_16k = None
+                self._last_tail_voiced_ratio = None
                 return None, vol
 
         audio_in_16k, pitch_hop_frames = self._prepare_16k_input(audio_in)
@@ -746,23 +823,28 @@ class RVCr2(VoiceChangerModel):
             **exec_extra,
         )
 
-        # Speech-weighted sub-block RMS envelope mixing & silence-tail hallucination suppression
-        rms_mix_rate = float(getattr(self.settings, "rmsMixRate", 0.40))
-        rms_model_sr = (
-            int(self.output_sample_rate or self.slotInfo.samplingRate or 40000)
-            if is_native_pipeline
-            else int(self.slotInfo.samplingRate or 40000)
-        )
-        in_n = int(audio_in.numel()) if isinstance(audio_in, torch.Tensor) else int(np.asarray(audio_in).reshape(-1).shape[0])
-        rms_hop_samples = max(1, int(round(in_n * (rms_model_sr / float(max(1, self.input_sample_rate))))))
-        audio_model, self._rms_gain_ema_t = apply_speech_rms_envelope(
-            rms_ref_16k,
-            audio_model,
-            model_sr=rms_model_sr,
-            rms_mix_rate=rms_mix_rate,
-            prev_gain=self._rms_gain_ema_t,
-            hop_samples=rms_hop_samples,
-        )
+        self._last_tail_voiced_ratio = None
+        if defer_rms_envelope:
+            self._last_rms_ref_16k = rms_ref_16k.detach()
+        else:
+            self._last_rms_ref_16k = None
+            # Speech-weighted sub-block RMS envelope mixing & silence-tail hallucination suppression
+            rms_mix_rate = float(getattr(self.settings, "rmsMixRate", 0.40))
+            rms_model_sr = (
+                int(self.output_sample_rate or self.slotInfo.samplingRate or 40000)
+                if is_native_pipeline
+                else int(self.slotInfo.samplingRate or 40000)
+            )
+            in_n = int(audio_in.numel()) if isinstance(audio_in, torch.Tensor) else int(np.asarray(audio_in).reshape(-1).shape[0])
+            rms_hop_samples = max(1, int(round(in_n * (rms_model_sr / float(max(1, self.input_sample_rate))))))
+            audio_model, self._rms_gain_ema_t = apply_speech_rms_envelope(
+                rms_ref_16k,
+                audio_model,
+                model_sr=rms_model_sr,
+                rms_mix_rate=rms_mix_rate,
+                prev_gain=self._rms_gain_ema_t,
+                hop_samples=rms_hop_samples,
+            )
 
         audio_out = audio_model if is_native_pipeline else self.resampler_out(audio_model)
 

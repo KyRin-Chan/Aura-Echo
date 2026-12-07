@@ -101,6 +101,61 @@ const encodeAudioBufferToWav = (audioBuffer: AudioBuffer): ArrayBuffer => {
     }
   }
 
+  // Remove DC offset and apply active-RMS loudness normalization (with peak ceiling & silence guard)
+  if (length > 0) {
+    let sum = 0;
+    for (let i = 0; i < length; i++) {
+      sum += mono[i];
+    }
+    const mean = sum / length;
+    let peak = 0;
+    for (let i = 0; i < length; i++) {
+      const v = mono[i] - mean;
+      mono[i] = v;
+      const av = Math.abs(v);
+      if (av > peak) peak = av;
+    }
+
+    if (peak >= 1e-4) {
+      const frameLen = Math.max(1, Math.round(sampleRate * 0.02));
+      const frameThresh = 0.1 * peak;
+      let activeSumSq = 0;
+      let activeCount = 0;
+      let totalSumSq = 0;
+
+      for (let start = 0; start < length; start += frameLen) {
+        const end = Math.min(length, start + frameLen);
+        const count = end - start;
+        let frameSumSq = 0;
+        for (let i = start; i < end; i++) {
+          const s = mono[i];
+          frameSumSq += s * s;
+        }
+        totalSumSq += frameSumSq;
+        const frameRms = Math.sqrt(frameSumSq / count);
+        if (frameRms > frameThresh) {
+          activeSumSq += frameSumSq;
+          activeCount += count;
+        }
+      }
+
+      const activeRms =
+        activeCount > 0 ? Math.sqrt(activeSumSq / activeCount) : Math.sqrt(totalSumSq / length);
+      const targetRms = 0.125; // ~ -18 dBFS
+      const peakCeiling = 0.891; // ~ -1 dBFS
+      const maxGain = 15.85; // +24 dB cap
+      const rmsGain = activeRms > 1e-6 ? targetRms / activeRms : 1.0;
+      const peakGain = peakCeiling / peak;
+      const gain = Math.min(rmsGain, peakGain, maxGain);
+
+      if (Math.abs(gain - 1.0) > 1e-4) {
+        for (let i = 0; i < length; i++) {
+          mono[i] *= gain;
+        }
+      }
+    }
+  }
+
   const dataByteLength = length * 2;
   const buffer = new ArrayBuffer(44 + dataByteLength);
   const view = new DataView(buffer);
@@ -212,6 +267,7 @@ const VoiceAnalyzerModal = ({
 
   // Shared recording microphone selector & live level meter
   const [selectedMicDeviceId, setSelectedMicDeviceId] = useState<string>('');
+  const userSelectedMicRef = useRef<boolean>(false);
   const [micInputLevel, setMicInputLevel] = useState<number>(0);
   const previewUrlsRef = useRef<{
     target: string;
@@ -241,28 +297,59 @@ const VoiceAnalyzerModal = ({
     setCalInputPreviewUrl(url);
   };
 
+  const normalizeDeviceLabel = (name: string): string =>
+    name
+      .trim()
+      .toLowerCase()
+      .replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)\s*$/i, '')
+      .replace(/^(?:default|默认|communications|通信)\s*[-–—:]\s*/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
   const resolveDefaultRecordingDeviceId = (): string => {
     const inputs = (guiState.inputAudioDeviceInfo || []).filter((d) => d.deviceId && d.deviceId !== '');
-    const guiInput = guiState.audioInputForGUI;
-    if (guiInput && guiInput !== 'none' && inputs.some((d) => d.deviceId === guiInput)) {
-      return guiInput;
-    }
+    if (inputs.length === 0) return '';
 
     const srvSetting = appState.serverSetting?.serverSetting;
-    if (srvSetting && Number(srvSetting.enableServerAudio) === 1) {
-      const srvDevs = srvSetting.serverAudioInputDevices || [];
-      const activeSrvDev = srvDevs.find((d) => d.index === srvSetting.serverInputDeviceId);
-      if (activeSrvDev?.name) {
-        const srvNameLower = activeSrvDev.name.toLowerCase();
-        const matched = inputs.find((d) => {
-          const lbl = (d.label || '').toLowerCase();
-          return lbl && (lbl.includes(srvNameLower) || srvNameLower.includes(lbl));
-        });
-        if (matched) return matched.deviceId;
-      }
-    }
 
-    return inputs.length > 0 ? inputs[0].deviceId : '';
+    const matchServerDevice = (): string => {
+      const srvDevs = srvSetting?.serverAudioInputDevices || [];
+      const activeSrvDev = srvDevs.find((d) => d.index === srvSetting?.serverInputDeviceId);
+      if (!activeSrvDev?.name) return '';
+
+      const srvNorm = normalizeDeviceLabel(activeSrvDev.name);
+      if (!srvNorm) return '';
+
+      const concreteInputs = inputs.filter(
+        (d) => d.deviceId !== 'default' && d.deviceId !== 'communications'
+      );
+      const pseudoInputs = inputs.filter(
+        (d) => d.deviceId === 'default' || d.deviceId === 'communications'
+      );
+      const orderedInputs = [...concreteInputs, ...pseudoInputs];
+
+      const exact = orderedInputs.find((d) => normalizeDeviceLabel(d.label || '') === srvNorm);
+      if (exact) return exact.deviceId;
+
+      const partial = orderedInputs.find((d) => {
+        const lblNorm = normalizeDeviceLabel(d.label || '');
+        return lblNorm !== '' && (lblNorm.includes(srvNorm) || srvNorm.includes(lblNorm));
+      });
+      return partial ? partial.deviceId : '';
+    };
+
+    const matchClientDevice = (): string => {
+      const guiInput = guiState.audioInputForGUI;
+      return guiInput && guiInput !== 'none' && inputs.some((d) => d.deviceId === guiInput)
+        ? guiInput
+        : '';
+    };
+
+    const isServerMode = Number(srvSetting?.enableServerAudio) === 1;
+    if (isServerMode) {
+      return matchServerDevice() || matchClientDevice() || inputs[0].deviceId;
+    }
+    return matchClientDevice() || inputs[0].deviceId;
   };
 
   const activeModelId = appState.serverSetting?.serverSetting?.activeModelId || "";
@@ -290,17 +377,28 @@ const VoiceAnalyzerModal = ({
   useEffect(() => {
     if (showVoiceAnalyzer) {
       loadProfilesAndBindings();
-      if (!guiState.inputAudioDeviceInfo || guiState.inputAudioDeviceInfo.length === 0) {
+      const hasLabeledInputs = (guiState.inputAudioDeviceInfo || []).some((d) => Boolean(d.label));
+      if (!hasLabeledInputs) {
         guiState.reloadDeviceInfo().catch(() => {});
       }
+    } else {
+      userSelectedMicRef.current = false;
     }
   }, [showVoiceAnalyzer, activeModalTab]);
+
+  useEffect(() => {
+    userSelectedMicRef.current = false;
+  }, [
+    appState.serverSetting?.serverSetting?.enableServerAudio,
+    appState.serverSetting?.serverSetting?.serverInputDeviceId,
+    guiState.audioInputForGUI
+  ]);
 
   useEffect(() => {
     if (!showVoiceAnalyzer) return;
     setSelectedMicDeviceId((prev) => {
       const inputs = (guiState.inputAudioDeviceInfo || []).filter((d) => d.deviceId && d.deviceId !== '');
-      if (prev && inputs.some((d) => d.deviceId === prev)) {
+      if (userSelectedMicRef.current && prev && inputs.some((d) => d.deviceId === prev)) {
         return prev;
       }
       return resolveDefaultRecordingDeviceId();
@@ -310,7 +408,8 @@ const VoiceAnalyzerModal = ({
     guiState.inputAudioDeviceInfo,
     guiState.audioInputForGUI,
     appState.serverSetting?.serverSetting?.enableServerAudio,
-    appState.serverSetting?.serverSetting?.serverInputDeviceId
+    appState.serverSetting?.serverSetting?.serverInputDeviceId,
+    appState.serverSetting?.serverSetting?.serverAudioInputDevices
   ]);
 
   // Clean up object URLs and timers on unmount only
@@ -896,7 +995,10 @@ const VoiceAnalyzerModal = ({
         </span>
         <select
           value={selectedMicDeviceId}
-          onChange={(e) => setSelectedMicDeviceId(e.target.value)}
+          onChange={(e) => {
+            userSelectedMicRef.current = true;
+            setSelectedMicDeviceId(e.target.value);
+          }}
           disabled={disabledWhileBusy || isRecording || isCalRecording}
           className="min-w-0 flex-1 px-2 py-1 rounded-lg bg-surface-container border border-outline-variant/60 text-[11px] text-on-surface truncate focus:outline-none focus:ring-1 focus:ring-secondary disabled:opacity-50"
         >

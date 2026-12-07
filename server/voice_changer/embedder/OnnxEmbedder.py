@@ -43,7 +43,7 @@ class OnnxEmbedder(Embedder):
 
     def load_model(self, file: str, embedder_type: EmbedderType = "hubert_base") -> Embedder:
         device_manager = DeviceManager.get_instance()
-        self.is_half = device_manager.use_fp16()
+        self.is_half = device_manager.use_onnx_fp16()
         self._cuda_stream = device_manager.embedder_stream
 
         model = load_onnx_model(file, self.is_half, device_manager.is_int8_avalable())

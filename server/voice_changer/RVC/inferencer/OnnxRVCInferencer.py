@@ -15,7 +15,7 @@ import numpy as np
 class OnnxRVCInferencer(Inferencer):
     def load_model(self, file: str):
         device_manager = DeviceManager.get_instance()
-        self.is_half = device_manager.use_fp16()
+        self.is_half = device_manager.use_onnx_fp16()
         self._cuda_stream = device_manager.infer_stream
 
         self.set_props(EnumInferenceTypes.onnxRVC, file)

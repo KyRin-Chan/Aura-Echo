@@ -1366,6 +1366,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
             post_sr=sr,
             max_db=6.0,
             hf_max_db=3.0,
+            smooth_octaves=0.25,
         )
         f_grid = np.linspace(0.0, sr / 2.0, delta_hf.shape[0])
         ln_to_db = 20.0 / math.log(10.0)
@@ -2658,13 +2659,14 @@ class TestAudioPipelineQuality(unittest.TestCase):
         expected_inflection = 220.0 * (2.0 ** (4.0 / 12.0))
         self.assertAlmostEqual(float(mapped[3].item()), expected_inflection, delta=0.5)
 
-        # Soft-clipped bounds: extreme outliers stay strictly monotonic and inside [lo - margin, hi + margin]
+        # Soft-clipped bounds: extreme outliers stay strictly monotonic and inside [lo - lo_margin, hi + margin]
         lo_comfort = math.log2(220.0) - 6.0 / 12.0
         hi_comfort = math.log2(220.0) + 7.0 / 12.0
-        lo = min(math.log2(tgt_p10) - 2.0 / 12.0, lo_comfort)
+        lo = max(math.log2(tgt_p10) - 2.0 / 12.0, lo_comfort)
         hi = max(math.log2(tgt_p90) + 2.0 / 12.0, hi_comfort)
         margin_oct = 4.0 / 12.0
-        self.assertGreater(float(mapped[1].item()), 2.0 ** (lo - margin_oct))
+        lo_margin_oct = min(margin_oct, 2.5 / 12.0)
+        self.assertGreater(float(mapped[1].item()), 2.0 ** (lo - lo_margin_oct))
         self.assertLess(float(mapped[4].item()), 2.0 ** (hi + margin_oct))
         self.assertLess(float(mapped[1].item()), float(mapped[2].item()))
         self.assertLess(float(mapped[2].item()), float(mapped[3].item()))
@@ -3053,6 +3055,39 @@ class TestAudioPipelineQuality(unittest.TestCase):
         self.assertEqual(data["input_f0_p10"], 0.0)
         self.assertEqual(data["input_f0_p90"], 0.0)
         self.assertGreater(data["target_f0_log2_mean"], 0.0)
+
+    def test_normalize_audio_loudness(self):
+        from voice_changer.common.AudioDSP import normalize_audio_loudness
+
+        sr = 16000
+        t = np.arange(int(0.5 * sr), dtype=np.float32) / float(sr)
+        quiet_tone = 0.02 * np.sin(2.0 * math.pi * 220.0 * t)
+        silence_pad = np.zeros(int(0.5 * sr), dtype=np.float32)
+        y_quiet = np.concatenate([silence_pad, quiet_tone, silence_pad])
+
+        out_quiet = normalize_audio_loudness(y_quiet, sr)
+        active_seg = out_quiet[int(0.5 * sr) : int(1.0 * sr)]
+        active_rms = float(np.sqrt(np.mean(active_seg.astype(np.float64) ** 2)))
+        self.assertAlmostEqual(active_rms, 0.125, delta=0.01)
+        self.assertLessEqual(float(np.max(np.abs(out_quiet))), 0.891 + 1e-4)
+
+        y_hot = 1.5 * np.sin(2.0 * math.pi * 220.0 * t)
+        out_hot = normalize_audio_loudness(y_hot, sr)
+        self.assertLessEqual(float(np.max(np.abs(out_hot))), 0.891 + 1e-4)
+
+        y_very_quiet = 1e-3 * np.sin(2.0 * math.pi * 220.0 * t)
+        out_very_quiet = normalize_audio_loudness(y_very_quiet, sr)
+        self.assertLessEqual(float(np.max(np.abs(out_very_quiet))), 1e-3 * 15.85 + 1e-5)
+        self.assertGreater(float(np.max(np.abs(out_very_quiet))), 1e-3 * 10.0)
+
+        y_zeros = np.zeros(sr, dtype=np.float32)
+        out_zeros = normalize_audio_loudness(y_zeros, sr)
+        self.assertEqual(float(np.max(np.abs(out_zeros))), 0.0)
+
+        y_floor = np.full(sr, 1e-5, dtype=np.float32)
+        y_floor[::2] *= -1.0
+        out_floor = normalize_audio_loudness(y_floor, sr)
+        self.assertLess(float(np.max(np.abs(out_floor))), 2e-5)
 
     def test_rmvpe_fcpe_hop_frames_no_history_corruption(self):
         # Historical prefix (frames 0..19) is ~150 Hz with one sustain-band frame;
@@ -3802,13 +3837,15 @@ class TestAudioPipelineQuality(unittest.TestCase):
             real_pipe.set_index_search_device("gpu")
             self.assertTrue(real_pipe.use_torch_gpu_index)
             self.assertEqual(real_pipe.index_reconstruct.device.type, "cuda")
-            self.assertEqual(real_pipe.index_reconstruct.dtype, torch.float32)
+            self.assertEqual(real_pipe.index_reconstruct.dtype, torch.float16)
+            self.assertEqual(real_pipe._gpu_index_norms.dtype, torch.float32)
             self.assertIsNotNone(real_pipe._gpu_index_norms_match)
-            self.assertEqual(real_pipe._gpu_index_norms_match.dtype, torch.float32)
+            self.assertEqual(real_pipe._gpu_index_norms_match.dtype, torch.float16)
 
             real_pipe.set_index_search_device("cpu")
             self.assertFalse(real_pipe.use_torch_gpu_index)
             self.assertEqual(real_pipe.index_reconstruct.device.type, "cpu")
+            self.assertEqual(real_pipe.index_reconstruct.dtype, torch.float32)
             self.assertIsNone(real_pipe._gpu_index_norms)
             self.assertIsNone(real_pipe._gpu_index_norms_match)
 
@@ -4148,24 +4185,35 @@ class TestAudioPipelineQuality(unittest.TestCase):
             dm.bf16_available = dm.is_bf16_available()
         self.assertTrue(dm.bf16_available)
 
-        # Default mode is amp_fp16: FP32 weights + FP16 autocast
+        # Default mode is fp16: FP16 weights + no AMP (enables TorchScript JIT)
+        self.assertEqual(dm.get_effective_precision(), "fp16")
+        self.assertEqual(dm.get_torch_dtype(), torch.float16)
+        self.assertIsNone(dm.get_amp_dtype())
+        self.assertFalse(dm.use_amp())
+        self.assertTrue(dm.use_onnx_fp16())
+
+        dm.set_inference_precision("amp_fp16")
         self.assertEqual(dm.get_effective_precision(), "amp_fp16")
         self.assertEqual(dm.get_torch_dtype(), torch.float32)
         self.assertEqual(dm.get_amp_dtype(), torch.float16)
         self.assertTrue(dm.use_amp())
+        self.assertTrue(dm.use_onnx_fp16())
 
         dm.set_inference_precision("bf16")
         self.assertEqual(dm.get_torch_dtype(), torch.bfloat16)
         self.assertIsNone(dm.get_amp_dtype())
         self.assertTrue(dm.use_bf16())
+        self.assertFalse(dm.use_onnx_fp16())
 
         dm.set_inference_precision("amp_bf16")
         self.assertEqual(dm.get_torch_dtype(), torch.float32)
         self.assertEqual(dm.get_amp_dtype(), torch.bfloat16)
+        self.assertFalse(dm.use_onnx_fp16())
 
         dm.force_fp32 = True
         self.assertEqual(dm.get_torch_dtype(), torch.float32)
         self.assertIsNone(dm.get_amp_dtype())
+        self.assertFalse(dm.use_onnx_fp16())
 
         dm.force_fp32 = False
         with (
@@ -5258,6 +5306,566 @@ class TestAudioPipelineQuality(unittest.TestCase):
         sa._fill_output_buffer(outdata, 1024)
         self.assertLess(float(np.max(np.abs(outdata))), 1.0)
         self.assertAlmostEqual(sa._out_last_sample, 0.8, places=5)
+
+    def test_dfn3_stateful_streaming_matches_offline_and_fast_rtf(self):
+        import time
+        from df.enhance import enhance
+        from voice_changer.common.ServerDFN3 import ServerDFN3
+
+        sr = 48000
+        chunk_size = 2048
+        dfn3 = ServerDFN3(sample_rate=sr, auto_download=False)
+        self.assertTrue(dfn3.available)
+        self.assertTrue(dfn3._streaming_ready)
+
+        dur_s = 2.0
+        n_total = int(round(dur_s * sr))
+        t = np.arange(n_total, dtype=np.float32) / float(sr)
+        rng = np.random.default_rng(777)
+        noisy = (rng.normal(0.0, 0.03, size=n_total) + 0.25 * np.sin(2.0 * np.pi * 200.0 * t)).astype(np.float32)
+
+        dfn3._df_state.reset()
+        ref = enhance(
+            dfn3._model,
+            dfn3._df_state,
+            torch.from_numpy(noisy).unsqueeze(0),
+            pad=True,
+            atten_lim_db=dfn3._atten_lim_db,
+        ).squeeze(0).numpy()
+        dfn3.reset()
+
+        # Warmup
+        _ = dfn3.process(np.zeros(2400, dtype=np.float32))
+        dfn3.reset()
+
+        t0 = time.perf_counter()
+        out_all = np.concatenate(
+            [dfn3.process(noisy[i : min(n_total, i + chunk_size)]) for i in range(0, n_total, chunk_size)]
+        )
+        elapsed = time.perf_counter() - t0
+        rtf = elapsed / dur_s
+
+        delay = 4 * dfn3._hop
+        valid = min(len(out_all) - delay, len(ref))
+        max_abs_diff = float(np.max(np.abs(out_all[delay : delay + valid] - ref[:valid])))
+        self.assertLess(max_abs_diff, 1e-3, f"Streaming DFN3 drifted from offline: {max_abs_diff}")
+        self.assertLess(rtf, 0.15, f"Stateful DFN3 RTF too slow: {rtf:.4f}")
+
+    def test_sinegen_fp16_phase_precision_and_jit(self):
+        from voice_changer.RVC.inferencer.rvc_models.infer_pack.models import SineGen
+
+        dev = torch.device("cuda", 0) if torch.cuda.is_available() else torch.device("cpu")
+        sg = SineGen(samp_rate=48000, harmonic_num=0, sine_amp=0.1, noise_std=0.0).to(dev)
+        f0_f32 = torch.full((1, 40, 1), 220.0, dtype=torch.float32, device=dev)
+        torch.manual_seed(0)
+        ref = sg._f02sine(f0_f32, 480)
+
+        if dev.type == "cuda":
+            sg_jit = torch.jit.script(sg)
+            f0_f16 = f0_f32.half()
+            torch.manual_seed(0)
+            out_f16 = sg_jit._f02sine(f0_f16, 480).float()
+            max_err = float((ref - out_f16).abs().max().item())
+            self.assertLess(max_err, 1e-2, f"SineGen FP16 phase drift too high: {max_err}")
+
+    def test_device_manager_use_onnx_fp16_semantics(self):
+        dm = DeviceManager()
+        dm.device = torch.device("cuda", 0)
+        dm.fp16_available = True
+        dm.bf16_available = True
+        for prec, expected in (
+            ("fp16", True),
+            ("amp_fp16", True),
+            ("bf16", False),
+            ("amp_bf16", False),
+            ("fp32", False),
+        ):
+            dm.set_inference_precision(prec)
+            self.assertEqual(dm.use_onnx_fp16(), expected, f"Failed for precision={prec}")
+
+    def test_gpu_index_fp16_coarse_oversampled_rerank_matches_fp32(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA unavailable")
+        torch.manual_seed(123)
+        dev = torch.device("cuda", 0)
+        bank = torch.randn(512, 64, dtype=torch.float32)
+        queries = bank[:12].to(dev) + 0.05 * torch.randn(12, 64, device=dev, dtype=torch.float32)
+
+        pipe_fp32 = Pipeline.__new__(Pipeline)
+        pipe_fp32.device = dev
+        pipe_fp32.use_index = True
+        pipe_fp32.use_gpu_index = False
+        pipe_fp32.use_torch_gpu_index = True
+        pipe_fp32.index_reconstruct = bank.to(dev)
+        pipe_fp32._gpu_index_norms = torch.sum(pipe_fp32.index_reconstruct ** 2, dim=1)
+        pipe_fp32._gpu_index_norms_match = pipe_fp32._gpu_index_norms.unsqueeze(0).contiguous()
+        pipe_fp32._index_search_device = "gpu"
+
+        pipe_fp16 = Pipeline.__new__(Pipeline)
+        pipe_fp16.device = dev
+        pipe_fp16.use_index = True
+        pipe_fp16.use_gpu_index = False
+        pipe_fp16.use_torch_gpu_index = False
+        pipe_fp16.index_reconstruct = bank.clone()
+        pipe_fp16._gpu_index_norms = None
+        pipe_fp16._gpu_index_norms_match = None
+        pipe_fp16._gpu_index_fp16_disabled = False
+        pipe_fp16._index_search_device = "cpu"
+        pipe_fp16.set_index_search_device("gpu")
+        self.assertEqual(pipe_fp16.index_reconstruct.dtype, torch.float16)
+
+        for k in (1, 8):
+            out_ref, gate_ref = pipe_fp32._search_index_with_gate(queries, top_k=k, gate_strength=1.0)
+            out_fp16, gate_fp16 = pipe_fp16._search_index_with_gate(queries, top_k=k, gate_strength=1.0)
+            cos = torch.nn.functional.cosine_similarity(out_ref.float(), out_fp16.float(), dim=-1)
+            self.assertGreater(float(cos.min().item()), 0.999)
+            self.assertTrue(torch.allclose(gate_ref, gate_fp16, atol=2e-2))
+
+    def test_autotune_tail_resets_across_unvoiced_frames_without_sync(self):
+        pipe = Pipeline.__new__(Pipeline)
+        pipe.last_f0_smoothed = 220.0
+        at_eff = MagicMock()
+        at_eff.parameters = {"pitchCeiling": "Off", "retuneSpeed": 35.0}
+
+        f0 = torch.tensor([220.0, 220.0, 0.0, 440.0], dtype=torch.float32)
+        out = pipe._apply_autotune_tail(f0, at_eff, new_frames=4)
+        self.assertEqual(float(out[2].item()), 0.0)
+        # Voiced onset after unvoiced frame must snap directly to 440 Hz (no glide from 220 Hz)
+        self.assertAlmostEqual(float(out[3].item()), 440.0, places=2)
+
+        # Unvoiced trailing frame leaves last_f0_smoothed == 0 so next chunk onset starts clean
+        f0_end_uv = torch.tensor([220.0, 0.0], dtype=torch.float32)
+        _ = pipe._apply_autotune_tail(f0_end_uv, at_eff, new_frames=2)
+        f0_next = torch.tensor([220.0], dtype=torch.float32)
+        out_next = pipe._apply_autotune_tail(f0_next, at_eff, new_frames=1)
+        self.assertAlmostEqual(float(out_next[0].item()), 220.0, places=2)
+
+    def test_silero_vad_causal_resampler_continuity(self):
+        from voice_changer.common.AudioDSP import SileroVAD
+
+        vad = SileroVAD()
+        vad._load_attempted = True
+        vad._available = True
+        captured_inputs = []
+
+        class _MockSession:
+            def run(self, _out, feeds):
+                captured_inputs.append(feeds["input"][0, SileroVAD.CONTEXT_SAMPLES :].copy())
+                return np.array([[0.8]], dtype=np.float32), feeds["state"]
+
+        vad._session = _MockSession()
+        sr = 48000
+        t = np.arange(9600, dtype=np.float32) / float(sr)
+        sig = 0.25 * np.sin(2.0 * np.pi * 300.0 * t)
+        for i in range(0, len(sig), 1200):
+            prob = vad.process_chunk(sig[i : i + 1200], sr)
+            if i >= 1200:
+                self.assertAlmostEqual(prob, 0.8, places=5)
+
+        self.assertIsNotNone(vad._resampler)
+        concat_16k = np.concatenate(captured_inputs)
+        # Steady-state 300 Hz sine after resampler warmup should have low discontinuity across 512-sample VAD frames
+        diffs = np.abs(np.diff(concat_16k[1024:]))
+        self.assertLess(float(np.max(diffs)), 0.04)
+
+    def test_post_sola_rms_envelope_alignment_and_silence_tail_attenuation(self):
+        settings = VoiceChangerSettings()
+        settings.inputSampleRate = 48000
+        settings.outputSampleRate = 48000
+        settings.crossFadeOverlapSize = 0.04
+        settings.extraConvertSize = 0.1
+        settings.serverReadChunkSize = 24
+        settings.rmsMixRate = 1.0
+
+        vc = VoiceChangerV2(settings)
+        block = vc.block_frame  # 3072
+        slot = RVCModelSlot(samplingRate=48000, f0=True)
+        rvc = RVCr2(slot, settings)
+        rvc.resampler_in = CausalPolyphaseResampler(48000, 16000)
+        rvc.resampler_out = BypassResampler()
+        rvc.realloc(block, vc.extra_frame, vc.crossfade_frame, vc.sola_search_frame)
+
+        t_in = np.arange(block, dtype=np.float32) / 48000.0
+        in_chunk = (0.05 * np.sin(2.0 * np.pi * 200.0 * t_in)).astype(np.float32)
+
+        pipe = MagicMock(spec=Pipeline)
+        pipe.use_f0 = True
+        total_out_len = int(round(rvc.return_length * 480))
+        t_out = torch.arange(total_out_len, dtype=torch.float32) / 48000.0
+        pipe.exec.side_effect = lambda *a, **kw: 0.4 * torch.sin(2.0 * np.pi * 200.0 * t_out)
+        rvc.pipeline = pipe
+
+        vc.vcmodel = rvc
+        # Warmup once so CausalPolyphaseResampler settles, then test voiced->silence tail attenuation
+        out1, _ = vc.process_audio(in_chunk)
+        out2, _ = vc.process_audio(in_chunk)
+        self.assertEqual(len(out1), block)
+        self.assertEqual(len(out2), block)
+        self.assertIsNotNone(rvc._rms_gain_ema_t)
+        gain_val = float(rvc._rms_gain_ema_t.item())
+        self.assertLess(gain_val, 0.6)
+
+        # Silence flush should attenuate residual sola_buffer by last EMA gain
+        vc.sola_buffer.fill_(1.0)
+        vc._was_voiced = True
+        flushed = vc._flush_silence_sola_np(block)
+        self.assertLess(float(flushed[0]), gain_val + 1e-4)
+
+    def test_index_temporal_smoothing_odd_hop_10ms_half_frame_interp(self):
+        prev_seq = torch.tensor([[0.0], [2.0], [4.0], [6.0], [8.0]], dtype=torch.float32)
+        seq = torch.tensor([[5.0], [7.0], [9.0], [11.0]], dtype=torch.float32)
+
+        # hop_10ms = 5 -> h = 2 -> left_pad = 0.5 * (prev[0:2] + prev[1:3]) = [[1.0], [3.0]]
+        # Frame 0 smoothed with s=1.0: 0.0625*(1.0+9.0) + 0.25*(3.0+7.0) + 0.375*5.0 = 0.625 + 2.5 + 1.875 = 5.0
+        sm5 = Pipeline._smooth_index_temporal(seq, smooth=1.0, prev_seq=prev_seq, hop_10ms=5)
+        self.assertAlmostEqual(float(sm5[0, 0].item()), 5.0, places=5)
+
+        # hop_10ms = 3 -> h = 1 -> left_pad = [prev[0], 0.5*(prev[0]+prev[1])] = [[0.0], [1.0]]
+        sm3 = Pipeline._smooth_index_temporal(seq, smooth=1.0, prev_seq=prev_seq, hop_10ms=3)
+        expected_0 = 0.0625 * (0.0 + 9.0) + 0.25 * (1.0 + 7.0) + 0.375 * 5.0
+        self.assertAlmostEqual(float(sm3[0, 0].item()), expected_0, places=5)
+
+    def test_rmvpe_fcpe_primary_backup_prefix_skip_exact(self):
+        # Frames 0..3 agree (both_high), 4..5 silent (unvoiced_run == 2), frame 6 triggers backup arbitration,
+        # with hop_frames=4 -> hist_end = 12 - 4 = 8 (> start_t=6, so hist_end - start_t == 2).
+        f1 = torch.tensor([220.0, 221.0, 222.0, 223.0, 0.0, 0.0, 0.0, 224.0, 225.0, 226.0, 227.0, 228.0], dtype=torch.float32)
+        c1 = torch.tensor([0.25, 0.25, 0.25, 0.25, 0.0, 0.0, 0.0, 0.25, 0.25, 0.25, 0.25, 0.25], dtype=torch.float32)
+        f2 = torch.tensor([220.0, 221.0, 222.0, 223.0, 0.0, 0.0, 223.5, 224.0, 225.0, 226.0, 227.0, 228.0], dtype=torch.float32)
+        c2 = torch.tensor([0.08, 0.08, 0.08, 0.08, 0.0, 0.0, 0.08, 0.08, 0.08, 0.08, 0.08, 0.08], dtype=torch.float32)
+
+        f0_fused, _, _ = RMVPEFcpePitchExtractor._fuse_predictions_with_conf_np(
+            f1, c1, f2, c2, initial_prev_cent=1200.0 * math.log2(440.0 / 10.0), hop_frames=4, primary_backup=True
+        )
+
+        # Compare against direct full-sequence _arbitrate_primary_backup
+        s1 = RMVPEFcpePitchExtractor._calibrate_confidence_np(c1.numpy(), 0.020, 0.08)
+        s2 = RMVPEFcpePitchExtractor._calibrate_confidence_np(c2.numpy(), 0.004, 0.035)
+        v1_high = (f1.numpy() > 0.0) & (c1.numpy() >= 0.032)
+        v2_high = (f2.numpy() > 0.0) & (c2.numpy() >= 0.006)
+        v1_low = (f1.numpy() > 0.0) & (c1.numpy() >= 0.020)
+        v2_low = (f2.numpy() > 0.0) & (c2.numpy() >= 0.004)
+        cent1 = np.where(v1_low, np.float32(1200.0) * np.log2(np.maximum(f1.numpy(), np.float32(10.0)) / np.float32(10.0)), np.float32(0.0))
+        cent2 = np.where(v2_low, np.float32(1200.0) * np.log2(np.maximum(f2.numpy(), np.float32(10.0)) / np.float32(10.0)), np.float32(0.0))
+        cent_tail_blend = (np.float32(0.75) * s1 * cent1 + np.float32(0.25) * s2 * cent2) / np.maximum(np.float32(0.75) * s1 + np.float32(0.25) * s2, np.float32(1e-6))
+
+        cent_ref, voiced_ref, _ = RMVPEFcpePitchExtractor._arbitrate_primary_backup(
+            T=12,
+            hist_end=8,
+            initial_prev_cent=1200.0 * math.log2(440.0 / 10.0),
+            v1_high_l=v1_high.tolist(),
+            v2_high_l=v2_high.tolist(),
+            v1_low_l=v1_low.tolist(),
+            v2_low_l=v2_low.tolist(),
+            cent1_l=cent1.tolist(),
+            cent2_l=cent2.tolist(),
+            diff_l=np.abs(cent1 - cent2).tolist(),
+            s1_l=s1.tolist(),
+            s2_l=s2.tolist(),
+            cent_tail_blend_l=cent_tail_blend.tolist(),
+        )
+        f0_ref = np.where(
+            np.asarray(voiced_ref, dtype=bool),
+            np.float32(10.0) * np.power(np.float32(2.0), np.asarray(cent_ref, dtype=np.float32) / np.float32(1200.0)),
+            np.float32(0.0),
+        )
+        self.assertTrue(np.allclose(f0_fused, f0_ref, atol=1e-6), f"Mismatch: {f0_fused} vs {f0_ref}")
+
+    def test_ema_and_autotune_helpers_multi_pass_cuda_no_hang(self):
+        from voice_changer.common.AudioDSP import _smooth_rms_gains, _smooth_voicing_mix
+        from voice_changer.RVC.pipeline.Pipeline import _causal_autotune_smooth
+
+        dev = torch.device("cuda", 0) if torch.cuda.is_available() else torch.device("cpu")
+        tg = torch.tensor([0.8, 0.9, 0.2, 0.1, 0.7] * 3, dtype=torch.float32, device=dev)
+        sf = torch.tensor([1.0, 1.0, 0.2, 0.1, 1.0] * 3, dtype=torch.float32, device=dev)
+        init = torch.tensor(1.0, dtype=torch.float32, device=dev)
+        hz = torch.tensor([220.0, 220.0, 0.0, 440.0, 440.0], dtype=torch.float32, device=dev)
+        vm = hz > 0.0
+
+        for _ in range(5):
+            k1 = _smooth_rms_gains(tg, sf, init)
+            k2 = _smooth_voicing_mix(tg, init)
+            at_out, at_last = _causal_autotune_smooth(hz, vm, init * 220.0, 0.5)
+            self.assertEqual(k1.shape[0], tg.shape[0] + 1)
+            self.assertEqual(k2.shape[0], tg.shape[0] + 1)
+            self.assertEqual(at_out.shape[0], hz.shape[0])
+            self.assertTrue(torch.all(torch.isfinite(k1)))
+            self.assertTrue(torch.all(torch.isfinite(k2)))
+            self.assertTrue(torch.all(torch.isfinite(at_out)))
+            self.assertTrue(torch.isfinite(at_last))
+
+
+    def test_voice_changer_manager_restores_bound_formant_profile_on_init(self):
+        from types import SimpleNamespace
+        from voice_changer.FormantProfileManager import FormantProfileManager
+        from voice_changer.VoiceChangerManager import VoiceChangerManager
+        from voice_changer.VoiceChangerSettings import VoiceChangerSettings
+
+        mgr = VoiceChangerManager.__new__(VoiceChangerManager)
+        mgr.settings = VoiceChangerSettings()
+
+        slot_info = SimpleNamespace(
+            modelId="m_test",
+            formantInputProfileId="p_in_test",
+            formantTargetProfileId="p_tgt_test",
+            formantProfileActive=True,
+            formantProfileStrength=0.45,
+            formantProfilePitchScale=1.05,
+            formantProfilePitchOffset=0.5,
+            formantProfilePitchMode="speech",
+            formantProfileFormantShift=1.0,
+        )
+
+        in_profile = {
+            "id": "p_in_test",
+            "sr": 48000,
+            "envelope": [1.0, 1.2, 0.8],
+            "f0Log2Mean": math.log2(140.0),
+            "f0Log2Std": 0.16,
+            "f0P10": 122.0,
+            "f0P90": 165.0,
+        }
+        tgt_profile = {
+            "id": "p_tgt_test",
+            "sr": 48000,
+            "envelope": [0.9, 1.1, 1.3],
+            "f0Log2Mean": math.log2(240.0),
+            "f0Log2Std": 0.18,
+            "f0P10": 205.0,
+            "f0P90": 280.0,
+        }
+
+        class FakeFPM:
+            def __init__(self, mapping):
+                self.mapping = mapping
+
+            def get_profile(self, pid):
+                return self.mapping.get(pid)
+
+        fake_fpm = FakeFPM({"p_in_test": in_profile, "p_tgt_test": tgt_profile})
+        with patch.object(FormantProfileManager, "get_instance", return_value=fake_fpm):
+            mgr._restore_bound_formant_profile(slot_info)
+
+        self.assertTrue(mgr.settings.formantProfileActive)
+        self.assertEqual(mgr.settings.formantProfileTargetSr, 48000)
+        self.assertEqual(mgr.settings.formantProfileInputSr, 48000)
+        self.assertAlmostEqual(mgr.settings.formantProfileStrength, 0.45, places=4)
+        self.assertAlmostEqual(mgr.settings.formantProfilePitchScale, 1.05, places=4)
+        self.assertAlmostEqual(mgr.settings.formantProfilePitchOffset, 0.5, places=4)
+        self.assertEqual(mgr.settings.formantProfilePitchMode, "speech")
+        self.assertAlmostEqual(mgr.settings.formantProfileFormantShift, 1.0, places=4)
+        stats = json.loads(mgr.settings.formantProfilePitchStats)
+        self.assertAlmostEqual(stats["src_mean"], math.log2(140.0), places=5)
+        self.assertAlmostEqual(stats["tgt_mean"], math.log2(240.0), places=5)
+        self.assertAlmostEqual(stats["tgt_p10"], 205.0, places=3)
+
+        # Missing profile on disk must disable calibration and clear stale stats/envelopes
+        fake_empty = FakeFPM({})
+        with patch.object(FormantProfileManager, "get_instance", return_value=fake_empty):
+            mgr._restore_bound_formant_profile(slot_info)
+        self.assertFalse(mgr.settings.formantProfileActive)
+        self.assertEqual(mgr.settings.formantProfilePitchStats, "{}")
+        self.assertEqual(mgr.settings.formantProfileTargetEnvelope, "[]")
+        self.assertEqual(mgr.settings.formantProfileInputEnvelope, "[]")
+        self.assertEqual(mgr.settings.formantProfileFormantShift, 0.0)
+
+    def test_match_eq_low_boost_guard_and_broadband_smoothing(self):
+        sr = 48000
+        n_bins = 1025
+        freqs = np.linspace(0.0, sr / 2.0, n_bins)
+        base_env = np.ones_like(freqs)
+
+        # 1. Strong +12 dB sub-250 Hz target boom must be capped at <= 1.05 dB (default low_boost_max_db=1.0)
+        boomy_tgt = np.where(freqs <= 230.0, 4.0, 1.0)
+        delta_boom, _, _, _ = compute_residual_match_eq_curve(
+            boomy_tgt.tolist(), sr, base_env.tolist(), sr, post_sr=sr, max_db=3.5
+        )
+        f_grid = np.linspace(0.0, sr / 2.0, delta_boom.shape[0])
+        ln_to_db = 20.0 / math.log(10.0)
+        low_band = (f_grid >= 80.0) & (f_grid <= 240.0)
+        self.assertLessEqual(float(np.max(delta_boom[low_band]) * ln_to_db), 1.05)
+
+        # 2. Low-frequency cut (-12 dB) is still allowed down to -max_db
+        thin_tgt = np.where(freqs <= 230.0, 0.25, 1.0)
+        delta_cut, _, _, _ = compute_residual_match_eq_curve(
+            thin_tgt.tolist(), sr, base_env.tolist(), sr, post_sr=sr, max_db=3.5
+        )
+        self.assertLess(float(np.min(delta_cut[low_band]) * ln_to_db), -1.5)
+
+        # 3. Narrow vowel-formant ripple is smoothed significantly more cleanly at default 0.75 oct than 0.25 oct
+        ripple_tgt = 1.0 + 1.5 * np.exp(-0.5 * ((freqs - 1200.0) / 140.0) ** 2)
+        d_narrow, _, _, _ = compute_residual_match_eq_curve(
+            ripple_tgt.tolist(), sr, base_env.tolist(), sr, post_sr=sr, smooth_octaves=0.25
+        )
+        d_broad, _, _, _ = compute_residual_match_eq_curve(
+            ripple_tgt.tolist(), sr, base_env.tolist(), sr, post_sr=sr
+        )
+        self.assertLess(float(np.max(np.abs(d_broad))), float(np.max(np.abs(d_narrow))) * 0.7)
+
+    def test_online_src_f0_adaptation_bounded_and_speech_only(self):
+        class DummyPE:
+            def __init__(self, hz_val: float):
+                self.hz_val = hz_val
+
+            def extract(self, audio, sr, window):
+                n = audio.shape[0] // window + 1
+                return torch.full((n,), self.hz_val, dtype=torch.float32, device=audio.device)
+
+        pe = DummyPE(140.0)
+        pipe = Pipeline(
+            embedder=MagicMock(),
+            inferencer=MagicMock(),
+            pitchExtractor=pe,
+            index=None,
+            index_reconstruct=None,
+            use_f0=True,
+            model_sr=40000,
+            embChannels=768,
+        )
+        try:
+            src_hz = 140.0
+            tgt_hz = 240.0
+            base_cfg = {
+                "src_mean": math.log2(src_hz),
+                "src_std": 0.15,
+                "tgt_mean": math.log2(tgt_hz),
+                "tgt_std": 0.15,
+                "tgt_p10": 210.0,
+                "tgt_p90": 270.0,
+                "pitch_scale": 1.0,
+                "pitch_offset": 0.0,
+                "pitch_mode": "speech",
+            }
+            audio = torch.zeros(16000, dtype=torch.float32)
+
+            # 1. Offline mode (pitch_hop_frames=None) must NOT adapt EMA state
+            pe.hz_val = 110.0  # -4.18 st below src_mean
+            _, f0_off, _ = pipe.extract_pitch(
+                audio, None, None, 0.0, pitch_hop_frames=None, pitch_dist_cfg=base_cfg
+            )
+            self.assertIsNone(pipe._online_src_log2_ema)
+            self.assertEqual(pipe._online_src_voiced_frames, 0)
+
+            # 2. Realtime speech mode adapts toward input pitch, clamped to <= 2.0 st drift
+            pe.hz_val = 100.0  # ~ -5.8 st below src_mean (beyond +/-2 st clamp)
+            for _ in range(400):
+                _, f0_rt, _ = pipe.extract_pitch(
+                    audio, None, None, 0.0, pitch_hop_frames=10, pitch_dist_cfg=base_cfg
+                )
+            self.assertGreaterEqual(pipe._online_src_voiced_frames, 4000)
+            static_mapped = float(
+                map_f0_distribution(
+                    torch.tensor([100.0]),
+                    src_log2_mean=base_cfg["src_mean"],
+                    src_log2_std=0.15,
+                    tgt_log2_mean=base_cfg["tgt_mean"],
+                    tgt_log2_std=0.15,
+                    tgt_f0_p10=210.0,
+                    tgt_f0_p90=270.0,
+                ).item()
+            )
+            rt_val = float(f0_rt[0, -1].item())
+            self.assertGreater(rt_val, static_mapped * 1.05)
+
+            pe.hz_val = src_hz
+            _, f0_at_src, _ = pipe.extract_pitch(
+                audio, None, None, 0.0, pitch_hop_frames=1, pitch_dist_cfg=base_cfg
+            )
+            max_expected = tgt_hz * (2.0 ** (2.05 / 12.0))
+            self.assertLessEqual(float(f0_at_src[0, -1].item()), max_expected)
+
+            # 3. Singing mode must never use online drift compensation
+            pipe.reset_online_pitch_state()
+            sing_cfg = dict(base_cfg, pitch_mode="singing")
+            pe.hz_val = 120.0
+            for _ in range(50):
+                pipe.extract_pitch(audio, None, None, 0.0, pitch_hop_frames=10, pitch_dist_cfg=sing_cfg)
+            self.assertIsNone(pipe._online_src_log2_ema)
+            self.assertEqual(pipe._online_src_voiced_frames, 0)
+        finally:
+            pipe._executor.shutdown(wait=True)
+
+    def test_calibrate_match_eq_auto_formant_shift_selects_best_candidate(self):
+        import io
+        import threading
+        import wave
+        from webserver.restapi.MMVC_Rest_VoiceChanger import MMVC_Rest_VoiceChanger
+
+        def _make_formant_wav_bytes(f0_hz: float, peak_hz: float, dur_sec: float = 0.8, sr: int = 16000) -> bytes:
+            t = np.arange(int(sr * dur_sec), dtype=np.float32) / float(sr)
+            sig = np.zeros_like(t)
+            for k in range(1, 25):
+                fk = k * f0_hz
+                if fk >= sr * 0.45:
+                    break
+                amp = math.exp(-0.5 * ((fk - peak_hz) / 300.0) ** 2) + 0.1 / k
+                sig += amp * np.sin(2.0 * math.pi * fk * t)
+            sig *= 0.25 / max(float(np.max(np.abs(sig))), 1e-6)
+            pcm = (np.clip(sig, -1.0, 1.0) * 32767.0).astype(np.int16)
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm.tobytes())
+            return buf.getvalue()
+
+        class DummyUpload:
+            def __init__(self, filename: str, data: bytes):
+                self.filename = filename
+                self._data = data
+
+            async def read(self) -> bytes:
+                return self._data
+
+        class FakeVCModel:
+            def __init__(self):
+                self.pipeline = MagicMock()
+                self.pipeline.pitchExtractor = None
+                self.device_manager = MagicMock()
+                self.device_manager.device = torch.device("cpu")
+                self.calls = []
+
+            def convert_offline(self, audio_in, sample_rate, pitch_dist_cfg=None, formant_shift_override=None):
+                fs = float(formant_shift_override or 0.0)
+                self.calls.append((len(audio_in), fs))
+                sr = 16000
+                dur = max(0.4, len(audio_in) / float(sample_rate))
+                t = np.arange(int(sr * dur), dtype=np.float32) / float(sr)
+                peak = 2200.0 if abs(fs - 1.0) < 1e-3 else (900.0 + 400.0 * fs)
+                sig = np.zeros_like(t)
+                for k in range(1, 25):
+                    fk = k * 240.0
+                    if fk >= sr * 0.45:
+                        break
+                    amp = math.exp(-0.5 * ((fk - peak) / 300.0) ** 2) + 0.1 / k
+                    sig += amp * np.sin(2.0 * math.pi * fk * t)
+                sig *= 0.25 / max(float(np.max(np.abs(sig))), 1e-6)
+                return sig.astype(np.float32), sr
+
+        vc_mgr = MagicMock()
+        vc_mgr.settings = VoiceChangerSettings()
+        vc_mgr.settings.outputSampleRate = 48000
+        vc_mgr.settings.activeModelId = "m_auto"
+        vc_mgr.device_manager = MagicMock()
+        vc_mgr.device_manager.lock = threading.Lock()
+        vc_mgr.vc = MagicMock()
+        fake_model = FakeVCModel()
+        vc_mgr.vc.vcmodel = fake_model
+
+        rest = MMVC_Rest_VoiceChanger(vc_mgr)
+        resp = _run_coro(
+            rest.post_calibrate_match_eq(
+                target_file=DummyUpload("tgt.wav", _make_formant_wav_bytes(240.0, 2200.0)),
+                input_file=DummyUpload("in.wav", _make_formant_wav_bytes(130.0, 900.0)),
+                run_rvc=True,
+                formant_shift=0.0,
+                auto_formant_shift=True,
+            )
+        )
+        payload = json.loads(resp.body.decode("utf-8"))
+        self.assertTrue(payload["success"], payload)
+        self.assertAlmostEqual(payload["calibrated_formant_shift"], 1.0, places=3)
+        self.assertEqual(fake_model.calls[-1][1], 1.0)
 
 
 if __name__ == "__main__":

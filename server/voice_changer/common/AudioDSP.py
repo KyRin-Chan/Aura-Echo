@@ -363,6 +363,49 @@ def _to_mono_float32(y: np.ndarray) -> np.ndarray:
     return arr.reshape(-1)
 
 
+def normalize_audio_loudness(
+    y: np.ndarray,
+    sr: int,
+    target_rms: float = 0.125,
+    peak_ceiling: float = 0.891,
+    max_gain: float = 15.85,
+) -> np.ndarray:
+    """
+    Active-RMS loudness normalization with peak ceiling and max boost cap.
+    Uses a pure scalar gain so spectral envelope / timbre and F0 are preserved,
+    while quiet dry vocals or uploaded files reach a consistent level for RVC & F0 analysis.
+    """
+    y_mono = np.array(_to_mono_float32(y), dtype=np.float32, copy=True)
+    if y_mono.size == 0:
+        return y_mono
+
+    y_mono = y_mono - float(np.mean(y_mono, dtype=np.float64))
+    peak = float(np.max(np.abs(y_mono)))
+    if not np.isfinite(peak) or peak < 1e-4:
+        return y_mono
+
+    sr_int = max(1, int(sr))
+    frame_len = max(1, int(round(sr_int * 0.02)))
+    n_frames = y_mono.size // frame_len
+    full_rms = float(np.sqrt(np.mean(y_mono.astype(np.float64, copy=False) ** 2)))
+
+    if n_frames > 0:
+        frames = y_mono[: n_frames * frame_len].reshape(n_frames, frame_len).astype(np.float64, copy=False)
+        frame_rms = np.sqrt(np.mean(frames ** 2, axis=1))
+        active = frame_rms > (0.1 * peak)
+        if np.any(active):
+            active_rms = float(np.sqrt(np.mean(frame_rms[active] ** 2)))
+        else:
+            active_rms = full_rms
+    else:
+        active_rms = full_rms
+
+    rms_gain = (target_rms / active_rms) if active_rms > 1e-6 else 1.0
+    peak_gain = peak_ceiling / peak
+    gain = min(rms_gain, peak_gain, max_gain)
+    return (y_mono * float(gain)).astype(np.float32, copy=False)
+
+
 def _select_highest_energy_segment(y: np.ndarray, sr: int, max_duration_sec: float) -> np.ndarray:
     max_len = int(round(max_duration_sec * sr))
     if max_len <= 0 or y.shape[0] <= max_len:
@@ -575,9 +618,25 @@ def analyze_voice_acoustics(
     y_16k_f0 = y_16k_env if same_f0_segment else _resample_to_16k(y_f0, sr_int)
 
     yin_hop = 160
-    f0_yin, aper_yin, rms_yin = _extract_voiced_f0_yin_16k(
-        y_16k_env, sr_16k=16000, frame_length=1024, hop_length=yin_hop, fmin=55.0, fmax=800.0
-    )
+    yin_dt = yin_hop / 16000.0
+
+    # Extract neural F0 once when pitch_extractor is available (reusing y_16k_env when segments match)
+    f0_pe_full = np.empty(0, dtype=np.float32)
+    f0_pe_env = np.empty(0, dtype=np.float32)
+    if pitch_extractor is not None:
+        try:
+            f0_pe_full = _extract_f0_with_pitch_extractor(
+                y_16k_f0, pitch_extractor, device=pitch_extractor_device, window_size=yin_hop
+            )
+            if same_f0_segment:
+                f0_pe_env = f0_pe_full
+            else:
+                f0_pe_env = _extract_f0_with_pitch_extractor(
+                    y_16k_env, pitch_extractor, device=pitch_extractor_device, window_size=yin_hop
+                )
+        except Exception:
+            f0_pe_full = np.empty(0, dtype=np.float32)
+            f0_pe_env = np.empty(0, dtype=np.float32)
 
     # STFT on native sample rate with physically consistent window size
     hop_length = n_fft // 4
@@ -593,13 +652,6 @@ def analyze_voice_acoustics(
     freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr_int))
     n_frames = spec_mag.shape[1]
 
-    # Map 16 kHz YIN estimates to native STFT frames by physical timestamp
-    t_stft = np.arange(n_frames, dtype=np.float64) * (hop_length / float(sr_int))
-    yin_dt = yin_hop / 16000.0
-    idx_map = np.clip(np.round(t_stft / yin_dt).astype(np.int64), 0, f0_yin.shape[0] - 1)
-    f0_stft = f0_yin[idx_map]
-    aper_stft = aper_yin[idx_map]
-
     rms_p95 = float(np.percentile(rms_stft, 95)) if rms_stft.size > 0 else 0.0
     rms_thresh = max(1e-4, 0.05 * rms_p95)
     energy_mask = rms_stft > rms_thresh
@@ -613,13 +665,33 @@ def analyze_voice_acoustics(
     else:
         tonal_band_mask = np.ones(n_frames, dtype=bool)
 
-    voiced_mask = (
-        energy_mask
-        & (aper_stft < 0.25)
-        & (f0_stft >= 55.0)
-        & (f0_stft <= 800.0)
-        & tonal_band_mask
-    )
+    t_stft = np.arange(n_frames, dtype=np.float64) * (hop_length / float(sr_int))
+    f0_yin = None
+    aper_yin = None
+    rms_yin = None
+    if f0_pe_env.size > 0:
+        idx_pe_stft = np.clip(np.round(t_stft / yin_dt).astype(np.int64), 0, f0_pe_env.shape[0] - 1)
+        f0_pe_stft = f0_pe_env[idx_pe_stft]
+        voiced_mask = (
+            energy_mask
+            & (f0_pe_stft >= 55.0)
+            & (f0_pe_stft <= 800.0)
+            & tonal_band_mask
+        )
+    else:
+        f0_yin, aper_yin, rms_yin = _extract_voiced_f0_yin_16k(
+            y_16k_env, sr_16k=16000, frame_length=1024, hop_length=yin_hop, fmin=55.0, fmax=800.0
+        )
+        idx_map = np.clip(np.round(t_stft / yin_dt).astype(np.int64), 0, f0_yin.shape[0] - 1)
+        f0_stft = f0_yin[idx_map]
+        aper_stft = aper_yin[idx_map]
+        voiced_mask = (
+            energy_mask
+            & (aper_stft < 0.25)
+            & (f0_stft >= 55.0)
+            & (f0_stft <= 800.0)
+            & tonal_band_mask
+        )
 
     active_count = int(np.sum(energy_mask))
     voiced_count = int(np.sum(voiced_mask))
@@ -632,28 +704,22 @@ def analyze_voice_acoustics(
 
     # Extract unbiased F0 distribution across y_16k_f0 (preferring active neural pitch extractor)
     f0_voiced_full = np.empty(0, dtype=np.float32)
-    if pitch_extractor is not None:
-        try:
-            f0_pe = _extract_f0_with_pitch_extractor(
-                y_16k_f0, pitch_extractor, device=pitch_extractor_device, window_size=yin_hop
+    if f0_pe_full.size > 0:
+        rms_16k = _compute_16k_frame_rms(y_16k_f0, frame_length=1024, hop_length=yin_hop)
+        if rms_16k.size > 0:
+            rms_pe_p95 = float(np.percentile(rms_16k, 95))
+            rms_pe_thresh = max(1e-4, 0.05 * rms_pe_p95)
+            idx_pe = np.linspace(0, rms_16k.size - 1, f0_pe_full.size).round().astype(np.int64)
+            pe_mask = (
+                (rms_16k[idx_pe] > rms_pe_thresh)
+                & (f0_pe_full >= 55.0)
+                & (f0_pe_full <= 800.0)
             )
-            rms_16k = _compute_16k_frame_rms(y_16k_f0, frame_length=1024, hop_length=yin_hop)
-            if f0_pe.size > 0 and rms_16k.size > 0:
-                rms_pe_p95 = float(np.percentile(rms_16k, 95))
-                rms_pe_thresh = max(1e-4, 0.05 * rms_pe_p95)
-                idx_pe = np.linspace(0, rms_16k.size - 1, f0_pe.size).round().astype(np.int64)
-                pe_mask = (
-                    (rms_16k[idx_pe] > rms_pe_thresh)
-                    & (f0_pe >= 55.0)
-                    & (f0_pe <= 800.0)
-                )
-                if int(np.sum(pe_mask)) >= 3:
-                    f0_voiced_full = f0_pe[pe_mask]
-        except Exception:
-            f0_voiced_full = np.empty(0, dtype=np.float32)
+            if int(np.sum(pe_mask)) >= 3:
+                f0_voiced_full = f0_pe_full[pe_mask]
 
     if f0_voiced_full.size < 3:
-        if same_f0_segment:
+        if same_f0_segment and f0_yin is not None and aper_yin is not None and rms_yin is not None:
             f0_yin_f0, aper_yin_f0, rms_yin_f0 = f0_yin, aper_yin, rms_yin
         else:
             f0_yin_f0, aper_yin_f0, rms_yin_f0 = _extract_voiced_f0_yin_16k(
@@ -782,19 +848,20 @@ def map_f0_distribution(
         lo_min_comfort = tgt_center - 6.0 / 12.0
         hi_min_comfort = tgt_center + 7.0 / 12.0
         if tgt_f0_p10 > 0.0 and tgt_f0_p90 > tgt_f0_p10:
-            lo = min(math.log2(float(tgt_f0_p10)) + offset_oct - 2.0 / 12.0, lo_min_comfort)
+            lo = max(math.log2(float(tgt_f0_p10)) + offset_oct - 2.0 / 12.0, lo_min_comfort)
             hi = max(math.log2(float(tgt_f0_p90)) + offset_oct + 2.0 / 12.0, hi_min_comfort)
         else:
             lo = lo_min_comfort
             hi = hi_min_comfort
 
         margin = max(0.10, float(soft_margin_semitones) / 12.0)
+        lo_margin = min(margin, 2.5 / 12.0)
         soft_mapped = torch.where(
             mapped > hi,
             hi + margin * torch.tanh((mapped - hi) / margin),
             torch.where(
                 mapped < lo,
-                lo - margin * torch.tanh((lo - mapped) / margin),
+                lo - lo_margin * torch.tanh((lo - mapped) / lo_margin),
                 mapped,
             ),
         )
@@ -842,9 +909,13 @@ def compute_residual_match_eq_curve(
     hf_max_db: float = 3.0,
     hf_trans_start_hz: float = 3800.0,
     hf_trans_end_hz: float = 5200.0,
+    smooth_octaves: float = 0.75,
+    low_boost_max_db: float = 1.0,
+    low_boost_cutoff_hz: float = 250.0,
+    low_boost_trans_hz: float = 380.0,
 ) -> Tuple[np.ndarray, np.ndarray, float, float]:
     """
-    Compute 1/3-octave smoothed, band-limited residual Match EQ log-response
+    Compute broadband smoothed, band-limited residual Match EQ log-response
     delta_L(f) = log E_target(f) - log E_base(f) on post_sr grid.
 
     Returns (delta_log_masked, log_base_centered, rms_residual_db, max_correction_db).
@@ -874,7 +945,7 @@ def compute_residual_match_eq_curve(
     log_base_c = log_base - float(np.mean(log_base[core_mask]))
     delta_log = log_tgt_c - log_base_c
 
-    # Log-frequency ~1/3-octave Gaussian smoothing
+    # Log-frequency broadband Gaussian smoothing (macroscopic timbre tilt rather than narrow vowel peaks)
     f_lo = 60.0
     f_hi = max(120.0, nyq_common)
     n_log = 256
@@ -883,7 +954,7 @@ def compute_residual_match_eq_curve(
 
     octaves_span = math.log2(f_hi / f_lo)
     d_oct = octaves_span / float(n_log - 1)
-    sigma_bins = 0.25 / max(d_oct, 1e-6)
+    sigma_bins = max(0.05, float(smooth_octaves)) / max(d_oct, 1e-6)
     half_k = max(1, int(math.ceil(3.0 * sigma_bins)))
     kx = np.arange(-half_k, half_k + 1, dtype=np.float64)
     gauss_k = np.exp(-0.5 * (kx / max(sigma_bins, 1e-6)) ** 2)
@@ -906,8 +977,23 @@ def compute_residual_match_eq_curve(
                 1.0 + np.cos(math.pi * t_hf)
             )
         cap_db[f_out >= hf_trans_end_hz] = eff_hf_max_db
-    cap_ln = cap_db * (math.log(10.0) / 20.0)
-    delta_capped = np.clip(delta_smooth, -cap_ln, cap_ln)
+
+    # Positive-only low-frequency boost cap to prevent proximity boom (<250 Hz) from causing mud/hoarseness
+    eff_low_boost = max(0.0, min(max_db_f, float(low_boost_max_db)))
+    pos_cap_db = cap_db.copy()
+    if eff_low_boost < max_db_f and low_boost_trans_hz > low_boost_cutoff_hz:
+        low_cap_mask = f_out <= low_boost_cutoff_hz
+        pos_cap_db[low_cap_mask] = np.minimum(pos_cap_db[low_cap_mask], eff_low_boost)
+        low_trans_cap = (f_out > low_boost_cutoff_hz) & (f_out < low_boost_trans_hz)
+        if np.any(low_trans_cap):
+            t_lb = (f_out[low_trans_cap] - low_boost_cutoff_hz) / (low_boost_trans_hz - low_boost_cutoff_hz)
+            lb_val = eff_low_boost + (max_db_f - eff_low_boost) * 0.5 * (1.0 - np.cos(math.pi * t_lb))
+            pos_cap_db[low_trans_cap] = np.minimum(pos_cap_db[low_trans_cap], lb_val)
+
+    db_to_ln = math.log(10.0) / 20.0
+    neg_cap_ln = cap_db * db_to_ln
+    pos_cap_ln = pos_cap_db * db_to_ln
+    delta_capped = np.clip(delta_smooth, -neg_cap_ln, pos_cap_ln)
 
     # Raised-cosine band limits [60..100 Hz] -> [f_high_pass..f_high_stop]
     band_mask = np.ones_like(f_out)
@@ -938,6 +1024,59 @@ def compute_residual_match_eq_curve(
     return delta_masked, log_base_c.astype(np.float32), rms_residual_db, max_correction_db
 
 
+_VOICING_ALPHA_CONSTS: Dict[torch.device, Tuple[torch.Tensor, torch.Tensor]] = {}
+_RMS_ALPHA_CONSTS: Dict[torch.device, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _smooth_voicing_mix(target_mix: torch.Tensor, init_mix: torch.Tensor) -> torch.Tensor:
+    dev = target_mix.device
+    consts = _VOICING_ALPHA_CONSTS.get(dev)
+    if consts is None:
+        consts = (
+            torch.tensor(0.50, dtype=torch.float32, device=dev),
+            torch.tensor(0.25, dtype=torch.float32, device=dev),
+        )
+        _VOICING_ALPHA_CONSTS[dev] = consts
+    a_up, a_down = consts
+    n = int(target_mix.shape[0])
+    cur_m = init_mix.reshape(())
+    knots = [cur_m]
+    for i in range(n):
+        tm = target_mix[i]
+        alpha = torch.where(tm > cur_m, a_up, a_down)
+        cur_m = cur_m + alpha * (tm - cur_m)
+        knots.append(cur_m)
+    return torch.stack(knots)
+
+
+def _smooth_rms_gains(
+    target_gains: torch.Tensor, silence_factor: torch.Tensor, init_gain: torch.Tensor
+) -> torch.Tensor:
+    dev = target_gains.device
+    consts = _RMS_ALPHA_CONSTS.get(dev)
+    if consts is None:
+        consts = (
+            torch.tensor(0.55, dtype=torch.float32, device=dev),
+            torch.tensor(0.75, dtype=torch.float32, device=dev),
+            torch.tensor(0.30, dtype=torch.float32, device=dev),
+        )
+        _RMS_ALPHA_CONSTS[dev] = consts
+    a_tail, a_attack, a_norm = consts
+    n_subs = int(target_gains.shape[0])
+    sf_low = silence_factor < 0.5
+    tg_high = target_gains > 0.5
+    cur_g = init_gain.reshape(())
+    knots = [cur_g]
+    for i in range(n_subs):
+        tg = target_gains[i]
+        is_tail = (tg < cur_g) & sf_low[i]
+        is_attack = (cur_g < 0.25) & tg_high[i]
+        alpha = torch.where(is_tail, a_tail, torch.where(is_attack, a_attack, a_norm))
+        cur_g = cur_g + alpha * (tg - cur_g)
+        knots.append(cur_g)
+    return torch.stack(knots)
+
+
 class MinimumPhaseFormantFilter(nn.Module):
     """
     Stateful post-SOLA residual minimum-phase Match EQ filter.
@@ -950,16 +1089,20 @@ class MinimumPhaseFormantFilter(nn.Module):
 
     def __init__(
         self,
-        num_taps_post: int = 512,
+        num_taps_post: int = 256,
         n_fft_design: int = 4096,
-        max_db: float = 6.0,
-        hf_max_db: float = 3.0,
+        max_db: float = 3.5,
+        hf_max_db: float = 2.0,
+        smooth_octaves: float = 0.75,
+        low_boost_max_db: float = 1.0,
     ):
         super().__init__()
         self.num_taps_post = int(num_taps_post)
         self.n_fft_design = int(n_fft_design)
         self.max_db = float(max_db)
         self.hf_max_db = float(hf_max_db)
+        self.smooth_octaves = float(smooth_octaves)
+        self.low_boost_max_db = float(low_boost_max_db)
 
         self.register_buffer(
             "post_history",
@@ -1049,6 +1192,8 @@ class MinimumPhaseFormantFilter(nn.Module):
                 n_fft_design=self.n_fft_design,
                 max_db=self.max_db,
                 hf_max_db=self.hf_max_db,
+                smooth_octaves=self.smooth_octaves,
+                low_boost_max_db=self.low_boost_max_db,
             )
 
             delta_t = torch.tensor(delta_masked, dtype=torch.float32, device=device)
@@ -1117,22 +1262,15 @@ class MinimumPhaseFormantFilter(nn.Module):
             vc = voicing_conf.reshape(-1).to(device=x_f32.device, dtype=torch.float32)
             target_mix = ((vc - 0.15) / 0.55).clamp(0.0, 1.0)
             cur_m = self._prev_voicing_mix.to(device=x_f32.device, dtype=torch.float32).detach()
-            knots = [cur_m]
-            for i in range(int(target_mix.shape[0])):
-                tm = target_mix[i]
-                alpha = torch.where(
-                    tm > cur_m, torch.full_like(cur_m, 0.50), torch.full_like(cur_m, 0.25)
-                )
-                cur_m = cur_m + alpha * (tm - cur_m)
-                knots.append(cur_m)
-            self._prev_voicing_mix.copy_(cur_m.detach())
+            knot_1d = _smooth_voicing_mix(target_mix, cur_m)
+            self._prev_voicing_mix.copy_(knot_1d[-1].detach())
             if n > 1:
-                knot_t = torch.stack(knots).view(1, 1, -1)
+                knot_t = knot_1d.view(1, 1, -1)
                 mix_curve = F.interpolate(
                     knot_t, size=n, mode="linear", align_corners=True
                 ).view(-1)
             else:
-                mix_curve = cur_m.view(1)
+                mix_curve = knot_1d[-1].view(1)
             y = x_f32 + mix_curve * (y - x_f32)
         else:
             self._prev_voicing_mix.fill_(1.0)
@@ -1406,6 +1544,7 @@ def apply_speech_rms_envelope(
     rms_mix_rate: float,
     prev_gain: Optional[torch.Tensor] = None,
     hop_samples: Optional[int] = None,
+    suppress_silence_tail: bool = True,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """
     Sub-block speech-weighted RMS envelope matching with zero GPU->CPU sync.
@@ -1415,7 +1554,7 @@ def apply_speech_rms_envelope(
     so sub-100 Hz mic rumble does not pump output gain.
     """
     mix = max(0.0, min(1.0, float(rms_mix_rate)))
-    if audio_model.numel() == 0 or audio_in_16k.numel() == 0:
+    if (mix <= 1e-4 and not suppress_silence_tail) or audio_model.numel() == 0 or audio_in_16k.numel() == 0:
         return audio_model, prev_gain
 
     orig_dtype = audio_model.dtype
@@ -1495,27 +1634,14 @@ def apply_speech_rms_envelope(
     else:
         cur_g = prev_gain.float().detach()
 
-    knots = [cur_g]
-    for i in range(n_subs):
-        tg = target_gains[i]
-        sf = silence_factor[i]
-        is_tail = (tg < cur_g) & (sf < 0.5)
-        is_attack = (cur_g < 0.25) & (tg > 0.5)
-        alpha = torch.where(
-            is_tail,
-            torch.full_like(cur_g, 0.55),
-            torch.where(is_attack, torch.full_like(cur_g, 0.75), torch.full_like(cur_g, 0.30)),
-        )
-        cur_g = cur_g + alpha * (tg - cur_g)
-        knots.append(cur_g)
-
-    knot_t = torch.stack(knots).view(1, 1, n_subs + 1)
+    knot_1d = _smooth_rms_gains(target_gains.float(), silence_factor.float(), cur_g)
+    knot_t = knot_1d.view(1, 1, n_subs + 1)
     gain_curve = F.interpolate(knot_t, size=n_out, mode="linear", align_corners=True).view(-1)
     scaled = (out_f * gain_curve).to(dtype=orig_dtype)
     if hop_samples is not None and 0 < int(hop_samples) < n_out:
         next_prev_gain = gain_curve[min(int(hop_samples), n_out - 1)].detach()
     else:
-        next_prev_gain = cur_g.detach()
+        next_prev_gain = knot_1d[-1].detach()
     return scaled, next_prev_gain
 
 
@@ -1565,6 +1691,7 @@ class SileroVAD:
         self._context = np.zeros(self.CONTEXT_SAMPLES, dtype=np.float32)
         self._ring = np.empty(0, dtype=np.float32)
         self._last_prob: float = 0.0
+        self._resampler = None
 
     @property
     def is_available(self) -> bool:
@@ -1615,6 +1742,8 @@ class SileroVAD:
         self._context.fill(0.0)
         self._ring = np.empty(0, dtype=np.float32)
         self._last_prob = 0.0
+        if self._resampler is not None:
+            self._resampler.reset()
 
     def process_chunk(self, audio_f32: np.ndarray, sample_rate: int) -> float:
         if not self.is_available or self._session is None:
@@ -1623,13 +1752,19 @@ class SileroVAD:
             return self._last_prob
 
         sr = max(800, int(sample_rate))
+        arr_f32 = np.asarray(audio_f32, dtype=np.float32).reshape(-1)
         if sr != self.VAD_SR:
-            g = math.gcd(self.VAD_SR, sr)
-            up = self.VAD_SR // g
-            down = sr // g
-            audio_16k = scipy_signal.resample_poly(audio_f32, up, down).astype(np.float32, copy=False)
+            if (
+                self._resampler is None
+                or self._resampler.orig_freq != sr
+                or self._resampler.new_freq != self.VAD_SR
+            ):
+                from voice_changer.common.ServerAEC import NumpyCausalPolyphaseResampler
+
+                self._resampler = NumpyCausalPolyphaseResampler(sr, self.VAD_SR)
+            audio_16k = self._resampler.process(arr_f32)
         else:
-            audio_16k = np.asarray(audio_f32, dtype=np.float32).reshape(-1)
+            audio_16k = arr_f32
 
         if audio_16k.size == 0:
             return self._last_prob
