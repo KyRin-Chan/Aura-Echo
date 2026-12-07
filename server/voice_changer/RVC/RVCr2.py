@@ -592,9 +592,9 @@ class RVCr2(VoiceChangerModel):
                     exec_kwargs["tail_frames"] = offline_tail_frames
                 if is_native_pipeline:
                     exec_kwargs["output_sr"] = out_sr
-                    exec_kwargs["index_top_k"] = int(getattr(self.settings, "indexTopK", 8))
+                    exec_kwargs["index_top_k"] = int(getattr(self.settings, "indexTopK", 5))
                     exec_kwargs["index_gate_strength"] = float(getattr(self.settings, "indexGateStrength", 1.0))
-                    exec_kwargs["index_smooth"] = float(getattr(self.settings, "indexSmooth", 0.6))
+                    exec_kwargs["index_smooth"] = float(getattr(self.settings, "indexSmooth", 0.35))
                     exec_kwargs["index_search_device"] = str(getattr(self.settings, "indexSearchDevice", "auto"))
 
                 audio_model = self.pipeline.exec(
@@ -690,6 +690,7 @@ class RVCr2(VoiceChangerModel):
         sola_offset: int,
         out_block_size: int,
         pre_sola_len: int,
+        voicing_conf: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         ref = self._last_rms_ref_16k
         if (
@@ -714,6 +715,7 @@ class RVCr2(VoiceChangerModel):
             rms_mix_rate=rms_mix_rate,
             prev_gain=self._rms_gain_ema_t,
             hop_samples=None,
+            voicing_conf=voicing_conf,
         )
         return scaled
 
@@ -789,9 +791,9 @@ class RVCr2(VoiceChangerModel):
         exec_extra = (
             {
                 "output_sr": self.output_sample_rate,
-                "index_top_k": int(getattr(self.settings, "indexTopK", 8)),
+                "index_top_k": int(getattr(self.settings, "indexTopK", 5)),
                 "index_gate_strength": float(getattr(self.settings, "indexGateStrength", 1.0)),
-                "index_smooth": float(getattr(self.settings, "indexSmooth", 0.6)),
+                "index_smooth": float(getattr(self.settings, "indexSmooth", 0.35)),
                 "index_search_device": str(getattr(self.settings, "indexSearchDevice", "auto")),
             }
             if is_native_pipeline

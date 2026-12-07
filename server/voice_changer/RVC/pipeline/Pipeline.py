@@ -111,11 +111,13 @@ class Pipeline:
         self.use_torch_gpu_index = False
         self._gpu_index_norms: Optional[torch.Tensor] = None
         self._gpu_index_norms_match: Optional[torch.Tensor] = None
+        self._gpu_index_unit: Optional[torch.Tensor] = None
         self._gpu_index_fp16_disabled: bool = False
         self._index_path: Optional[str] = index_path if (index_path and os.path.isfile(index_path)) else None
         self._index_search_device: str = "auto"
         self._prev_index_delta_raw: Optional[torch.Tensor] = None
         self._prev_index_gate: Optional[torch.Tensor] = None
+        self._prev_index_guide: Optional[torch.Tensor] = None
         if self.use_index:
             self._ensure_ivf_nprobe(self.index)
             self.set_index_search_device(index_search_device)
@@ -237,7 +239,7 @@ class Pipeline:
     @staticmethod
     def _stabilize_f0(
         f0: torch.Tensor,
-        max_gap_frames: int = 3,
+        max_gap_frames: Optional[int] = None,
         max_gap_semitones: float = 4.0,
         pitch_mode: str = "speech",
     ) -> torch.Tensor:
@@ -247,7 +249,10 @@ class Pipeline:
             return f0
 
         is_singing = str(pitch_mode).strip().lower() == "singing"
-        eff_gaps = min(2, max_gap_frames) if is_singing else max_gap_frames
+        if max_gap_frames is None:
+            eff_gaps = 2 if is_singing else 1
+        else:
+            eff_gaps = min(2, int(max_gap_frames)) if is_singing else int(max_gap_frames)
         eff_semi = min(3.0, max_gap_semitones) if is_singing else max_gap_semitones
 
         x = f0.float().clone()
@@ -293,28 +298,24 @@ class Pipeline:
             x[2:-2] = torch.where(mask3, torch.exp(0.50 * log_l3 + 0.50 * log_r3), x[2:-2])
             x[3:-1] = torch.where(mask3, torch.exp(0.25 * log_l3 + 0.75 * log_r3), x[3:-1])
 
-        # Step B: In speech mode, apply 3-frame median filter on fully-voiced windows;
-        # in singing mode, preserve natural vibrato peaks and only suppress extreme >3 st single-frame spikes.
+        # Step B: Spike-only 3-frame median filter on fully-voiced windows; preserves rapid tone inflections
+        # and natural vibrato peaks while suppressing extreme single-frame octave/glitch spikes.
         left, mid, right = x[:-2], x[1:-1], x[2:]
         all_voiced = (left > 0) & (mid > 0) & (right > 0)
         med = torch.median(torch.stack([left, mid, right], dim=0), dim=0).values
-        if is_singing:
-            spike_r = 2.0 ** (3.0 / 12.0)
-            neigh_r = 2.0 ** (2.0 / 12.0)
-            l_safe = torch.clamp(left, min=1e-6)
-            m_safe = torch.clamp(mid, min=1e-6)
-            r_safe = torch.clamp(right, min=1e-6)
-            is_spike = (
-                all_voiced
-                & ((m_safe / l_safe > spike_r) | (l_safe / m_safe > spike_r))
-                & ((m_safe / r_safe > spike_r) | (r_safe / m_safe > spike_r))
-                & (r_safe / l_safe <= neigh_r)
-                & (l_safe / r_safe <= neigh_r)
-            )
-            apply_mask = is_spike
-        else:
-            apply_mask = all_voiced
-        x[1:-1] = torch.where(apply_mask, med, mid)
+        spike_r = 2.0 ** ((3.0 if is_singing else 2.5) / 12.0)
+        neigh_r = 2.0 ** (2.0 / 12.0)
+        l_safe = torch.clamp(left, min=1e-6)
+        m_safe = torch.clamp(mid, min=1e-6)
+        r_safe = torch.clamp(right, min=1e-6)
+        is_spike = (
+            all_voiced
+            & ((m_safe / l_safe > spike_r) | (l_safe / m_safe > spike_r))
+            & ((m_safe / r_safe > spike_r) | (r_safe / m_safe > spike_r))
+            & (r_safe / l_safe <= neigh_r)
+            & (l_safe / r_safe <= neigh_r)
+        )
+        x[1:-1] = torch.where(is_spike, med, mid)
         return x.to(dtype=f0.dtype)
 
     def extract_pitch(
@@ -356,6 +357,7 @@ class Pipeline:
             )
             raw_conf = (f0 > 0).float()
 
+        orig_voiced = f0 > 0
         pitch_mode = str(pitch_dist_cfg.get("pitch_mode", "speech")) if pitch_dist_cfg is not None else "speech"
 
         if (
@@ -412,14 +414,35 @@ class Pipeline:
             f0 = self._stabilize_f0(f0, pitch_mode=pitch_mode)
 
         raw_conf = raw_conf.reshape(-1).float()
+        orig_voiced_1d = orig_voiced.reshape(-1)
         if raw_conf.shape[0] != f0.shape[0]:
-            raw_conf = (f0 > 0).float()
+            if orig_voiced_1d.shape[0] == f0.shape[0]:
+                raw_conf = torch.where(
+                    orig_voiced_1d & (f0 > 0),
+                    torch.ones_like(f0, dtype=torch.float32),
+                    torch.where(
+                        f0 > 0,
+                        torch.full_like(f0, 0.2, dtype=torch.float32),
+                        torch.zeros_like(f0, dtype=torch.float32),
+                    ),
+                )
+            else:
+                raw_conf = (f0 > 0).float()
         else:
-            raw_conf = torch.where(
-                f0 > 0,
-                torch.clamp(raw_conf, min=0.35, max=1.0),
-                torch.zeros_like(raw_conf),
-            )
+            if orig_voiced_1d.shape[0] == f0.shape[0]:
+                bridged_conf = torch.clamp(raw_conf, min=0.0, max=0.20)
+                voiced_conf = torch.clamp(raw_conf, min=0.35, max=1.0)
+                raw_conf = torch.where(
+                    f0 > 0,
+                    torch.where(orig_voiced_1d, voiced_conf, bridged_conf),
+                    torch.zeros_like(raw_conf),
+                )
+            else:
+                raw_conf = torch.where(
+                    f0 > 0,
+                    torch.clamp(raw_conf, min=0.35, max=1.0),
+                    torch.zeros_like(raw_conf),
+                )
 
         auto_tune_effect = self._get_active_autotune()
         hop_frames = (
@@ -512,6 +535,9 @@ class Pipeline:
             if self._gpu_index_norms_match is not None:
                 self._gpu_index_norms_match = None
                 freed_gpu = True
+            if getattr(self, "_gpu_index_unit", None) is not None:
+                self._gpu_index_unit = None
+                freed_gpu = True
             self._gpu_index_fp16_disabled = False
             self.use_torch_gpu_index = False
             if getattr(self, "index", None) is None and getattr(self, "_index_path", None):
@@ -572,6 +598,8 @@ class Pipeline:
                 else:
                     self.index_reconstruct = bank_f32
                     self._gpu_index_norms_match = norms.unsqueeze(0).contiguous()
+                unit_f32 = bank_f32 / torch.sqrt(norms.clamp_min(1e-12)).unsqueeze(1)
+                self._gpu_index_unit = unit_f32.to(dtype=self.index_reconstruct.dtype).contiguous()
                 self.use_torch_gpu_index = True
                 if getattr(self, "_index_path", None) and getattr(self, "index", None) is not None:
                     self.index = None
@@ -583,6 +611,7 @@ class Pipeline:
                 self.use_torch_gpu_index = False
                 self._gpu_index_norms = None
                 self._gpu_index_norms_match = None
+                self._gpu_index_unit = None
         elif self.use_gpu_index and self.index_reconstruct.device != self.device:
             self.index_reconstruct = self.index_reconstruct.to(
                 device=self.device, dtype=torch.float32
@@ -591,6 +620,7 @@ class Pipeline:
     def reset_index_state(self) -> None:
         self._prev_index_delta_raw = None
         self._prev_index_gate = None
+        self._prev_index_guide = None
 
     @staticmethod
     def _ensure_ivf_nprobe(index, min_nprobe: int = 32) -> None:
@@ -615,21 +645,11 @@ class Pipeline:
                 logger.info(f"Adjusted FAISS IVF nprobe from {cur} to {target} (nlist={nlist}).")
 
     @staticmethod
-    def _smooth_index_temporal(
+    def _pad_index_seq_1frame(
         seq: torch.Tensor,
-        smooth: float,
-        prev_seq: Optional[torch.Tensor] = None,
-        hop_20ms: Optional[int] = None,
-        hop_10ms: Optional[int] = None,
+        prev_seq: Optional[torch.Tensor],
+        eff_hop_10ms: Optional[int],
     ) -> torch.Tensor:
-        s = max(0.0, min(1.0, float(smooth)))
-        if s <= 1e-6 or seq.shape[0] < 2:
-            return seq
-        eff_hop_10ms = (
-            int(hop_10ms)
-            if (hop_10ms is not None and int(hop_10ms) >= 1)
-            else (int(hop_20ms) * 2 if (hop_20ms is not None and int(hop_20ms) >= 1) else None)
-        )
         if (
             prev_seq is not None
             and eff_hop_10ms is not None
@@ -641,33 +661,62 @@ class Pipeline:
             prev_c = prev_seq.to(dtype=seq.dtype)
             h = eff_hop_10ms // 2
             if eff_hop_10ms % 2 == 0:
-                if h >= 2 and h <= prev_c.shape[0]:
-                    left_pad = prev_c[h - 2 : h]
-                elif h == 1 and prev_c.shape[0] >= 1:
-                    left_pad = prev_c[0:1].expand(2, -1)
+                if 1 <= h <= prev_c.shape[0]:
+                    left_pad = prev_c[h - 1 : h]
                 else:
-                    left_pad = seq[0:1].expand(2, -1)
+                    left_pad = seq[0:1]
             else:
-                if h >= 2 and h + 1 <= prev_c.shape[0]:
-                    left_pad = 0.5 * (prev_c[h - 2 : h] + prev_c[h - 1 : h + 1])
-                elif h == 1 and prev_c.shape[0] >= 2:
-                    left_pad = torch.cat([prev_c[0:1], 0.5 * (prev_c[0:1] + prev_c[1:2])], dim=0)
+                if h >= 1 and h + 1 <= prev_c.shape[0]:
+                    left_pad = 0.5 * (prev_c[h - 1 : h] + prev_c[h : h + 1])
                 elif prev_c.shape[0] >= 1:
-                    left_pad = prev_c[0:1].expand(2, -1)
+                    left_pad = prev_c[0:1]
                 else:
-                    left_pad = seq[0:1].expand(2, -1)
+                    left_pad = seq[0:1]
         else:
-            left_pad = seq[0:1].expand(2, -1)
-        right_pad = seq[-1:].expand(2, -1)
-        padded = torch.cat([left_pad, seq, right_pad], dim=0)
-        w2 = 0.0625 * s
-        w1 = 0.25 * s
-        w0 = 1.0 - 0.625 * s
-        return (
-            w2 * (padded[:-4] + padded[4:])
-            + w1 * (padded[1:-3] + padded[3:-1])
-            + w0 * padded[2:-2]
+            left_pad = seq[0:1]
+        right_pad = seq[-1:]
+        return torch.cat([left_pad, seq, right_pad], dim=0)
+
+    @staticmethod
+    def _smooth_index_temporal(
+        seq: torch.Tensor,
+        smooth: float,
+        prev_seq: Optional[torch.Tensor] = None,
+        hop_20ms: Optional[int] = None,
+        hop_10ms: Optional[int] = None,
+        guide_seq: Optional[torch.Tensor] = None,
+        prev_guide_seq: Optional[torch.Tensor] = None,
+        sim_low: float = 0.72,
+        sim_high: float = 0.92,
+    ) -> torch.Tensor:
+        s = max(0.0, min(1.0, float(smooth)))
+        if s <= 1e-6 or seq.shape[0] < 2:
+            return seq
+        eff_hop_10ms = (
+            int(hop_10ms)
+            if (hop_10ms is not None and int(hop_10ms) >= 1)
+            else (int(hop_20ms) * 2 if (hop_20ms is not None and int(hop_20ms) >= 1) else None)
         )
+        padded = Pipeline._pad_index_seq_1frame(seq, prev_seq, eff_hop_10ms)
+        left = padded[:-2]
+        center = padded[1:-1]
+        right = padded[2:]
+
+        if guide_seq is not None and guide_seq.ndim == 2 and guide_seq.shape[0] == seq.shape[0]:
+            guide_padded = Pipeline._pad_index_seq_1frame(guide_seq, prev_guide_seq, eff_hop_10ms)
+            g_norm = F.normalize(guide_padded.float(), p=2, dim=-1, eps=1e-6)
+            sim_l = (g_norm[1:-1] * g_norm[:-2]).sum(dim=-1, keepdim=True)
+            sim_r = (g_norm[1:-1] * g_norm[2:]).sum(dim=-1, keepdim=True)
+            denom = max(1e-6, float(sim_high) - float(sim_low))
+            e_l = torch.clamp((sim_l - float(sim_low)) / denom, 0.0, 1.0)
+            e_r = torch.clamp((sim_r - float(sim_low)) / denom, 0.0, 1.0)
+            w_l = (0.25 * s) * e_l.to(dtype=seq.dtype)
+            w_r = (0.25 * s) * e_r.to(dtype=seq.dtype)
+            w_c = 1.0 - w_l - w_r
+            return w_l * left + w_c * center + w_r * right
+
+        w = 0.25 * s
+        return w * (left + right) + (1.0 - 2.0 * w) * center
 
     @staticmethod
     def _compute_index_gate(
@@ -682,10 +731,23 @@ class Pipeline:
         raw_gate = torch.clamp((1.2 - rel_dist) / 0.6, 0.0, 1.0)
         return (1.0 - gate_s * (1.0 - raw_gate)).unsqueeze(-1)
 
+    @staticmethod
+    def _align_index_norm(
+        retrieved: torch.Tensor,
+        q_l2: torch.Tensor,
+        min_ratio: float = 0.85,
+        max_ratio: float = 1.15,
+    ) -> torch.Tensor:
+        r_f32 = retrieved.float()
+        r_l2 = torch.linalg.vector_norm(r_f32, dim=1, keepdim=True).clamp_min(1e-6)
+        target_l2 = torch.clamp(r_l2, min=q_l2 * float(min_ratio), max=q_l2 * float(max_ratio))
+        scale = torch.where(q_l2 > 1e-6, target_l2 / r_l2, torch.ones_like(r_l2))
+        return (r_f32 * scale).to(dtype=retrieved.dtype)
+
     def _search_index_with_gate(
         self,
         audio: torch.Tensor,
-        top_k: int = 8,
+        top_k: int = 5,
         gate_strength: float = 1.0,
         search_device: str = "auto",
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -708,56 +770,67 @@ class Pipeline:
             and self._gpu_index_norms is not None
         )
         if use_torch_gpu:
-            q_match = audio.to(dtype=self.index_reconstruct.dtype)
+            q_unit_f32 = F.normalize(q_f32, p=2, dim=1, eps=1e-6)
+            unit_q_norms = torch.ones_like(q_norms)
+            q_l2 = torch.sqrt(q_norms.clamp_min(1e-12))
+            log_q_l2 = torch.log(q_l2)
+            log_bank_l2 = 0.5 * torch.log(self._gpu_index_norms.clamp_min(1e-12))
+            norm_penalty_lambda = 0.20
+
+            q_unit_match = q_unit_f32.to(dtype=self.index_reconstruct.dtype)
+            unit_bank = getattr(self, "_gpu_index_unit", None)
+            if (
+                unit_bank is None
+                or unit_bank.shape != self.index_reconstruct.shape
+                or unit_bank.device != self.index_reconstruct.device
+            ):
+                inv_norm = torch.rsqrt(self._gpu_index_norms.clamp_min(1e-12)).unsqueeze(1)
+                unit_bank = (self.index_reconstruct.float() * inv_norm).to(dtype=self.index_reconstruct.dtype)
             ntotal = self.index_reconstruct.shape[0]
             k_eff = min(top_k, ntotal)
             norms_match = getattr(self, "_gpu_index_norms_match", None)
 
             if norms_match is not None:
-                is_fp16_coarse = self.index_reconstruct.dtype == torch.float16
-                k_cand = min(max(k_eff * 4, 16), ntotal) if is_fp16_coarse else k_eff
+                k_cand = min(max(k_eff * 4, 16), ntotal)
                 if ntotal <= 131072:
-                    partial = torch.addmm(
-                        norms_match, q_match, self.index_reconstruct.t(), beta=1.0, alpha=-2.0
-                    )
-                    _, ix = torch.topk(partial, k=k_cand, dim=1, largest=False)
+                    sims = torch.matmul(q_unit_match, unit_bank.t())
+                    _, ix = torch.topk(sims, k=k_cand, dim=1, largest=True)
                 else:
                     chunk_sz = 65536
                     cand_scores = []
                     cand_indices = []
                     for start in range(0, ntotal, chunk_sz):
                         end = min(start + chunk_sz, ntotal)
-                        partial = torch.addmm(
-                            norms_match[:, start:end],
-                            q_match,
-                            self.index_reconstruct[start:end].t(),
-                            beta=1.0,
-                            alpha=-2.0,
-                        )
-                        sc, idx = torch.topk(partial, k=min(k_cand, end - start), dim=1, largest=False)
+                        sims = torch.matmul(q_unit_match, unit_bank[start:end].t())
+                        sc, idx = torch.topk(sims, k=min(k_cand, end - start), dim=1, largest=True)
                         cand_scores.append(sc)
                         cand_indices.append(idx + start)
                     all_scores = torch.cat(cand_scores, dim=1)
                     all_indices = torch.cat(cand_indices, dim=1)
-                    _, pos = torch.topk(all_scores, k=k_cand, dim=1, largest=False)
+                    _, pos = torch.topk(all_scores, k=k_cand, dim=1, largest=True)
                     ix = torch.gather(all_indices, 1, pos)
 
+                cand_unit = unit_bank[ix].float()
+                cos_k = torch.sum(q_unit_f32.unsqueeze(1) * cand_unit, dim=2).clamp(-1.0, 1.0)
+                log_norm_diff = log_q_l2 - log_bank_l2[ix]
+                score = (2.0 * (1.0 - cos_k) + norm_penalty_lambda * (log_norm_diff ** 2)).clamp_min_(1e-8)
                 cand = self.index_reconstruct[ix].float()
-                dots_k = torch.sum(q_f32.unsqueeze(1) * cand, dim=2)
-                score = (q_norms + self._gpu_index_norms[ix] - 2.0 * dots_k).clamp_min_(1e-8)
                 if k_cand > k_eff:
                     score, sel = torch.topk(score, k=k_eff, dim=1, largest=False)
                     cand = torch.gather(cand, 1, sel.unsqueeze(-1).expand(-1, -1, cand.shape[2]))
-                gate = self._compute_index_gate(score, q_norms, gate_s, self.device)
+                gate = self._compute_index_gate(score, unit_q_norms, gate_s, self.device)
                 if k_eff == 1:
-                    return cand[:, 0].to(dtype=self.index_reconstruct.dtype), gate
+                    out = self._align_index_norm(cand[:, 0], q_l2)
+                    return out.to(dtype=self.index_reconstruct.dtype), gate
                 weight = torch.square(1.0 / (score + 1e-6))
                 weight.div_(weight.sum(dim=1, keepdim=True))
-                return torch.sum(cand * weight.unsqueeze(2), dim=1), gate
+                out = torch.sum(cand * weight.unsqueeze(2), dim=1)
+                return self._align_index_norm(out, q_l2), gate
 
             if ntotal <= 131072:
-                dots = torch.matmul(q_match, self.index_reconstruct.t()).float()
-                dist2 = (q_norms + self._gpu_index_norms.unsqueeze(0) - 2.0 * dots).clamp_min_(1e-8)
+                sims = torch.matmul(q_unit_match, unit_bank.t()).float().clamp(-1.0, 1.0)
+                log_norm_diff = log_q_l2 - log_bank_l2.unsqueeze(0)
+                dist2 = (2.0 * (1.0 - sims) + norm_penalty_lambda * (log_norm_diff ** 2)).clamp_min_(1e-8)
                 score, ix = torch.topk(dist2, k=k_eff, dim=1, largest=False)
             else:
                 chunk_sz = 65536
@@ -765,9 +838,10 @@ class Pipeline:
                 cand_indices = []
                 for start in range(0, ntotal, chunk_sz):
                     end = min(start + chunk_sz, ntotal)
-                    dots = torch.matmul(q_match, self.index_reconstruct[start:end].t()).float()
+                    sims = torch.matmul(q_unit_match, unit_bank[start:end].t()).float().clamp(-1.0, 1.0)
+                    log_norm_diff = log_q_l2 - log_bank_l2[start:end].unsqueeze(0)
                     dist2 = (
-                        q_norms + self._gpu_index_norms[start:end].unsqueeze(0) - 2.0 * dots
+                        2.0 * (1.0 - sims) + norm_penalty_lambda * (log_norm_diff ** 2)
                     ).clamp_min_(1e-8)
                     sc, idx = torch.topk(dist2, k=min(k_eff, end - start), dim=1, largest=False)
                     cand_scores.append(sc)
@@ -777,12 +851,14 @@ class Pipeline:
                 score, pos = torch.topk(all_scores, k=k_eff, dim=1, largest=False)
                 ix = torch.gather(all_indices, 1, pos)
 
-            gate = self._compute_index_gate(score, q_norms, gate_s, self.device)
+            gate = self._compute_index_gate(score, unit_q_norms, gate_s, self.device)
             if k_eff == 1:
-                return self.index_reconstruct[ix.squeeze(1)], gate
+                out = self._align_index_norm(self.index_reconstruct[ix.squeeze(1)], q_l2)
+                return out.to(dtype=self.index_reconstruct.dtype), gate
             weight = torch.square(1.0 / (score + 1e-6))
             weight /= weight.sum(dim=1, keepdim=True)
-            return torch.sum(self.index_reconstruct[ix].float() * weight.unsqueeze(2), dim=1), gate
+            out = torch.sum(self.index_reconstruct[ix].float() * weight.unsqueeze(2), dim=1)
+            return self._align_index_norm(out, q_l2), gate
 
         # CPU / Linux faiss-gpu fallback
         if getattr(self, "index", None) is None and getattr(self, "_index_path", None):
@@ -810,6 +886,29 @@ class Pipeline:
     def _search_index(self, audio: torch.Tensor, top_k: int = 1) -> torch.Tensor:
         retrieved, _ = self._search_index_with_gate(audio, top_k=top_k)
         return retrieved
+
+    @staticmethod
+    def _compute_fricative_index_scale(
+        audio_16k: torch.Tensor,
+        up_start: int,
+        audio_feats_len: int,
+    ) -> Optional[torch.Tensor]:
+        rem = audio_feats_len - up_start
+        if rem <= 0 or audio_16k.numel() < audio_feats_len * WINDOW_SIZE:
+            return None
+        seg = audio_16k[up_start * WINDOW_SIZE : audio_feats_len * WINDOW_SIZE].float().view(
+            rem, WINDOW_SIZE
+        )
+        e_tot = torch.mean(seg * seg, dim=1)
+        diff = seg[:, 1:] - seg[:, :-1]
+        e_diff = torch.mean(diff * diff, dim=1)
+        hf_ratio = torch.sqrt(e_diff / (e_tot + 1e-8))
+        consonant_keep = torch.where(
+            e_tot > 1e-7,
+            torch.clamp((hf_ratio - 0.85) / 0.55, 0.0, 1.0),
+            torch.zeros_like(hf_ratio),
+        )
+        return (1.0 - 0.85 * consonant_keep).view(1, rem, 1)
 
     def _upscale(self, feats: torch.Tensor) -> torch.Tensor:
         return torch.stack([feats, feats], dim=2).flatten(1, 2)
@@ -858,9 +957,9 @@ class Pipeline:
         voicing_conf_scratch: Optional[torch.Tensor] = None,
         tail_frames: int = 0,
         output_sr: Optional[int] = None,
-        index_top_k: int = 8,
+        index_top_k: int = 5,
         index_gate_strength: float = 1.0,
-        index_smooth: float = 0.6,
+        index_smooth: float = 0.35,
         index_search_device: str = "auto",
     ) -> torch.Tensor:
         with Timer2("Pipeline-Exec", False) as t:
@@ -985,26 +1084,26 @@ class Pipeline:
                         else None
                     )
                     hop_20ms = hop_10ms // 2 if (hop_10ms is not None and hop_10ms >= 2) else None
-                    index_gate_raw = index_gate.detach()
-                    index_gate = self._smooth_index_temporal(
-                        index_gate,
-                        index_smooth,
-                        prev_seq=getattr(self, "_prev_index_gate", None),
-                        hop_20ms=hop_20ms,
-                        hop_10ms=hop_10ms,
-                    )
-                    self._prev_index_gate = index_gate_raw
+                    self._prev_index_gate = index_gate.detach()
 
                     delta_raw = (index_audio.to(dtype=feats_in.dtype) - feats_orig_slice) * index_gate.to(dtype=feats_in.dtype)
                     delta_raw_unsmoothed = delta_raw.detach()
+                    guide_unsmoothed = feats_orig_slice.detach()
                     delta_raw = self._smooth_index_temporal(
                         delta_raw,
                         index_smooth,
                         prev_seq=getattr(self, "_prev_index_delta_raw", None),
                         hop_20ms=hop_20ms,
                         hop_10ms=hop_10ms,
+                        guide_seq=feats_orig_slice,
+                        prev_guide_seq=getattr(self, "_prev_index_guide", None),
                     )
                     self._prev_index_delta_raw = delta_raw_unsmoothed
+                    self._prev_index_guide = guide_unsmoothed
+
+                    up_start = skip_offset * 2
+                    rem = audio_feats_len - up_start
+                    fric_scale = self._compute_fricative_index_scale(audio, up_start, audio_feats_len)
 
                     if self.use_f0 and use_protect:
                         delta = delta_raw.unsqueeze(0)
@@ -1013,16 +1112,27 @@ class Pipeline:
                         pitchf_in = pitchf_in[:, -audio_feats_len:]
                         voicing_conf_in = voicing_conf_in[:, -audio_feats_len:]
 
-                        up_start = skip_offset * 2
-                        rem = audio_feats_len - up_start
                         if rem > 0:
                             delta_up = self._upscale(delta)[:, :rem, :]
                             conf_slice = voicing_conf_in[:, up_start:audio_feats_len].clamp(0.0, 1.0)
                             pitchff = (protect + (1.0 - protect) * conf_slice).to(dtype=feats_in.dtype).unsqueeze(-1)
+                            if fric_scale is not None:
+                                pitchff = pitchff * fric_scale.to(dtype=feats_in.dtype)
                             feats_in[:, up_start:audio_feats_len, :] = (
                                 feats_in[:, up_start:audio_feats_len, :]
                                 + delta_up * (index_rate * pitchff)
                             )
+                    elif fric_scale is not None and rem > 0:
+                        delta = delta_raw.unsqueeze(0)
+                        feats_in = self._upscale(feats_in)[:, :audio_feats_len, :]
+                        delta_up = self._upscale(delta)[:, :rem, :]
+                        feats_in[:, up_start:audio_feats_len, :] = (
+                            feats_in[:, up_start:audio_feats_len, :]
+                            + delta_up * (index_rate * fric_scale.to(dtype=feats_in.dtype))
+                        )
+                        if self.use_f0:
+                            pitch_in = pitch_in[:, -audio_feats_len:]
+                            pitchf_in = pitchf_in[:, -audio_feats_len:]
                     else:
                         feats_in[0, skip_offset:] = feats_orig_slice + delta_raw * index_rate
                         feats_in = self._upscale(feats_in)[:, :audio_feats_len, :]

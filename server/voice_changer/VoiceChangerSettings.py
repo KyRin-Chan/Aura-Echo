@@ -92,7 +92,7 @@ class VoiceChangerSettings:
     _crossFadeOverlapSize: float = 0.04
     _serverReadChunkSize: int = 180
     _extraConvertSize: float = 0.5
-    _lookaheadSize: float = 0.0
+    _lookaheadSize: float = 0.02
     _rmsMixRate: float = 0.40
     _gpu: int = -1
     _forceFp32: int = 0
@@ -388,11 +388,11 @@ class VoiceChangerSettings:
     _silentThreshold: int = -90
 
     _indexRatio: float = 0
-    _indexTopK: int = 8
+    _indexTopK: int = 5
     _indexGateStrength: float = 1.0
-    _indexSmooth: float = 0.6
+    _indexSmooth: float = 0.35
     _indexSearchDevice: str = "auto"
-    _protect: float = 0.33
+    _protect: float = 0.20
     _silenceFront: int = 1
 
     @property

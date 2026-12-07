@@ -1026,6 +1026,7 @@ def compute_residual_match_eq_curve(
 
 _VOICING_ALPHA_CONSTS: Dict[torch.device, Tuple[torch.Tensor, torch.Tensor]] = {}
 _RMS_ALPHA_CONSTS: Dict[torch.device, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_HF_DRY_RESAMPLERS: Dict[Tuple[int, str], ReflectKaiserResampler] = {}
 
 
 def _smooth_voicing_mix(target_mix: torch.Tensor, init_mix: torch.Tensor) -> torch.Tensor:
@@ -1057,21 +1058,20 @@ def _smooth_rms_gains(
     if consts is None:
         consts = (
             torch.tensor(0.55, dtype=torch.float32, device=dev),
-            torch.tensor(0.75, dtype=torch.float32, device=dev),
-            torch.tensor(0.30, dtype=torch.float32, device=dev),
+            torch.tensor(0.72, dtype=torch.float32, device=dev),
+            torch.tensor(0.28, dtype=torch.float32, device=dev),
         )
         _RMS_ALPHA_CONSTS[dev] = consts
-    a_tail, a_attack, a_norm = consts
+    a_tail, a_attack, a_release = consts
     n_subs = int(target_gains.shape[0])
     sf_low = silence_factor < 0.5
-    tg_high = target_gains > 0.5
     cur_g = init_gain.reshape(())
     knots = [cur_g]
     for i in range(n_subs):
         tg = target_gains[i]
         is_tail = (tg < cur_g) & sf_low[i]
-        is_attack = (cur_g < 0.25) & tg_high[i]
-        alpha = torch.where(is_tail, a_tail, torch.where(is_attack, a_attack, a_norm))
+        is_attack = tg > cur_g
+        alpha = torch.where(is_tail, a_tail, torch.where(is_attack, a_attack, a_release))
         cur_g = cur_g + alpha * (tg - cur_g)
         knots.append(cur_g)
     return torch.stack(knots)
@@ -1545,6 +1545,7 @@ def apply_speech_rms_envelope(
     prev_gain: Optional[torch.Tensor] = None,
     hop_samples: Optional[int] = None,
     suppress_silence_tail: bool = True,
+    voicing_conf: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """
     Sub-block speech-weighted RMS envelope matching with zero GPU->CPU sync.
@@ -1565,15 +1566,15 @@ def apply_speech_rms_envelope(
     if n_out < 16 or n_in < 16:
         return audio_model, prev_gain
 
-    def _speech_band_hp(x: torch.Tensor, sr_val: int) -> torch.Tensor:
-        # Matched linear-phase zero-overshoot high-pass via 2-pass ~4 ms boxcar subtraction:
-        # |H_hp(f)| = 1 - sinc^2(f * 0.004) -> -24 dB @35 Hz, 0.0 dB @250 Hz regardless of sample rate.
+    def _zero_phase_hp(x: torch.Tensor, sr_val: int, box_sec: float) -> torch.Tensor:
+        # Matched linear-phase zero-overshoot high-pass via 2-pass boxcar subtraction:
+        # |H_hp(f)| = 1 - sinc^2(f * box_sec).
         n = int(x.shape[0])
-        k = max(3, int(round(0.004 * max(8000, sr_val))) | 1)
+        k = max(3, int(round(box_sec * max(8000, sr_val))) | 1)
         max_odd = n if (n % 2 == 1) else (n - 1)
         k = min(k, max_odd)
-        if k < 5:
-            return x[1:] - x[:-1]
+        if k < 3 or n <= 1:
+            return torch.zeros_like(x)
         p = (k - 1) // 2
         if p >= n:
             return x
@@ -1582,10 +1583,12 @@ def apply_speech_rms_envelope(
         lp2 = F.avg_pool1d(F.pad(lp1, (p, p), mode="reflect"), kernel_size=k, stride=1)
         return (t - lp2).view(-1)
 
-    # Matched speech-band high-pass emphasis (~140 Hz) on input (16 kHz) and output (model_sr)
-    in_hp = _speech_band_hp(in_f, 16000)
+    # Matched speech-band high-pass emphasis (~140 Hz) on input (16 kHz) and output (model_sr),
+    # plus ~3.8 kHz+ high-pass for voiceless Chinese sibilant/fricative dry micro-mix.
+    in_hp = _zero_phase_hp(in_f, 16000, 0.004)
+    in_hf = _zero_phase_hp(in_f, 16000, 0.00020)
     eff_model_sr = int(model_sr or 40000)
-    out_hp = _speech_band_hp(out_f, eff_model_sr)
+    out_hp = _zero_phase_hp(out_f, eff_model_sr, 0.004)
     if eff_model_sr > 20000:
         k_lp = max(3, int(round(eff_model_sr / 16000.0)) | 1)
         if out_hp.shape[0] > k_lp:
@@ -1596,17 +1599,23 @@ def apply_speech_rms_envelope(
                 stride=1,
             ).view(-1)
 
-    # Target ~20 ms sub-frames based on output duration
+    # Target ~10 ms sub-frames based on output duration for sharp syllable onset tracking
     dur_sec = max(1e-3, n_out / float(max(1, int(model_sr))))
-    n_subs = max(1, min(32, int(round(dur_sec / 0.020))))
+    n_subs = max(1, min(64, int(round(dur_sec / 0.010))))
     in_sub_len = max(1, in_hp.shape[0] // n_subs)
     out_sub_len = max(1, out_hp.shape[0] // n_subs)
 
     in_use = in_hp[: n_subs * in_sub_len].view(n_subs, in_sub_len)
+    in_hf_use = in_hf[: n_subs * in_sub_len].view(n_subs, in_sub_len)
     out_use = out_hp[: n_subs * out_sub_len].view(n_subs, out_sub_len)
 
     in_rms = torch.sqrt(torch.mean(in_use * in_use, dim=1) + 1e-10)
+    in_hf_rms = torch.sqrt(torch.mean(in_hf_use * in_hf_use, dim=1) + 1e-10)
     out_rms = torch.sqrt(torch.mean(out_use * out_use, dim=1) + 1e-10)
+
+    in_hf_ratio = in_hf_rms / (in_rms + 1e-6)
+    fricative_gate = ((in_hf_ratio - 0.35) / 0.30).clamp(0.0, 1.0)
+    active_hf_gate = ((in_hf_rms - 0.002) / 0.005).clamp(0.0, 1.0)
 
     if mix > 1e-4:
         ratio = (in_rms / out_rms).clamp(0.25, 2.5)
@@ -1618,8 +1627,10 @@ def apply_speech_rms_envelope(
     else:
         base_gain = torch.ones_like(in_rms)
 
-    # Smooth silence-tail cap: suppress model hallucinations when speech-band input drops into silence
-    silence_factor = ((in_rms - 0.0005) / (0.004 - 0.0005)).clamp(0.0, 1.0)
+    # Smooth silence-tail cap: suppress model hallucinations when speech-band input drops into silence,
+    # while relaxing suppression on quiet aspirated/sibilant initials rich in >3.5 kHz energy.
+    eff_in_rms = in_rms + 0.5 * in_hf_rms * fricative_gate
+    silence_factor = ((eff_in_rms - 0.0005) / (0.004 - 0.0005)).clamp(0.0, 1.0)
     silence_ceil = silence_factor * silence_factor
     raw_ratio = (in_rms / out_rms).clamp(0.0, 1.0)
     quiet_cap = silence_ceil + (1.0 - silence_ceil) * raw_ratio
@@ -1637,7 +1648,42 @@ def apply_speech_rms_envelope(
     knot_1d = _smooth_rms_gains(target_gains.float(), silence_factor.float(), cur_g)
     knot_t = knot_1d.view(1, 1, n_subs + 1)
     gain_curve = F.interpolate(knot_t, size=n_out, mode="linear", align_corners=True).view(-1)
-    scaled = (out_f * gain_curve).to(dtype=orig_dtype)
+    scaled_f32 = out_f * gain_curve
+
+    # Voiceless high-pass dry consonant micro-mix (~3.8 kHz+, up to 20% only on unvoiced fricatives)
+    if voicing_conf is not None and voicing_conf.numel() > 0:
+        vc = voicing_conf.reshape(-1).to(device=out_f.device, dtype=torch.float32)
+        if vc.numel() > 1 and n_subs > 1:
+            vc_sub = F.interpolate(
+                vc.view(1, 1, -1), size=n_subs, mode="linear", align_corners=True
+            ).view(-1)
+        else:
+            vc_sub = vc.mean().expand(n_subs)
+        unvoiced_gate = ((0.25 - vc_sub) / 0.15).clamp(0.0, 1.0)
+    else:
+        unvoiced_gate = torch.ones_like(fricative_gate)
+
+    dry_mix = 0.20 * fricative_gate * active_hf_gate * unvoiced_gate
+    res_key = (eff_model_sr, str(out_f.device))
+    hf_resampler = _HF_DRY_RESAMPLERS.get(res_key)
+    if hf_resampler is None:
+        if len(_HF_DRY_RESAMPLERS) >= 8:
+            _HF_DRY_RESAMPLERS.clear()
+        hf_resampler = ReflectKaiserResampler(orig_freq=16000, new_freq=eff_model_sr).to(out_f.device)
+        _HF_DRY_RESAMPLERS[res_key] = hf_resampler
+    in_hf_out = hf_resampler(in_hf)
+    if in_hf_out.shape[0] > n_out:
+        in_hf_out = in_hf_out[:n_out]
+    elif in_hf_out.shape[0] < n_out:
+        in_hf_out = F.pad(in_hf_out, (0, n_out - in_hf_out.shape[0]))
+    if n_subs > 1:
+        dry_mix_curve = F.interpolate(
+            dry_mix.view(1, 1, n_subs), size=n_out, mode="linear", align_corners=True
+        ).view(-1)
+    else:
+        dry_mix_curve = dry_mix.expand(n_out)
+    scaled = (scaled_f32 + dry_mix_curve * in_hf_out).to(dtype=orig_dtype)
+
     if hop_samples is not None and 0 < int(hop_samples) < n_out:
         next_prev_gain = gain_curve[min(int(hop_samples), n_out - 1)].detach()
     else:
@@ -1805,7 +1851,7 @@ class AdaptiveNoiseGate:
     def __init__(
         self,
         bandpass_low_hz: float = 100.0,
-        bandpass_high_hz: float = 3800.0,
+        bandpass_high_hz: float = 7500.0,
         hysteresis_db: float = 3.0,
         min_hangover_sec: float = 0.10,
         max_hangover_sec: float = 0.35,

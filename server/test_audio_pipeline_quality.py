@@ -1494,6 +1494,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
             return_length,
             protect,
             formant_shift=0.0,
+            **_kwargs,
         ):
             recorded_calls.append(
                 {
@@ -1535,29 +1536,42 @@ class TestAudioPipelineQuality(unittest.TestCase):
         self.assertEqual(mock_pipeline.last_f0_smoothed, 123.45)
 
     def test_pipeline_stabilize_f0_gap_bridging_and_median(self):
-        # 1-frame interior gap -> geometric mean
+        # 1-frame interior gap -> geometric mean (default speech mode max_gap_frames=1)
         f0_1 = torch.tensor([200.0, 200.0, 0.0, 220.0, 220.0], dtype=torch.float32)
         out_1 = Pipeline._stabilize_f0(f0_1)
         self.assertAlmostEqual(float(out_1[2].item()), math.sqrt(200.0 * 220.0), places=3)
 
-        # 2-frame interior gap -> log-linear interpolation
+        # 2-frame and 3-frame interior gaps -> preserved as unvoiced in default speech mode
         f0_2 = torch.tensor([200.0, 200.0, 0.0, 0.0, 240.0, 240.0], dtype=torch.float32)
-        out_2 = Pipeline._stabilize_f0(f0_2)
+        out_2_speech = Pipeline._stabilize_f0(f0_2)
+        self.assertTrue(torch.all(out_2_speech[2:4] == 0.0))
+
+        # Singing mode bridges up to 2-frame gaps automatically (within 3.0 st threshold)
+        f0_2_sing = torch.tensor([200.0, 200.0, 0.0, 0.0, 230.0, 230.0], dtype=torch.float32)
+        out_2_sing = Pipeline._stabilize_f0(f0_2_sing, pitch_mode="singing")
+        exp2_sing_a = math.exp((2.0 / 3.0) * math.log(200.0) + (1.0 / 3.0) * math.log(230.0))
+        exp2_sing_b = math.exp((1.0 / 3.0) * math.log(200.0) + (2.0 / 3.0) * math.log(230.0))
+        self.assertAlmostEqual(float(out_2_sing[2].item()), exp2_sing_a, places=3)
+        self.assertAlmostEqual(float(out_2_sing[3].item()), exp2_sing_b, places=3)
+
+        # Explicit max_gap_frames=3 still bridges 2-frame and 3-frame gaps
         exp2_a = math.exp((2.0 / 3.0) * math.log(200.0) + (1.0 / 3.0) * math.log(240.0))
         exp2_b = math.exp((1.0 / 3.0) * math.log(200.0) + (2.0 / 3.0) * math.log(240.0))
+        out_2 = Pipeline._stabilize_f0(f0_2, max_gap_frames=3)
         self.assertAlmostEqual(float(out_2[2].item()), exp2_a, places=3)
         self.assertAlmostEqual(float(out_2[3].item()), exp2_b, places=3)
 
-        # 3-frame interior gap -> log-linear interpolation
         f0_3 = torch.tensor([200.0, 200.0, 0.0, 0.0, 0.0, 240.0, 240.0], dtype=torch.float32)
-        out_3 = Pipeline._stabilize_f0(f0_3)
+        out_3_speech = Pipeline._stabilize_f0(f0_3)
+        self.assertTrue(torch.all(out_3_speech[2:5] == 0.0))
+        out_3 = Pipeline._stabilize_f0(f0_3, max_gap_frames=3)
         for idx, w in [(2, 0.25), (3, 0.50), (4, 0.75)]:
             expected = math.exp((1.0 - w) * math.log(200.0) + w * math.log(240.0))
             self.assertAlmostEqual(float(out_3[idx].item()), expected, places=3)
 
-        # 4-frame interior gap -> remains unvoiced (0.0)
+        # 4-frame interior gap -> remains unvoiced (0.0) even with max_gap_frames=3
         f0_4 = torch.tensor([200.0, 200.0, 0.0, 0.0, 0.0, 0.0, 220.0, 220.0], dtype=torch.float32)
-        out_4 = Pipeline._stabilize_f0(f0_4)
+        out_4 = Pipeline._stabilize_f0(f0_4, max_gap_frames=3)
         self.assertTrue(torch.all(out_4[2:6] == 0.0))
 
         # Gap with > 4 semitones pitch jump (e.g. 200 -> 0 -> 400 Hz) -> not bridged
@@ -3763,10 +3777,12 @@ class TestAudioPipelineQuality(unittest.TestCase):
         self.assertTrue(torch.allclose(out_cpu, pipe.index_reconstruct[0]))
 
     def test_index_search_device_cpu_releases_vram_and_restores_fp32_gpu(self):
-        # 1. Default settings reflect tightened gate & smoothing
+        # 1. Default settings reflect edge-preserving smoothing & right-context lookahead
         settings = VoiceChangerSettings()
         self.assertAlmostEqual(settings.indexGateStrength, 1.0, places=4)
-        self.assertAlmostEqual(settings.indexSmooth, 0.6, places=4)
+        self.assertAlmostEqual(settings.indexSmooth, 0.35, places=4)
+        self.assertEqual(settings.indexTopK, 5)
+        self.assertAlmostEqual(settings.lookaheadSize, 0.02, places=4)
 
         # 2. Switching to CPU offloads GPU tensors, clears cached norms, and empties CUDA cache
         cpu_bank = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=torch.float32)
@@ -3992,22 +4008,27 @@ class TestAudioPipelineQuality(unittest.TestCase):
             self.assertTrue(torch.allclose(gate_ref, gate_fused, atol=1e-5))
 
     def test_index_hann_smoothing_and_gate_smoothing(self):
-        # 5-tap Hann filter attenuates alternating (+1/-1) frame jitter by (1 - s)
+        # Unguided 3-tap Hann filter attenuates alternating (+1/-1) frame jitter by (1 - s)
         t_len = 16
         alt = torch.tensor([1.0 if i % 2 == 0 else -1.0 for i in range(t_len)], dtype=torch.float32).unsqueeze(1)
         for smooth_val, expected_amp in ((0.0, 1.0), (0.6, 0.4), (1.0, 0.0)):
             smoothed = Pipeline._smooth_index_temporal(alt, smooth_val)
-            interior = smoothed[2:-2, 0].abs()
+            interior = smoothed[1:-1, 0].abs()
             self.assertTrue(
                 torch.allclose(interior, torch.full_like(interior, expected_amp), atol=1e-5),
                 f"Expected amplitude {expected_amp} for smooth={smooth_val}, got {interior}",
             )
 
-        # Verify Pipeline.exec smooths index_gate before multiplying delta_raw
+        # Verify Pipeline.exec uses single-pass edge-preserving smoothing (no double gate+delta blur)
         captured = {}
 
         class DummyEmbedder:
+            def __init__(self):
+                self.custom_feats = None
+
             def extract_features(self, feats, embOutputLayer=9, useFinalProj=True):
+                if self.custom_feats is not None:
+                    return self.custom_feats.to(dtype=feats.dtype, device=feats.device)
                 return torch.zeros((1, feats.shape[1] // 320, 16), dtype=feats.dtype, device=feats.device)
 
         class CaptureInferencer:
@@ -4018,8 +4039,9 @@ class TestAudioPipelineQuality(unittest.TestCase):
                 return torch.zeros(return_length * 400, dtype=torch.float32, device=feats.device)
 
         mock_index = MagicMock()
+        dummy_embedder = DummyEmbedder()
         pipe = Pipeline(
-            embedder=DummyEmbedder(),
+            embedder=dummy_embedder,
             inferencer=CaptureInferencer(),
             pitchExtractor=MagicMock(),
             index=mock_index,
@@ -4029,21 +4051,25 @@ class TestAudioPipelineQuality(unittest.TestCase):
             embChannels=16,
         )
         try:
-            def _osc_gate(q, **_kw):
+            # Build 20-frame 20ms features: frames 0..9 along dim 0 (consonant), frames 10..19 along dim 1 (vowel)
+            feats_seq = torch.zeros((1, 20, 16), dtype=torch.float32)
+            feats_seq[0, :10, 0] = 1.0
+            feats_seq[0, 10:, 1] = 1.0
+            dummy_embedder.custom_feats = feats_seq
+
+            def _step_and_jitter(q, **_kw):
                 n = q.shape[0]
-                gate = torch.tensor(
-                    [[1.0] if i % 2 == 0 else [0.0] for i in range(n)],
-                    dtype=torch.float32,
-                    device=q.device,
-                )
-                idx_audio = torch.tensor(
-                    [[2.0] if i % 2 == 0 else [0.0] for i in range(n)],
-                    dtype=torch.float32,
-                    device=q.device,
-                ).expand_as(q)
+                gate = torch.ones((n, 1), dtype=torch.float32, device=q.device)
+                idx_audio = q.clone()
+                # Orthogonal step across boundary (first 10 frames vs last 10 frames) + alternating jitter in steady tail
+                for i in range(n):
+                    if i < 10:
+                        idx_audio[i, 2] = 0.0
+                    else:
+                        idx_audio[i, 2] = 2.0 if (i % 2 == 0) else 0.0
                 return idx_audio, gate
 
-            with patch.object(pipe, "_search_index_with_gate", side_effect=_osc_gate):
+            with patch.object(pipe, "_search_index_with_gate", side_effect=_step_and_jitter):
                 pipe.exec(
                     sid=0,
                     audio=torch.zeros(40 * 160, dtype=torch.float32),
@@ -4060,34 +4086,50 @@ class TestAudioPipelineQuality(unittest.TestCase):
                     protect=0.5,
                     index_smooth=1.0,
                 )
-            # Gate [1,0,...] smoothed first -> 0.5; multiplied by [2,0,...] -> [1,0,...];
-            # delta smoothed -> 0.5 in interior (without gate smoothing, product [2,0,...] would yield 1.0)
-            interior_feats = captured["feats"][0, 8:-8, 0]
-            self.assertTrue(torch.allclose(interior_feats, torch.full_like(interior_feats, 0.5), atol=1e-4))
+            # Phoneme boundary at 20ms frame 9->10 (upscaled 10ms frames 18..19 vs 20..21):
+            # cosine sim = 0 < 0.72 -> zero bleed into frame 9 (dim 2 stays 0.0), while steady frames 12..17 smooth jitter to 1.0
+            out_dim2 = captured["feats"][0, :, 2]
+            self.assertTrue(torch.allclose(out_dim2[:20], torch.zeros(20), atol=1e-4))
+            self.assertTrue(torch.allclose(out_dim2[24:-4], torch.ones(len(out_dim2[24:-4])), atol=1e-4))
         finally:
             pipe._executor.shutdown(wait=True)
 
     def test_index_cross_chunk_left_padding_and_reset(self):
         torch.manual_seed(7)
         full_seq = torch.randn(20, 8, dtype=torch.float32)
+        full_guide = torch.randn(20, 16, dtype=torch.float32)
         full_smoothed = Pipeline._smooth_index_temporal(full_seq, smooth=0.6)
+        full_guided = Pipeline._smooth_index_temporal(full_seq, smooth=0.6, guide_seq=full_guide)
 
         hop = 4
         chunk1 = full_seq[:12]
         chunk2 = full_seq[hop:]
+        guide1 = full_guide[:12]
+        guide2 = full_guide[hop:]
         _ = Pipeline._smooth_index_temporal(chunk1, smooth=0.6)
         chunk2_smoothed = Pipeline._smooth_index_temporal(chunk2, smooth=0.6, prev_seq=chunk1, hop_20ms=hop)
+        chunk2_guided = Pipeline._smooth_index_temporal(
+            chunk2,
+            smooth=0.6,
+            prev_seq=chunk1,
+            hop_20ms=hop,
+            guide_seq=guide2,
+            prev_guide_seq=guide1,
+        )
 
-        # Boundary frames (first two frames of chunk2) must match the single-pass continuous result
-        self.assertTrue(torch.allclose(chunk2_smoothed[:2], full_smoothed[hop : hop + 2], atol=1e-5))
+        # Boundary frame (first frame of chunk2) must match the single-pass continuous result for 3-tap filter
+        self.assertTrue(torch.allclose(chunk2_smoothed[:1], full_smoothed[hop : hop + 1], atol=1e-5))
+        self.assertTrue(torch.allclose(chunk2_guided[:1], full_guided[hop : hop + 1], atol=1e-5))
 
         # reset_index_state clears cached tensors
         pipe = Pipeline.__new__(Pipeline)
         pipe._prev_index_delta_raw = full_seq
         pipe._prev_index_gate = full_seq[:, :1]
+        pipe._prev_index_guide = full_guide
         pipe.reset_index_state()
         self.assertIsNone(pipe._prev_index_delta_raw)
         self.assertIsNone(pipe._prev_index_gate)
+        self.assertIsNone(pipe._prev_index_guide)
 
     def test_faiss_ivf_nprobe_minimum_enforced(self):
         import faiss
@@ -5515,14 +5557,15 @@ class TestAudioPipelineQuality(unittest.TestCase):
         prev_seq = torch.tensor([[0.0], [2.0], [4.0], [6.0], [8.0]], dtype=torch.float32)
         seq = torch.tensor([[5.0], [7.0], [9.0], [11.0]], dtype=torch.float32)
 
-        # hop_10ms = 5 -> h = 2 -> left_pad = 0.5 * (prev[0:2] + prev[1:3]) = [[1.0], [3.0]]
-        # Frame 0 smoothed with s=1.0: 0.0625*(1.0+9.0) + 0.25*(3.0+7.0) + 0.375*5.0 = 0.625 + 2.5 + 1.875 = 5.0
+        # hop_10ms = 5 -> h = 2 -> left_pad = 0.5 * (prev[1:2] + prev[2:3]) = [[3.0]]
+        # Frame 0 smoothed with 3-tap s=1.0: 0.25*(3.0 + 7.0) + 0.5*5.0 = 5.0
         sm5 = Pipeline._smooth_index_temporal(seq, smooth=1.0, prev_seq=prev_seq, hop_10ms=5)
         self.assertAlmostEqual(float(sm5[0, 0].item()), 5.0, places=5)
 
-        # hop_10ms = 3 -> h = 1 -> left_pad = [prev[0], 0.5*(prev[0]+prev[1])] = [[0.0], [1.0]]
+        # hop_10ms = 3 -> h = 1 -> left_pad = 0.5 * (prev[0:1] + prev[1:2]) = [[1.0]]
+        # Frame 0 smoothed with 3-tap s=1.0: 0.25*(1.0 + 7.0) + 0.5*5.0 = 4.5
         sm3 = Pipeline._smooth_index_temporal(seq, smooth=1.0, prev_seq=prev_seq, hop_10ms=3)
-        expected_0 = 0.0625 * (0.0 + 9.0) + 0.25 * (1.0 + 7.0) + 0.375 * 5.0
+        expected_0 = 0.25 * (1.0 + 7.0) + 0.5 * 5.0
         self.assertAlmostEqual(float(sm3[0, 0].item()), expected_0, places=5)
 
     def test_rmvpe_fcpe_primary_backup_prefix_skip_exact(self):
@@ -5866,6 +5909,327 @@ class TestAudioPipelineQuality(unittest.TestCase):
         self.assertTrue(payload["success"], payload)
         self.assertAlmostEqual(payload["calibrated_formant_shift"], 1.0, places=3)
         self.assertEqual(fake_model.calls[-1][1], 1.0)
+
+    def test_edge_preserving_temporal_smoothing_blocks_consonant_vowel_bleed(self):
+        # Sharp orthogonal jump between frames 0..3 (consonant) and 4..7 (vowel)
+        guide = torch.zeros((8, 4), dtype=torch.float32)
+        guide[:4, 0] = 1.0
+        guide[4:, 1] = 1.0
+        seq = torch.tensor(
+            [[0.0], [0.0], [0.0], [0.0], [10.0], [12.0], [10.0], [12.0]],
+            dtype=torch.float32,
+        )
+        out = Pipeline._smooth_index_temporal(seq, smooth=1.0, guide_seq=guide)
+        # Boundary frames 3 and 4 have orthogonal guides -> zero cross-boundary bleed
+        self.assertAlmostEqual(float(out[3, 0].item()), 0.0, places=5)
+        self.assertAlmostEqual(float(out[4, 0].item()), 10.5, places=5)  # 0.75*10 + 0.25*12 (only right neighbor)
+        # Interior steady vowel frames 5, 6 have identical guides -> full 3-tap smoothing to 11.0
+        self.assertAlmostEqual(float(out[5, 0].item()), 11.0, places=5)
+        self.assertAlmostEqual(float(out[6, 0].item()), 11.0, places=5)
+
+    def test_extract_pitch_bridged_frame_keeps_low_voicing_conf(self):
+        class FakePitchExtractor:
+            type = "hpa_rmvpe"
+
+            def extract_with_confidence(self, audio, sr, window):
+                f0 = torch.tensor([220.0, 220.0, 0.0, 220.0, 220.0], dtype=torch.float32)
+                conf = torch.tensor([0.90, 0.85, 0.05, 0.85, 0.90], dtype=torch.float32)
+                return f0, conf
+
+        pipe = Pipeline.__new__(Pipeline)
+        pipe.pitchExtractor = FakePitchExtractor()
+        pipe._online_src_log2_ema = None
+        pipe._online_src_voiced_frames = 0
+        pipe._online_src_cfg_key = None
+        pipe.audio_effects_manager = None
+        pipe.last_f0_smoothed = None
+
+        _, pitchf, voicing_conf = pipe.extract_pitch(
+            audio=torch.zeros(800, dtype=torch.float32),
+            pitch=None,
+            pitchf=None,
+            f0_up_key=0.0,
+        )
+        self.assertGreater(float(pitchf[0, 2].item()), 0.0)
+        self.assertLessEqual(float(voicing_conf[0, 2].item()), 0.20)
+        self.assertGreaterEqual(float(voicing_conf[0, 1].item()), 0.35)
+        self.assertGreaterEqual(float(voicing_conf[0, 3].item()), 0.35)
+
+    def test_onnx_loader_fp16_protects_norm_and_softmax_and_invalidates_old_cache(self):
+        import os
+        import tempfile
+        import onnx
+        from onnx import TensorProto, helper
+        from voice_changer.common.OnnxLoader import convert_fp16, load_cached_fp16_model
+
+        x_info = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4, 8])
+        y_info = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4, 8])
+        scale = helper.make_tensor("scale", TensorProto.FLOAT, [8], [1.0] * 8)
+        bias = helper.make_tensor("bias", TensorProto.FLOAT, [8], [0.0] * 8)
+        w = helper.make_tensor("w", TensorProto.FLOAT, [8, 8], [0.1] * 64)
+
+        n_mm = helper.make_node("MatMul", ["x", "w"], ["h1"])
+        n_ln = helper.make_node("LayerNormalization", ["h1", "scale", "bias"], ["h2"], axis=-1)
+        n_sm = helper.make_node("Softmax", ["h2"], ["y"], axis=-1)
+        graph = helper.make_graph([n_mm, n_ln, n_sm], "norm_sm_test", [x_info], [y_info], initializer=[scale, bias, w])
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+
+        model_fp16 = convert_fp16(model)
+        self.assertEqual(model_fp16.graph.input[0].type.tensor_type.elem_type, TensorProto.FLOAT16)
+        self.assertEqual(model_fp16.graph.output[0].type.tensor_type.elem_type, TensorProto.FLOAT16)
+        cast_targets = [
+            node.attribute[0].i
+            for node in model_fp16.graph.node
+            if node.op_type == "Cast" and node.attribute
+        ]
+        self.assertIn(TensorProto.FLOAT, cast_targets)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_path = os.path.join(tmpdir, "dummy.onnx")
+            fp16_path = os.path.join(tmpdir, "dummy.fp16.onnx")
+            hash_path = f"{src_path}.xxh128.txt"
+            onnx.save(model, src_path)
+            with open(fp16_path, "wb") as f:
+                f.write(b"stale")
+            with open(hash_path, "w", encoding="utf-8") as f:
+                f.write("legacy_hash_without_fp16_v2_prefix")
+
+            reloaded = load_cached_fp16_model(src_path)
+            self.assertEqual(reloaded.graph.input[0].type.tensor_type.elem_type, TensorProto.FLOAT16)
+            with open(hash_path, "r", encoding="utf-8") as f:
+                new_hash = f.read()
+            self.assertTrue(new_hash.startswith("fp16_v2:"))
+
+    def test_sola_low_coherence_uses_short_crossfade_without_40ms_smear(self):
+        from types import SimpleNamespace
+        sr = 48000
+        settings = VoiceChangerSettings()
+        settings.inputSampleRate = sr
+        settings.outputSampleRate = sr
+        settings.crossFadeOverlapSize = 0.04
+        settings.serverReadChunkSize = 24  # 3072 samples = 64 ms > 40 ms crossfade
+        settings.agcEnabled = False
+
+        vc = VoiceChangerV2(settings)
+        vc.device_manager = SimpleNamespace(device=torch.device("cpu"))
+        vc.crossfade_frame = int(0.04 * sr)
+        vc.sola_search_frame = int(round(0.016 * sr))
+        vc._generate_strength()
+        self.assertEqual(vc.short_crossfade_frame, int(round(0.010 * sr)))
+
+        cf = vc.crossfade_frame
+        sf = vc.short_crossfade_frame
+        block = vc.block_frame
+
+        # Previous SOLA tail is a clean 300 Hz vowel; next chunk is uncorrelated transient noise
+        t_cf = torch.arange(cf, dtype=torch.float32) / float(sr)
+        vc.sola_buffer = 0.20 * torch.sin(2.0 * math.pi * 300.0 * t_cf)
+        vc._was_voiced = True
+
+        torch.manual_seed(123)
+        raw_out = 0.15 * torch.randn(block + cf + vc.sola_search_frame, dtype=torch.float32)
+
+        class DummyVCModel:
+            voiceChangerType = "RVC"
+
+            def inference(self, audio_in):
+                return raw_out.clone(), 0.2
+
+        vc.vcmodel = DummyVCModel()
+        mixed_np, _ = vc.process_audio(np.zeros(block, dtype=np.float32))
+
+        # After short_crossfade_frame (10 ms), samples up to 40 ms must match raw_out[offset + sf : offset + cf]
+        # with zero 40 ms vowel smear from sola_buffer.
+        tail_seg = torch.from_numpy(mixed_np[sf:cf])
+        matches_some_offset = any(
+            torch.allclose(tail_seg, raw_out[off + sf : off + cf], atol=1e-5)
+            for off in range(vc.sola_search_frame + 1)
+        )
+        self.assertTrue(matches_some_offset, "Low-coherence SOLA smeared beyond short_crossfade_frame")
+
+    def test_rms_envelope_fast_attack_preserves_mid_speech_plosive_onset(self):
+        from voice_changer.common.AudioDSP import _smooth_rms_gains
+
+        # Mid-speech onset from 0.35 (above old 0.25 gate) jumping to 1.0 should use fast attack (0.72)
+        tg_up = torch.tensor([1.0, 1.0], dtype=torch.float32)
+        sf_speech = torch.tensor([1.0, 1.0], dtype=torch.float32)
+        knots_up = _smooth_rms_gains(tg_up, sf_speech, torch.tensor(0.35, dtype=torch.float32))
+        self.assertGreaterEqual(float(knots_up[1].item()), 0.80)
+
+        # Falling non-silent gain should release smoothly (~0.28)
+        tg_dn = torch.tensor([0.2, 0.2], dtype=torch.float32)
+        knots_dn = _smooth_rms_gains(tg_dn, sf_speech, torch.tensor(1.0, dtype=torch.float32))
+        self.assertAlmostEqual(float(knots_dn[1].item()), 1.0 + 0.28 * (0.2 - 1.0), places=5)
+
+    def test_stabilize_f0_speech_preserves_sharp_tone_inflection_while_removing_spike(self):
+        # Rapid 1.5 st tone inflection in speech mode must NOT be flattened by unconditional median
+        f0_turn = torch.tensor([220.0, 220.0, 200.0, 220.0, 220.0], dtype=torch.float32)
+        out_turn = Pipeline._stabilize_f0(f0_turn, pitch_mode="speech")
+        self.assertTrue(torch.allclose(out_turn, f0_turn, atol=1e-5))
+
+        # Single-frame octave spike (+12 st > 2.5 st) is still stripped
+        f0_spike = torch.tensor([220.0, 220.0, 440.0, 220.0, 220.0], dtype=torch.float32)
+        out_spike = Pipeline._stabilize_f0(f0_spike, pitch_mode="speech")
+        self.assertTrue(torch.allclose(out_spike, torch.full((5,), 220.0), atol=1e-5))
+
+    def test_synthesizer_infer_dec_lead_left_context_and_noise_scale_default(self):
+        import inspect
+        from voice_changer.RVC.inferencer.rvc_models.infer_pack.models import (
+            SynthesizerTrnMs256NSFsid,
+            SynthesizerTrnMs256NSFsid_nono,
+            SynthesizerTrnMs768NSFsid,
+        )
+
+        self.assertAlmostEqual(
+            inspect.signature(SynthesizerTrnMs256NSFsid.infer).parameters["noise_scale"].default,
+            0.33,
+            places=5,
+        )
+        self.assertAlmostEqual(
+            inspect.signature(SynthesizerTrnMs256NSFsid_nono.infer).parameters["noise_scale"].default,
+            0.33,
+            places=5,
+        )
+
+        model = SynthesizerTrnMs768NSFsid(
+            spec_channels=513,
+            segment_size=32,
+            inter_channels=192,
+            hidden_channels=192,
+            filter_channels=768,
+            n_heads=2,
+            n_layers=2,
+            kernel_size=3,
+            p_dropout=0.0,
+            resblock="1",
+            resblock_kernel_sizes=[3, 7],
+            resblock_dilation_sizes=[[1, 3, 5], [1, 3, 5]],
+            upsample_rates=[10, 8, 2, 2],
+            upsample_initial_channel=128,
+            upsample_kernel_sizes=[16, 16, 4, 4],
+            spk_embed_dim=10,
+            gin_channels=256,
+            sr=32000,
+            is_half=False,
+        )
+        model.eval()
+        model.remove_weight_norm()
+        scripted = torch.jit.script(model)
+
+        # Total 14 frames: skip_head=6 -> dec_lead=2, return_length=6, dec_tail=2 -> dec_len=10
+        feats = torch.zeros(1, 14, 768)
+        p_len = torch.tensor([14], dtype=torch.int64)
+        pitch = torch.full((1, 14), 100, dtype=torch.int64)
+        pitchf = torch.full((1, 14), 220.0, dtype=torch.float32)
+        sid = torch.tensor([0], dtype=torch.int64)
+        o, _, stats = scripted.infer(
+            feats, p_len, pitch, pitchf, sid, skip_head=6, return_length=6, formant_length=6, noise_scale=0.0
+        )
+        self.assertEqual(o.shape[-1], 6 * 320)
+        self.assertEqual(stats[0].shape[-1], 2 + 6 + 2)
+
+    def test_gpu_index_search_cosine_norm_invariance(self):
+        pipe = Pipeline.__new__(Pipeline)
+        pipe.device = torch.device("cpu")
+        pipe.use_gpu_index = False
+        pipe.use_torch_gpu_index = True
+        # v_same_dir=[2.0, 0, 0] has larger norm -> larger L2 distance to quiet query q=[0.25, 0, 0]
+        # than v_wrong_dir=[0.2, 0.3, 0], but exact cosine similarity 1.0.
+        bank = torch.tensor([[2.0, 0.0, 0.0], [0.2, 0.3, 0.0]], dtype=torch.float32)
+        pipe.index_reconstruct = bank
+        norms = torch.sum(bank ** 2, dim=1)
+        pipe._gpu_index_norms = norms
+        pipe._gpu_index_norms_match = norms.unsqueeze(0).contiguous()
+        pipe._gpu_index_unit = bank / torch.sqrt(norms).unsqueeze(1)
+
+        q = torch.tensor([[0.25, 0.0, 0.0]], dtype=torch.float32)
+        out, gate = pipe._search_index_with_gate(q, top_k=1)
+        # Direction matches bank[0] ([+x, 0, 0]), while norm is softly clamped to <= 1.15 * ||q||
+        self.assertGreater(float(out[0, 0].item()), 0.0)
+        self.assertLess(float(abs(out[0, 1].item())), 1e-5)
+        self.assertLess(float(abs(out[0, 2].item())), 1e-5)
+        out_norm = float(torch.linalg.vector_norm(out[0]).item())
+        self.assertGreaterEqual(out_norm, 0.85 * 0.25 - 1e-5)
+        self.assertLessEqual(out_norm, 1.15 * 0.25 + 1e-5)
+
+        # Moderate 2x loudness shift keeps high gate (> 0.9) and clamps norm to 1.15 * ||q2||
+        q2 = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float32)
+        out2, gate2 = pipe._search_index_with_gate(q2, top_k=1)
+        self.assertGreater(float(gate2.item()), 0.9)
+        self.assertAlmostEqual(float(torch.linalg.vector_norm(out2[0]).item()), 1.15, places=4)
+
+    def test_default_protect_is_tightened_for_voiceless_consonants(self):
+        self.assertAlmostEqual(VoiceChangerSettings().protect, 0.20, places=4)
+
+    def test_adaptive_noise_gate_detects_chinese_high_freq_sibilant(self):
+        gate = AdaptiveNoiseGate()
+        self.assertAlmostEqual(gate.bandpass_high_hz, 7500.0, places=1)
+
+        sr = 48000
+        t = np.arange(1920, dtype=np.float32) / float(sr)  # 40 ms
+        # 5.5 kHz sibilant burst at ~-26 dBFS (well above -45 dB threshold, completely above old 3.8 kHz cutoff)
+        sibilant = (0.07 * np.sin(2.0 * np.pi * 5500.0 * t)).astype(np.float32)
+        gate_active, _ = gate.evaluate(sibilant, sample_rate=sr, silent_threshold_db=-45.0)
+        self.assertTrue(gate_active)
+
+    def test_rms_envelope_hf_sibilant_compensation_boosts_dulled_fricative_not_vowels(self):
+        from voice_changer.common.AudioDSP import apply_speech_rms_envelope
+
+        t_16k = torch.arange(1600, dtype=torch.float32) / 16000.0  # 100 ms
+        t_48k = torch.arange(4800, dtype=torch.float32) / 48000.0
+        in_sib = 0.20 * torch.sin(2.0 * math.pi * 5500.0 * t_16k)
+        out_dulled = 0.02 * torch.sin(2.0 * math.pi * 5500.0 * t_48k)
+
+        # Case A: Unvoiced 5.5 kHz sibilant (voicing_conf=0.0) -> dry HF micro-mix restores crisp HF energy
+        res_sib, _ = apply_speech_rms_envelope(
+            in_sib,
+            out_dulled,
+            48000,
+            rms_mix_rate=0.0,
+            prev_gain=torch.tensor(1.0),
+            voicing_conf=torch.zeros(10, dtype=torch.float32),
+        )
+        rms_before = float(torch.sqrt(torch.mean(out_dulled ** 2)))
+        rms_after = float(torch.sqrt(torch.mean(res_sib ** 2)))
+        self.assertGreater(rms_after / max(rms_before, 1e-8), 1.15)
+
+        # Case B: High voicing_conf (0.9, voiced frame) -> unvoiced_gate=0.0, zero dry HF mix-back
+        res_voiced_hf, _ = apply_speech_rms_envelope(
+            in_sib,
+            out_dulled,
+            48000,
+            rms_mix_rate=0.0,
+            prev_gain=torch.tensor(1.0),
+            voicing_conf=torch.full((10,), 0.9, dtype=torch.float32),
+        )
+        self.assertTrue(torch.allclose(res_voiced_hf, out_dulled, atol=1e-5))
+
+        # Case C: 250 Hz vowel (even with voicing_conf=None) -> fricative_gate=0.0, zero dry HF mix-back
+        in_vowel = 0.20 * torch.sin(2.0 * math.pi * 250.0 * t_16k)
+        out_vowel = 0.20 * torch.sin(2.0 * math.pi * 250.0 * t_48k)
+        res_vowel, _ = apply_speech_rms_envelope(
+            in_vowel, out_vowel, 48000, rms_mix_rate=0.0, prev_gain=torch.tensor(1.0)
+        )
+        self.assertTrue(torch.allclose(res_vowel, out_vowel, atol=1e-4))
+
+        # Case D: Silence input -> no hiss boost (tail suppressed)
+        res_sil, _ = apply_speech_rms_envelope(
+            torch.zeros_like(in_sib), out_dulled, 48000, rms_mix_rate=0.0, prev_gain=torch.tensor(1.0)
+        )
+        self.assertLess(float(torch.sqrt(torch.mean(res_sil[-960:] ** 2))), 0.015)
+
+    def test_pipeline_fricative_index_scale_protects_sibilant_keeps_vowel(self):
+        # 20 frames @ 10ms (160 samples/frame): first 10 frames 250 Hz vowel, next 10 frames 5.5 kHz sibilant
+        t_seg = torch.arange(1600, dtype=torch.float32) / 16000.0
+        vowel_16k = 0.20 * torch.sin(2.0 * math.pi * 250.0 * t_seg)
+        sib_16k = 0.20 * torch.sin(2.0 * math.pi * 5500.0 * t_seg)
+        audio_16k = torch.cat([vowel_16k, sib_16k], dim=0)
+
+        scale = Pipeline._compute_fricative_index_scale(audio_16k, up_start=0, audio_feats_len=20)
+        self.assertIsNotNone(scale)
+        self.assertEqual(tuple(scale.shape), (1, 20, 1))
+        self.assertTrue(torch.allclose(scale[0, :10, 0], torch.ones(10), atol=1e-4))
+        self.assertTrue(torch.all(scale[0, 10:, 0] <= 0.25))
 
 
 if __name__ == "__main__":

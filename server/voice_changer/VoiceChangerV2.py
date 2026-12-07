@@ -276,6 +276,33 @@ class VoiceChangerV2:
         self.fade_in_power_window: torch.Tensor = torch.sin(0.5 * np.pi * linspace)
         self.fade_out_power_window: torch.Tensor = torch.cos(0.5 * np.pi * linspace)
 
+        short_len = min(
+            self.crossfade_frame,
+            max(1, int(round(0.010 * self.settings.outputSampleRate))),
+        )
+        self.short_crossfade_frame: int = short_len
+        if short_len > 1:
+            short_lin = torch.linspace(
+                0.0,
+                1.0,
+                steps=short_len,
+                device=self.device_manager.device,
+                dtype=torch.float32,
+            )
+            self.short_fade_in_power_window: torch.Tensor = torch.sin(0.5 * np.pi * short_lin)
+            self.short_fade_out_power_window: torch.Tensor = torch.cos(0.5 * np.pi * short_lin)
+        else:
+            self.short_fade_in_power_window = torch.ones(
+                short_len,
+                device=self.device_manager.device,
+                dtype=torch.float32,
+            )
+            self.short_fade_out_power_window = torch.zeros(
+                short_len,
+                device=self.device_manager.device,
+                dtype=torch.float32,
+            )
+
         cold_len = min(
             self.crossfade_frame,
             max(1, int(round(0.0015 * self.settings.outputSampleRate))),
@@ -499,6 +526,7 @@ class VoiceChangerV2:
             tail_ratio_t = self.vcmodel._compute_tail_voiced_ratio_tensor()
 
         coherence = None
+        coherence_val = 1.0
         if not self._was_voiced:
             is_cold_start = True
             sola_offset = 0
@@ -516,14 +544,16 @@ class VoiceChangerV2:
             sync_items = [
                 (sola_energy < 1e-6).to(torch.float32),
                 best_offset.to(torch.float32),
+                coherence.to(torch.float32),
             ]
             if tail_ratio_t is not None:
                 sync_items.append(tail_ratio_t.to(device=self.sola_buffer.device, dtype=torch.float32))
             sync_vals = torch.stack(sync_items).tolist()
             is_cold_start = bool(int(round(sync_vals[0])))
             sola_offset = 0 if is_cold_start else int(round(sync_vals[1]))
-            if tail_ratio_t is not None and len(sync_vals) > 2:
-                self.vcmodel._last_tail_voiced_ratio = float(sync_vals[2])
+            coherence_val = float(sync_vals[2])
+            if tail_ratio_t is not None and len(sync_vals) > 3:
+                self.vcmodel._last_tail_voiced_ratio = float(sync_vals[3])
 
         pre_sola_len = int(audio.shape[0])
         audio = audio[sola_offset:]
@@ -543,6 +573,11 @@ class VoiceChangerV2:
                     audio[:cold_len] * cold_w
                     + self.sola_buffer[:cold_len] * (1.0 - cold_w)
                 )
+        elif coherence is not None and coherence_val < 0.30 and self.short_crossfade_frame < self.crossfade_frame:
+            sf = self.short_crossfade_frame
+            audio[:sf].mul_(self.short_fade_in_power_window).addcmul_(
+                self.sola_buffer[:sf], self.short_fade_out_power_window
+            )
         else:
             if coherence is not None:
                 win_in = torch.lerp(self.fade_in_power_window, self.fade_in_window, coherence)
@@ -557,12 +592,14 @@ class VoiceChangerV2:
 
         mixed = audio[: out_block_size]
 
+        voicing_gate = self._extract_voicing_gate(sola_offset, out_block_size, pre_sola_len)
         if supports_post_rms:
-            mixed = self.vcmodel.apply_post_sola_rms(mixed, sola_offset, out_block_size, pre_sola_len)
+            mixed = self.vcmodel.apply_post_sola_rms(
+                mixed, sola_offset, out_block_size, pre_sola_len, voicing_conf=voicing_gate
+            )
 
         # Post-filter (minimum-phase formant filter) on SOLA-stitched continuous stream
         if hasattr(self.vcmodel, "formant_filter") and self.vcmodel.formant_filter is not None:
-            voicing_gate = self._extract_voicing_gate(sola_offset, out_block_size, pre_sola_len)
             mixed = self.vcmodel.formant_filter.apply_post(mixed, voicing_conf=voicing_gate)
 
         # Single GPU->CPU transfer for the entire pipeline

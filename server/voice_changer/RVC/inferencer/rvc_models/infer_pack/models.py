@@ -782,7 +782,7 @@ class SynthesizerTrnMs256NSFsid(nn.Module):
         skip_head: int,
         return_length: int,
         formant_length: Optional[int] = None,
-        noise_scale: float = 0.5,
+        noise_scale: float = 0.33,
     ):
         g = self.emb_g(sid).unsqueeze(-1)
         flow_head = max(skip_head - 24, 0)
@@ -791,25 +791,31 @@ class SynthesizerTrnMs256NSFsid(nn.Module):
         z_p = (m_p + torch.exp(logs_p) * torch.randn_like(m_p) * noise_scale) * x_mask
         z = self.flow(z_p, x_mask, g=g, reverse=True)
 
+        dec_lead = 0
         dec_tail = 0
         dec_n_res = formant_length
-        if (
-            (formant_length is None or formant_length == return_length)
-            and z.shape[-1] > dec_head + return_length
-            and nsff0.shape[-1] > skip_head + return_length
-        ):
-            avail_z = z.shape[-1] - (dec_head + return_length)
-            avail_f0 = nsff0.shape[-1] - (skip_head + return_length)
-            dec_tail = min(2, min(avail_z, avail_f0))
-            dec_n_res = None
+        if formant_length is None or formant_length == return_length:
+            if dec_head > 0 and skip_head > 0:
+                dec_lead = min(2, min(dec_head, skip_head))
+            if (
+                z.shape[-1] > dec_head + return_length
+                and nsff0.shape[-1] > skip_head + return_length
+            ):
+                avail_z = z.shape[-1] - (dec_head + return_length)
+                avail_f0 = nsff0.shape[-1] - (skip_head + return_length)
+                dec_tail = min(2, min(avail_z, avail_f0))
+            if dec_lead > 0 or dec_tail > 0:
+                dec_n_res = None
 
-        dec_len = return_length + dec_tail
-        z = z[:, :, dec_head : dec_head + dec_len]
-        x_mask = x_mask[:, :, dec_head : dec_head + dec_len]
-        nsff0 = nsff0[:, skip_head : skip_head + dec_len]
+        dec_len = dec_lead + return_length + dec_tail
+        z = z[:, :, dec_head - dec_lead : dec_head - dec_lead + dec_len]
+        x_mask = x_mask[:, :, dec_head - dec_lead : dec_head - dec_lead + dec_len]
+        nsff0 = nsff0[:, skip_head - dec_lead : skip_head - dec_lead + dec_len]
         o = self.dec(z * x_mask, nsff0, g=g, n_res=dec_n_res)
-        if dec_tail > 0:
-            o = o[:, :, : return_length * self.dec.upp]
+        if dec_lead > 0 or dec_tail > 0:
+            start_s = dec_lead * self.dec.upp
+            end_s = start_s + return_length * self.dec.upp
+            o = o[:, :, start_s:end_s]
         return o, x_mask, (z, z_p, m_p, logs_p)
 
 
@@ -1005,7 +1011,7 @@ class SynthesizerTrnMs256NSFsid_nono(nn.Module):
         skip_head: int,
         return_length: int,
         formant_length: Optional[int] = None,
-        noise_scale: float = 0.5,
+        noise_scale: float = 0.33,
     ):
         g = self.emb_g(sid).unsqueeze(-1)
         flow_head = max(skip_head - 24, 0)
@@ -1014,21 +1020,25 @@ class SynthesizerTrnMs256NSFsid_nono(nn.Module):
         z_p = (m_p + torch.exp(logs_p) * torch.randn_like(m_p) * noise_scale) * x_mask
         z = self.flow(z_p, x_mask, g=g, reverse=True)
 
+        dec_lead = 0
         dec_tail = 0
         dec_n_res = formant_length
-        if (
-            (formant_length is None or formant_length == return_length)
-            and z.shape[-1] > dec_head + return_length
-        ):
-            dec_tail = min(2, z.shape[-1] - (dec_head + return_length))
-            dec_n_res = None
+        if formant_length is None or formant_length == return_length:
+            if dec_head > 0 and skip_head > 0:
+                dec_lead = min(2, min(dec_head, skip_head))
+            if z.shape[-1] > dec_head + return_length:
+                dec_tail = min(2, z.shape[-1] - (dec_head + return_length))
+            if dec_lead > 0 or dec_tail > 0:
+                dec_n_res = None
 
-        dec_len = return_length + dec_tail
-        z = z[:, :, dec_head : dec_head + dec_len]
-        x_mask = x_mask[:, :, dec_head : dec_head + dec_len]
+        dec_len = dec_lead + return_length + dec_tail
+        z = z[:, :, dec_head - dec_lead : dec_head - dec_lead + dec_len]
+        x_mask = x_mask[:, :, dec_head - dec_lead : dec_head - dec_lead + dec_len]
         o = self.dec(z * x_mask, g=g, n_res=dec_n_res)
-        if dec_tail > 0:
-            o = o[:, :, : return_length * self.dec.upp]
+        if dec_lead > 0 or dec_tail > 0:
+            start_s = dec_lead * self.dec.upp
+            end_s = start_s + return_length * self.dec.upp
+            o = o[:, :, start_s:end_s]
         return o, x_mask, (z, z_p, m_p, logs_p)
 
 
