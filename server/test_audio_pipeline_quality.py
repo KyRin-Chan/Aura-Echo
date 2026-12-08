@@ -6285,7 +6285,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
         vc.crossfade_frame = int(0.04 * sr)
         vc.sola_search_frame = int(round(0.016 * sr))
         vc._generate_strength()
-        self.assertEqual(vc.short_crossfade_frame, int(round(0.010 * sr)))
+        self.assertEqual(vc.short_crossfade_frame, int(round(0.015 * sr)))
 
         cf = vc.crossfade_frame
         sf = vc.short_crossfade_frame
@@ -6352,12 +6352,12 @@ class TestAudioPipelineQuality(unittest.TestCase):
 
         self.assertAlmostEqual(
             inspect.signature(SynthesizerTrnMs256NSFsid.infer).parameters["noise_scale"].default,
-            0.33,
+            0.45,
             places=5,
         )
         self.assertAlmostEqual(
             inspect.signature(SynthesizerTrnMs256NSFsid_nono.infer).parameters["noise_scale"].default,
-            0.33,
+            0.45,
             places=5,
         )
 
@@ -6500,6 +6500,140 @@ class TestAudioPipelineQuality(unittest.TestCase):
         self.assertEqual(tuple(scale.shape), (1, 20, 1))
         self.assertTrue(torch.allclose(scale[0, :10, 0], torch.ones(10), atol=1e-4))
         self.assertTrue(torch.all(scale[0, 10:, 0] <= 0.25))
+
+    def test_sinegen_linear_f0_and_cross_chunk_phase_continuity(self):
+        from voice_changer.RVC.inferencer.rvc_models.infer_pack.models import (
+            SineGen,
+            SynthesizerTrnMs768NSFsid,
+        )
+
+        sg = SineGen(samp_rate=32000, harmonic_num=0, sine_amp=0.1, noise_std=0.0, voiced_threshold=0)
+        f0_const = torch.full((1, 8), 220.0, dtype=torch.float32)
+        s1, _, _ = sg(f0_const, upp=320)
+        init_p = torch.tensor([(220.0 * 4 * 0.01) % 1.0], dtype=torch.float32)
+        s2, _, _ = sg(f0_const[:, 4:], upp=320, init_phase=init_p)
+        self.assertTrue(torch.allclose(s2[:, :320, 0], s1[:, 4 * 320 : 5 * 320, 0], atol=1e-4))
+
+        # V/UV boundary chirp-free: [0, 0, 220, 220] voiced segment matches pure 220 Hz segment cleanly
+        f0_vuv = torch.tensor([[0.0, 0.0, 220.0, 220.0]], dtype=torch.float32)
+        s_vuv, _, _ = sg(f0_vuv, upp=320)
+        s_pure, _, _ = sg(torch.full((1, 2), 220.0, dtype=torch.float32), upp=320)
+        self.assertTrue(torch.allclose(s_vuv[:, 2 * 320 :, 0], s_pure[:, :, 0], atol=1e-5))
+
+        # TorchScript compile & infer with init_phase
+        model = SynthesizerTrnMs768NSFsid(
+            spec_channels=513,
+            segment_size=32,
+            inter_channels=192,
+            hidden_channels=192,
+            filter_channels=768,
+            n_heads=2,
+            n_layers=2,
+            kernel_size=3,
+            p_dropout=0.0,
+            resblock="1",
+            resblock_kernel_sizes=[3, 7],
+            resblock_dilation_sizes=[[1, 3, 5], [1, 3, 5]],
+            upsample_rates=[10, 8, 2, 2],
+            upsample_initial_channel=128,
+            upsample_kernel_sizes=[16, 16, 4, 4],
+            spk_embed_dim=10,
+            gin_channels=256,
+            sr=32000,
+            is_half=False,
+        )
+        model.eval()
+        model.remove_weight_norm()
+        scripted = torch.jit.script(model)
+        feats = torch.zeros(1, 14, 768)
+        p_len = torch.tensor([14], dtype=torch.int64)
+        pitch = torch.full((1, 14), 100, dtype=torch.int64)
+        pitchf = torch.full((1, 14), 220.0, dtype=torch.float32)
+        sid = torch.tensor([0], dtype=torch.int64)
+        o, _, _ = scripted.infer(
+            feats,
+            p_len,
+            pitch,
+            pitchf,
+            sid,
+            skip_head=6,
+            return_length=6,
+            formant_length=6,
+            noise_scale=0.0,
+            init_phase=torch.tensor([0.25], dtype=torch.float32),
+        )
+        self.assertEqual(o.shape[-1], 6 * 320)
+
+    def test_extract_pitch_left_guard_band_preserves_history(self):
+        class CorruptedLeftExtractor:
+            type = "hpa_rmvpe"
+
+            def extract_with_confidence(self, audio, sr, window):
+                f0 = torch.tensor([999.0] * 6 + [220.0] * 4, dtype=torch.float32)
+                conf = torch.full((10,), 0.90, dtype=torch.float32)
+                return f0, conf
+
+        pipe = Pipeline.__new__(Pipeline)
+        pipe.pitchExtractor = CorruptedLeftExtractor()
+        pipe._online_src_log2_ema = None
+        pipe._online_src_voiced_frames = 0
+        pipe._online_src_cfg_key = None
+        pipe.audio_effects_manager = None
+        pipe.last_f0_smoothed = None
+
+        pitch_buf = torch.full((10,), 100, dtype=torch.int64)
+        pitchf_buf = torch.full((10,), 150.0, dtype=torch.float32)
+        vc_buf = torch.full((10,), 0.8, dtype=torch.float32)
+
+        _, out_f0, _ = pipe.extract_pitch(
+            audio=torch.zeros(1600, dtype=torch.float32),
+            pitch=pitch_buf,
+            pitchf=pitchf_buf,
+            f0_up_key=0.0,
+            pitch_hop_frames=2,
+            voicing_conf=vc_buf,
+            left_trim_frames=6,
+        )
+        self.assertTrue(torch.allclose(out_f0[0, :6], torch.full((6,), 150.0), atol=1e-4))
+        self.assertTrue(torch.allclose(out_f0[0, 6:], torch.full((4,), 220.0), atol=1e-4))
+
+    def test_sola_continuity_prior_prevents_cycle_slip(self):
+        from types import SimpleNamespace
+
+        sr = 48000
+        settings = VoiceChangerSettings()
+        settings.inputSampleRate = sr
+        settings.outputSampleRate = sr
+        settings.crossFadeOverlapSize = 0.04
+        settings.serverReadChunkSize = 24
+        settings.agcEnabled = False
+
+        vc = VoiceChangerV2(settings)
+        vc.device_manager = SimpleNamespace(device=torch.device("cpu"))
+        vc.crossfade_frame = int(0.04 * sr)
+        vc.sola_search_frame = int(round(0.016 * sr))  # 768 samples = 4 periods of 250 Hz (192 samples/period)
+        vc._generate_strength()
+
+        cf = vc.crossfade_frame
+        block = vc.block_frame
+        f_hz = 250.0  # Exact integer period 192 samples @ 48 kHz -> equal peaks at 0, 192, 384, 576, 768
+        t_cf = torch.arange(cf, dtype=torch.float32) / float(sr)
+        t_out = torch.arange(block + cf + vc.sola_search_frame, dtype=torch.float32) / float(sr)
+
+        vc.sola_buffer = 0.20 * torch.sin(2.0 * math.pi * f_hz * (t_cf + 384.0 / float(sr)))
+        vc._was_voiced = True
+        vc._last_sola_offset = 384
+        raw_out = 0.20 * torch.sin(2.0 * math.pi * f_hz * t_out)
+
+        class DummyVCModel:
+            voiceChangerType = "RVC"
+
+            def inference(self, audio_in):
+                return raw_out.clone(), 0.2
+
+        vc.vcmodel = DummyVCModel()
+        vc.process_audio(np.zeros(block, dtype=np.float32))
+        self.assertEqual(vc._last_sola_offset, 384)
 
 
 if __name__ == "__main__":

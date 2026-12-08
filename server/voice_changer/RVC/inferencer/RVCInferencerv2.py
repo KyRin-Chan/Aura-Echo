@@ -15,6 +15,8 @@ logger = logging.getLogger(__name__)
 
 
 class RVCInferencerv2(Inferencer):
+    supports_init_phase: bool = True
+
     def load_model(self, file: str):
         device_manager = DeviceManager.get_instance()
         dev = device_manager.device
@@ -24,7 +26,7 @@ class RVCInferencerv2(Inferencer):
         self.amp_dtype = device_manager.get_amp_dtype()
         self.set_props(EnumInferenceTypes.pyTorchRVCv2, file)
 
-        cache_path = get_jit_cache_path("rvc_v2_jit_v2", file, dev, target_dtype) if use_jit_compile else None
+        cache_path = get_jit_cache_path("rvc_v2_jit_v1", file, dev, target_dtype) if use_jit_compile else None
         cached = (
             load_jit_cache(cache_path, dev, extra_files={"meta.json": ""}, required_attr="infer")
             if cache_path
@@ -99,6 +101,7 @@ class RVCInferencerv2(Inferencer):
         skip_head: int,
         return_length: int,
         formant_length: int,
+        init_phase: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert pitch is not None or pitchf is not None, "Pitch or Pitchf is not found."
 
@@ -122,6 +125,7 @@ class RVCInferencerv2(Inferencer):
                 skip_head=skip_head,
                 return_length=return_length,
                 formant_length=formant_length,
+                init_phase=init_phase,
             )
             res = out[0][0, 0]
         return res

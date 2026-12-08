@@ -34,6 +34,7 @@ class VoiceChangerV2:
         self.sola_buffer: torch.Tensor | None = None
         self._zero_offset: torch.Tensor | None = None
         self._was_voiced: bool = False
+        self._last_sola_offset: int = 0
         self._agc = StatefulAutoGainControl()
         self._peak_limiter = StatefulPeakLimiter(threshold=0.85, ceiling=0.98)
 
@@ -132,6 +133,7 @@ class VoiceChangerV2:
             )
         finally:
             self._was_voiced = False
+            self._last_sola_offset = 0
             self._vc_dirty = False
             self._agc.reset()
             self._peak_limiter.reset()
@@ -145,6 +147,7 @@ class VoiceChangerV2:
         self.vcmodel.realloc(self.block_frame, self.extra_frame, self.crossfade_frame, self.sola_search_frame)
         self.vcmodel.initialize()
         self._was_voiced = False
+        self._last_sola_offset = 0
         self._vc_dirty = False
         self._agc.reset()
         self._peak_limiter.reset()
@@ -159,6 +162,7 @@ class VoiceChangerV2:
         self.vcmodel.realloc(self.block_frame, self.extra_frame, self.crossfade_frame, self.sola_search_frame)
         self.vcmodel.initialize()
         self._was_voiced = False
+        self._last_sola_offset = 0
         self._vc_dirty = False
         self._agc.reset()
         self._peak_limiter.reset()
@@ -246,6 +250,7 @@ class VoiceChangerV2:
             if key in {'gpu', 'serverReadChunkSize', 'extraConvertSize', 'crossFadeOverlapSize', 'silenceFront', 'forceFp32', 'inferencePrecision', 'lookaheadSize'}:
                 self.vcmodel.realloc(self.block_frame, self.extra_frame, self.crossfade_frame, self.sola_search_frame)
                 self._was_voiced = False
+                self._last_sola_offset = 0
                 self._vc_dirty = False
                 self._agc.reset()
                 self._peak_limiter.reset()
@@ -278,7 +283,7 @@ class VoiceChangerV2:
 
         short_len = min(
             self.crossfade_frame,
-            max(1, int(round(0.010 * self.settings.outputSampleRate))),
+            max(1, int(round(0.015 * self.settings.outputSampleRate))),
         )
         self.short_crossfade_frame: int = short_len
         if short_len > 1:
@@ -325,8 +330,12 @@ class VoiceChangerV2:
 
         self.sola_buffer = torch.zeros(self.crossfade_frame, device=self.device_manager.device, dtype=torch.float32)
         self.sola_ones = torch.ones(1, 1, self.crossfade_frame, device=self.device_manager.device, dtype=torch.float32)
+        self._sola_offsets = torch.arange(
+            self.sola_search_frame + 1, device=self.device_manager.device, dtype=torch.float32
+        )
         self._zero_offset = torch.tensor(0, device=self.device_manager.device, dtype=torch.int64)
         self._was_voiced = False
+        self._last_sola_offset = 0
         logger.info(f'Allocated SOLA buffer size: {self.crossfade_frame}')
 
     def get_processing_sampling_rate(self) -> int:
@@ -348,6 +357,7 @@ class VoiceChangerV2:
                 mixed_np[:fade_len] = tail_t.detach().cpu().numpy()
             self.sola_buffer.zero_()
             self._was_voiced = False
+            self._last_sola_offset = 0
         return mixed_np
 
     def _apply_agc_np(self, mixed_np: np.ndarray) -> np.ndarray:
@@ -473,6 +483,7 @@ class VoiceChangerV2:
             if self.sola_buffer is not None:
                 self.sola_buffer.zero_()
             self._was_voiced = False
+            self._last_sola_offset = 0
 
         if self._vc_dirty:
             if self.vcmodel is not None and hasattr(self.vcmodel, "reset_state"):
@@ -537,9 +548,13 @@ class VoiceChangerV2:
             cor_nom = F.conv1d(conv_input, self.sola_buffer[None, None, :])
             cor_den = torch.sqrt(F.conv1d(conv_input ** 2, self.sola_ones) + 1e-8)
             scores = cor_nom[0, 0] / cor_den[0, 0]
-            best_offset = torch.argmax(scores)
             sola_l2 = torch.sqrt(sola_sum_sq + 1e-8)
-            corr_peak = torch.clamp(scores[best_offset] / sola_l2, 0.0, 1.0)
+            norm_scores = scores / sola_l2
+            offsets_f = self._sola_offsets[: norm_scores.shape[0]]
+            dist_frac = (offsets_f - float(self._last_sola_offset)) / float(max(1, self.sola_search_frame))
+            guided_scores = norm_scores - 0.08 * (dist_frac * dist_frac)
+            best_offset = torch.argmax(guided_scores)
+            corr_peak = torch.clamp(norm_scores[best_offset], 0.0, 1.0)
             coherence = torch.clamp((corr_peak - 0.25) / 0.50, 0.0, 1.0)
             sync_items = [
                 (sola_energy < 1e-6).to(torch.float32),
@@ -555,6 +570,7 @@ class VoiceChangerV2:
             if tail_ratio_t is not None and len(sync_vals) > 3:
                 self.vcmodel._last_tail_voiced_ratio = float(sync_vals[3])
 
+        self._last_sola_offset = sola_offset
         pre_sola_len = int(audio.shape[0])
         audio = audio[sola_offset:]
         needed = out_block_size + self.crossfade_frame
@@ -573,7 +589,7 @@ class VoiceChangerV2:
                     audio[:cold_len] * cold_w
                     + self.sola_buffer[:cold_len] * (1.0 - cold_w)
                 )
-        elif coherence is not None and coherence_val < 0.30 and self.short_crossfade_frame < self.crossfade_frame:
+        elif coherence is not None and coherence_val < 0.15 and self.short_crossfade_frame < self.crossfade_frame:
             sf = self.short_crossfade_frame
             audio[:sf].mul_(self.short_fade_in_power_window).addcmul_(
                 self.sola_buffer[:sf], self.short_fade_out_power_window

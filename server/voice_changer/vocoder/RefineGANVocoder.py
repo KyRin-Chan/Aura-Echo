@@ -194,7 +194,9 @@ class _SineGenerator(nn.Module):
         """Binary voiced/unvoiced mask from F0 values."""
         return (f0 > self.voiced_threshold).float()
 
-    def _f02sine(self, f0_values: torch.Tensor) -> torch.Tensor:
+    def _f02sine(
+        self, f0_values: torch.Tensor, init_phase: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         """
         Convert F0 (B, T, dim) to sine waves (B, T, dim).
         Uses phase accumulation to handle discontinuities at pitch changes.
@@ -216,12 +218,21 @@ class _SineGenerator(nn.Module):
         shift = torch.zeros_like(rad_values)
         shift[:, 1:, :] = idx.to(rad_values.dtype) * -1.0
 
-        sines = torch.sin(
-            torch.cumsum(rad_values + shift, dim=1) * (2.0 * math.pi)
-        )
+        phase_acc = torch.cumsum(rad_values + shift, dim=1)
+        if init_phase is not None:
+            harm_mult = torch.arange(
+                1, self.dim + 1, device=rad_values.device, dtype=rad_values.dtype
+            ).reshape(1, 1, -1)
+            phase_acc = phase_acc + init_phase.to(
+                device=rad_values.device, dtype=rad_values.dtype
+            ).reshape(1, 1, 1) * harm_mult
+
+        sines = torch.sin(phase_acc * (2.0 * math.pi))
         return sines
 
-    def forward(self, f0: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, f0: torch.Tensor, init_phase: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         """
         Args:
             f0: (B, T, 1) — F0 contour at waveform sample rate
@@ -244,7 +255,7 @@ class _SineGenerator(nn.Module):
             else:
                 f0_buf = f0_fp32
 
-            sine_waves = self._f02sine(f0_buf) * self.sine_amp
+            sine_waves = self._f02sine(f0_buf, init_phase=init_phase) * self.sine_amp
 
             uv = self._f02uv(f0_fp32)
             noise_amp = uv * self.noise_std + (1.0 - uv) * (self.sine_amp / 3.0)
@@ -502,6 +513,7 @@ class _RefineGANGenerator(nn.Module):
         f0: torch.Tensor,
         g: Optional[torch.Tensor] = None,
         n_res: Optional[int] = None,
+        init_phase: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         target_dtype = self.pre_conv.weight.dtype
         mel = mel.to(target_dtype)
@@ -543,7 +555,7 @@ class _RefineGANGenerator(nn.Module):
         f0_up = f0_up * uv_up
 
         # Voiced/unvoiced sine harmonics excitation
-        har = self.m_source(f0_up.transpose(1, 2)).transpose(1, 2)   # (B, 1, T*upp)
+        har = self.m_source(f0_up.transpose(1, 2), init_phase=init_phase).transpose(1, 2)   # (B, 1, T*upp)
 
         # pre_conv: 1 ch → start_channels
         x = self.pre_conv(har)
@@ -919,6 +931,7 @@ class _RefineGANNextGenerator(nn.Module):
         f0: torch.Tensor,
         g: Optional[torch.Tensor] = None,
         n_res: Optional[int] = None,
+        init_phase: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         target_dtype = self.pre_conv.weight.dtype
         mel = mel.to(target_dtype)
@@ -956,7 +969,7 @@ class _RefineGANNextGenerator(nn.Module):
         )
         f0_up = f0_up * uv_up
 
-        har_source = self.m_source(f0_up.transpose(1, 2)).transpose(1, 2)
+        har_source = self.m_source(f0_up.transpose(1, 2), init_phase=init_phase).transpose(1, 2)
 
         if (
             self.upp >= 8

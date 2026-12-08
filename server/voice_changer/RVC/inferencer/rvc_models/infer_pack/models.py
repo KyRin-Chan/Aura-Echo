@@ -362,27 +362,50 @@ class SineGen(torch.nn.Module):
         uv = torch.ones_like(f0)
         return uv * (f0 > self.voiced_threshold)
 
-    def _f02sine(self, f0: torch.Tensor, upp: int):
+    def _f02sine(
+        self, f0: torch.Tensor, upp: int, init_phase: Optional[torch.Tensor] = None
+    ):
         """
         f0: (batchsize, length, dim)
         where dim indicates fundamental tone and overtones
         """
         f0_f = f0.float()
-        a = torch.arange(1, upp + 1, dtype=torch.float32, device=f0.device)
-        rad = f0_f / float(self.sampling_rate) * a
-        rad2 = torch.fmod(rad[:, :-1, -1:] + 0.5, 1.0) - 0.5
-        rad_acc = rad2.cumsum(dim=1).fmod(1.0)
-        rad = rad + F.pad(rad_acc, (0, 0, 1, 0), mode='constant')
-        rad = rad.reshape(f0_f.shape[0], -1, 1)
+        voiced = f0_f > float(self.voiced_threshold)
+        f0_prev = torch.cat([f0_f[:, :1, :], f0_f[:, :-1, :]], dim=1)
+        f0_next = torch.cat([f0_f[:, 1:, :], f0_f[:, -1:, :]], dim=1)
+        prev_v = f0_prev > float(self.voiced_threshold)
+        next_v = f0_next > float(self.voiced_threshold)
+        both_v = prev_v & next_v
+        fill_val = torch.where(
+            both_v,
+            0.5 * (f0_prev + f0_next),
+            torch.where(prev_v, f0_prev, torch.where(next_v, f0_next, f0_f)),
+        )
+        f0_ext = torch.where(voiced, f0_f, fill_val)
+        total_len = f0_f.shape[1] * upp
+        f0_up = F.interpolate(
+            f0_ext.transpose(1, 2), size=total_len, mode="linear", align_corners=False
+        ).transpose(1, 2)
+        uv_up = F.interpolate(
+            voiced.float().transpose(1, 2), scale_factor=float(upp), mode="nearest"
+        ).transpose(1, 2)
+        rad_inc = (f0_up / float(self.sampling_rate)) * uv_up
+        rad = torch.cumsum(rad_inc, dim=1)
+        if init_phase is not None:
+            rad = rad + init_phase.to(device=rad.device, dtype=torch.float32).reshape(1, 1, 1)
+        rad = torch.fmod(rad, 1.0)
         b = torch.arange(1, self.dim + 1, dtype=torch.float32, device=f0.device).reshape(1, 1, -1)
         rad = rad * b
-        rand_ini = torch.rand(1, 1, self.dim, dtype=torch.float32, device=f0.device)
-        rand_ini[..., 0] = 0.0
-        rad = rad + rand_ini
+        if self.dim > 1:
+            rand_ini = torch.rand(1, 1, self.dim, dtype=torch.float32, device=f0.device)
+            rand_ini[..., 0] = 0.0
+            rad = rad + rand_ini
         sines = torch.sin(2.0 * torch.pi * rad).to(dtype=f0.dtype)
         return sines
 
-    def forward(self, f0: torch.Tensor, upp: int):
+    def forward(
+        self, f0: torch.Tensor, upp: int, init_phase: Optional[torch.Tensor] = None
+    ):
         """sine_tensor, uv = forward(f0)
         input F0: tensor(batchsize=1, length, dim=1)
                   f0 for unvoiced steps should be 0
@@ -391,7 +414,7 @@ class SineGen(torch.nn.Module):
         """
         with torch.no_grad():
             f0 = f0.unsqueeze(-1)
-            sine_waves = self._f02sine(f0, upp) * self.sine_amp
+            sine_waves = self._f02sine(f0, upp, init_phase=init_phase) * self.sine_amp
             uv = self._f02uv(f0).to(f0.dtype)
             uv = F.interpolate(
                 uv.transpose(2, 1), scale_factor=float(upp), mode="nearest"
@@ -443,8 +466,13 @@ class SourceModuleHnNSF(torch.nn.Module):
         self.l_linear = torch.nn.Linear(harmonic_num + 1, 1)
         self.l_tanh = torch.nn.Tanh()
 
-    def forward(self, x: torch.Tensor, upp: int = 1):
-        sine_wavs, uv, _ = self.l_sin_gen(x, upp)
+    def forward(
+        self,
+        x: torch.Tensor,
+        upp: int = 1,
+        init_phase: Optional[torch.Tensor] = None,
+    ):
+        sine_wavs, uv, _ = self.l_sin_gen(x, upp, init_phase=init_phase)
         # sine_wavs = sine_wavs.to(dtype=self.l_linear.weight.dtype)
         sine_merge = self.l_tanh(self.l_linear(sine_wavs))
         return sine_merge, None, None  # noise, uv
@@ -529,6 +557,7 @@ class GeneratorNSF(torch.nn.Module):
         f0,
         g: Optional[torch.Tensor] = None,
         n_res: Optional[int] = None,
+        init_phase: Optional[torch.Tensor] = None,
     ):
         if n_res is not None and n_res != f0.shape[-1]:
             orig_f0_len = f0.shape[-1]
@@ -538,7 +567,7 @@ class GeneratorNSF(torch.nn.Module):
             ).to(f0.dtype)
         else:
             f0_src = f0
-        har_source, noi_source, uv = self.m_source(f0_src, self.upp)
+        har_source, noi_source, uv = self.m_source(f0_src, self.upp, init_phase=init_phase)
         har_source = har_source.transpose(1, 2)
         if n_res is not None and n_res != x.shape[-1]:
             x = F.interpolate(x, size=n_res, mode="linear")
@@ -782,7 +811,8 @@ class SynthesizerTrnMs256NSFsid(nn.Module):
         skip_head: int,
         return_length: int,
         formant_length: Optional[int] = None,
-        noise_scale: float = 0.33,
+        noise_scale: float = 0.45,
+        init_phase: Optional[torch.Tensor] = None,
     ):
         g = self.emb_g(sid).unsqueeze(-1)
         flow_head = max(skip_head - 24, 0)
@@ -811,7 +841,7 @@ class SynthesizerTrnMs256NSFsid(nn.Module):
         z = z[:, :, dec_head - dec_lead : dec_head - dec_lead + dec_len]
         x_mask = x_mask[:, :, dec_head - dec_lead : dec_head - dec_lead + dec_len]
         nsff0 = nsff0[:, skip_head - dec_lead : skip_head - dec_lead + dec_len]
-        o = self.dec(z * x_mask, nsff0, g=g, n_res=dec_n_res)
+        o = self.dec(z * x_mask, nsff0, g=g, n_res=dec_n_res, init_phase=init_phase)
         if dec_lead > 0 or dec_tail > 0:
             start_s = dec_lead * self.dec.upp
             end_s = start_s + return_length * self.dec.upp
@@ -1011,7 +1041,7 @@ class SynthesizerTrnMs256NSFsid_nono(nn.Module):
         skip_head: int,
         return_length: int,
         formant_length: Optional[int] = None,
-        noise_scale: float = 0.33,
+        noise_scale: float = 0.45,
     ):
         g = self.emb_g(sid).unsqueeze(-1)
         flow_head = max(skip_head - 24, 0)

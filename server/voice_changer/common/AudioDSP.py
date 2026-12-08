@@ -1715,7 +1715,7 @@ def apply_speech_rms_envelope(
     else:
         unvoiced_gate = torch.ones_like(fricative_gate)
 
-    dry_mix = 0.20 * fricative_gate * active_hf_gate * unvoiced_gate
+    dry_mix = 0.08 * fricative_gate * active_hf_gate * unvoiced_gate
     res_key = (eff_model_sr, str(out_f.device))
     hf_resampler = _HF_DRY_RESAMPLERS.get(res_key)
     if hf_resampler is None:

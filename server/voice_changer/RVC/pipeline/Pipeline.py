@@ -124,6 +124,7 @@ class Pipeline:
 
         self.settings = None
         self.last_f0_smoothed: Optional[torch.Tensor | float] = None
+        self._nsf_phase: float = 0.0
         self._online_src_log2_ema: Optional[float] = None
         self._online_src_voiced_frames: int = 0
         self._online_src_cfg_key: Optional[tuple] = None
@@ -166,6 +167,10 @@ class Pipeline:
         self._online_src_log2_ema = None
         self._online_src_voiced_frames = 0
         self._online_src_cfg_key = None
+
+    def reset_phase_state(self) -> None:
+        """Reset cross-chunk NSF harmonic phase accumulator."""
+        self._nsf_phase = 0.0
 
     def getPipelineInfo(self):
         inferencerInfo = self.inferencer.getInferencerInfo() if self.inferencer else {}
@@ -332,6 +337,7 @@ class Pipeline:
         voicing_conf_scratch: Optional[torch.Tensor] = None,
         tail_frames: int = 0,
         formant_pitch_comp: float = 0.0,
+        left_trim_frames: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if getattr(self.pitchExtractor, "type", "") in ("rmvpe_fcpe", "hpa_rmvpe_fcpe") and hasattr(
             self.pitchExtractor, "extract_with_confidence"
@@ -484,8 +490,10 @@ class Pipeline:
                             else:
                                 voicing_conf[:keep] = voicing_conf[hop:].detach().clone()
 
-                    # When autoTune is active, only write the causally smoothed tail so prior frames stay smooth
-                    write_len = hop if auto_tune_effect is not None else min(f0.shape[0], pitchf.shape[0])
+                    # When autoTune is active, only write the causally smoothed tail so prior frames stay smooth.
+                    # Also discard left_trim_frames guard-band frames so RMVPE edge artifacts never overwrite clean history.
+                    valid_len = max(0, int(f0.shape[0]) - max(0, int(left_trim_frames)))
+                    write_len = hop if auto_tune_effect is not None else min(valid_len, pitchf.shape[0])
                     if write_len > 0:
                         pitch[-write_len:] = f0_coarse[-write_len:].to(dtype=pitch.dtype)
                         pitchf[-write_len:] = f0[-write_len:].to(dtype=pitchf.dtype)
@@ -961,6 +969,7 @@ class Pipeline:
         index_gate_strength: float = 1.0,
         index_smooth: float = 0.35,
         index_search_device: str = "auto",
+        hop_frames_exact: Optional[float] = None,
     ) -> torch.Tensor:
         with Timer2("Pipeline-Exec", False) as t:
             assert audio.dim() == 1, audio.dim()
@@ -1000,13 +1009,19 @@ class Pipeline:
                 fut_feats = self._executor.submit(_run_feats_worker)
 
                 pitch_ok = False
+                guard_frames = (
+                    min(6, silence_front // WINDOW_SIZE)
+                    if (silence_front > 0 and pitch_hop_frames is not None)
+                    else 0
+                )
+                pitch_audio = audio[silence_front - guard_frames * WINDOW_SIZE :]
                 try:
                     if self._pitch_stream is not None:
                         cur = torch.cuda.current_stream(self.device)
                         self._pitch_stream.wait_stream(cur)
                         with torch.cuda.stream(self._pitch_stream):
                             pitch, pitchf, voicing_conf = self.extract_pitch(
-                                audio[silence_front:],
+                                pitch_audio,
                                 pitch,
                                 pitchf,
                                 effective_f0_up_key,
@@ -1018,11 +1033,12 @@ class Pipeline:
                                 voicing_conf_scratch=voicing_conf_scratch,
                                 tail_frames=tail_frames,
                                 formant_pitch_comp=formant_pitch_comp,
+                                left_trim_frames=guard_frames,
                             )
                         cur.wait_stream(self._pitch_stream)
                     else:
                         pitch, pitchf, voicing_conf = self.extract_pitch(
-                            audio[silence_front:],
+                            pitch_audio,
                             pitch,
                             pitchf,
                             effective_f0_up_key,
@@ -1034,6 +1050,7 @@ class Pipeline:
                             voicing_conf_scratch=voicing_conf_scratch,
                             tail_frames=tail_frames,
                             formant_pitch_comp=formant_pitch_comp,
+                            left_trim_frames=guard_frames,
                         )
                     pitch_ok = True
                 finally:
@@ -1155,9 +1172,51 @@ class Pipeline:
                 )
                 t.record("mid-precess")
 
-                out = self.inferencer.infer(
-                    feats_in, p_len, pitch_in, pitchf_infer, sid_t, skip_head, return_length, formant_length
-                ).float()
+                if self.use_f0 and getattr(self.inferencer, "supports_init_phase", False):
+                    init_phase_t = torch.tensor(
+                        [float(getattr(self, "_nsf_phase", 0.0))],
+                        device=self.device,
+                        dtype=torch.float32,
+                    )
+                    out = self.inferencer.infer(
+                        feats_in,
+                        p_len,
+                        pitch_in,
+                        pitchf_infer,
+                        sid_t,
+                        skip_head,
+                        return_length,
+                        formant_length,
+                        init_phase=init_phase_t,
+                    ).float()
+                else:
+                    out = self.inferencer.infer(
+                        feats_in, p_len, pitch_in, pitchf_infer, sid_t, skip_head, return_length, formant_length
+                    ).float()
+                if (
+                    self.use_f0
+                    and pitchf_in is not None
+                    and hop_frames_exact is not None
+                    and float(hop_frames_exact) > 0.0
+                ):
+                    flow_head = max(skip_head - 24, 0)
+                    dec_head = skip_head - flow_head
+                    dec_lead = (
+                        min(2, min(dec_head, skip_head))
+                        if (formant_length == return_length and dec_head > 0 and skip_head > 0)
+                        else 0
+                    )
+                    start_idx = max(0, skip_head - dec_lead)
+                    f0_seg = pitchf_in[0, start_idx:].float()
+                    n_seg = int(f0_seg.shape[0])
+                    if n_seg > 0:
+                        frame_sec = float(self.model_window) / float(max(1, self.model_sr))
+                        n_full = min(int(math.floor(float(hop_frames_exact))), n_seg)
+                        frac = max(0.0, float(hop_frames_exact) - float(n_full))
+                        phase_delta = float(f0_seg[:n_full].sum().item()) * frame_sec if n_full > 0 else 0.0
+                        if frac > 1e-6 and n_full < n_seg:
+                            phase_delta += frac * float(f0_seg[n_full].item()) * frame_sec
+                        self._nsf_phase = (float(getattr(self, "_nsf_phase", 0.0)) + phase_delta) % 1.0
                 t.record("infer")
 
                 target_sr = int(output_sr) if (output_sr is not None and int(output_sr) > 0) else int(self.model_sr)

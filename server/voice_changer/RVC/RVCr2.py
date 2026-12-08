@@ -310,8 +310,11 @@ class RVCr2(VoiceChangerModel):
         if self.resampler_in is not None and hasattr(self.resampler_in, "reset"):
             self.resampler_in.reset()
         self.formant_filter.reset()
-        if self.pipeline is not None and hasattr(self.pipeline, "reset_online_pitch_state"):
-            self.pipeline.reset_online_pitch_state()
+        if self.pipeline is not None:
+            if hasattr(self.pipeline, "reset_online_pitch_state"):
+                self.pipeline.reset_online_pitch_state()
+            if hasattr(self.pipeline, "reset_phase_state"):
+                self.pipeline.reset_phase_state()
 
         logger.info(f'Allocated audio buffer size: {audio_buffer_size}')
         logger.info(f'Allocated convert buffer size: {convert_size_16k} (tail_frames={tail_frames})')
@@ -340,6 +343,8 @@ class RVCr2(VoiceChangerModel):
             self.pipeline.last_f0_smoothed = None
             if hasattr(self.pipeline, "reset_online_pitch_state"):
                 self.pipeline.reset_online_pitch_state()
+            if hasattr(self.pipeline, "reset_phase_state"):
+                self.pipeline.reset_phase_state()
             if hasattr(self.pipeline.pitchExtractor, "reset"):
                 self.pipeline.pitchExtractor.reset()
 
@@ -437,6 +442,8 @@ class RVCr2(VoiceChangerModel):
             self.pipeline.last_f0_smoothed = None
             if hasattr(self.pipeline, "reset_online_pitch_state"):
                 self.pipeline.reset_online_pitch_state()
+            if hasattr(self.pipeline, "reset_phase_state"):
+                self.pipeline.reset_phase_state()
             if hasattr(self.pipeline.pitchExtractor, "reset"):
                 self.pipeline.pitchExtractor.reset()
 
@@ -572,6 +579,9 @@ class RVCr2(VoiceChangerModel):
 
         saved_last_f0 = self.pipeline.last_f0_smoothed
         self.pipeline.last_f0_smoothed = None
+        saved_nsf_phase = getattr(self.pipeline, "_nsf_phase", 0.0)
+        if hasattr(self.pipeline, "reset_phase_state"):
+            self.pipeline.reset_phase_state()
         saved_pe_cent = getattr(self.pipeline.pitchExtractor, "_last_voiced_cent", None)
         if hasattr(self.pipeline.pitchExtractor, "reset"):
             self.pipeline.pitchExtractor.reset()
@@ -655,6 +665,8 @@ class RVCr2(VoiceChangerModel):
                         )
         finally:
             self.pipeline.last_f0_smoothed = saved_last_f0
+            if hasattr(self.pipeline, "_nsf_phase"):
+                self.pipeline._nsf_phase = saved_nsf_phase
             if saved_pe_cent is not None:
                 self.pipeline.pitchExtractor._last_voiced_cent = saved_pe_cent
 
@@ -758,6 +770,8 @@ class RVCr2(VoiceChangerModel):
                     self.pipeline.pitchExtractor.reset()
                 if hasattr(self.pipeline, "reset_index_state"):
                     self.pipeline.reset_index_state()
+                if hasattr(self.pipeline, "reset_phase_state"):
+                    self.pipeline.reset_phase_state()
                 if self._rms_gain_ema_t is not None:
                     self._rms_gain_ema_t = 0.9 * self._rms_gain_ema_t + 0.1
                 self._last_voicing_conf = None
@@ -795,6 +809,7 @@ class RVCr2(VoiceChangerModel):
                 "index_gate_strength": float(getattr(self.settings, "indexGateStrength", 1.0)),
                 "index_smooth": float(getattr(self.settings, "indexSmooth", 0.35)),
                 "index_search_device": str(getattr(self.settings, "indexSearchDevice", "auto")),
+                "hop_frames_exact": float(audio_in_16k.shape[0]) / float(WINDOW_SIZE),
             }
             if is_native_pipeline
             else {}
