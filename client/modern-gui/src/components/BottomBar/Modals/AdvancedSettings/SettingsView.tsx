@@ -260,6 +260,13 @@ function SettingsView(): JSX.Element {
     });
   };
 
+  const handleExclusiveModeChange = async (val: boolean) => {
+    await appState.serverSetting.updateServerSettings({
+      ...appState.serverSetting.serverSetting,
+      exclusiveMode: val ? 1 : 0
+    });
+  };
+
   const handleLangChange = (lang: LangType) => {
     setLang(lang);
     setLocalLang(lang);
@@ -405,6 +412,15 @@ function SettingsView(): JSX.Element {
               onChange={handlePassThroughEffectsChange}
               label={t('passthroughEffectsLabel')}
             />
+
+            <div className="space-y-1.5">
+              <MD3Switch
+                checked={appState.serverSetting.serverSetting.exclusiveMode === 1}
+                onChange={handleExclusiveModeChange}
+                label={t('exclusiveModeLabel')}
+              />
+              <p className="pl-1 text-[11px] text-on-surface-variant/75 leading-snug">{t('exclusiveModeHint')}</p>
+            </div>
           </div>
         </div>
       </div>

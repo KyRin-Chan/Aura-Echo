@@ -152,6 +152,7 @@ export const ServerSettingKey = {
     serverMonitorAudioGain: "serverMonitorAudioGain",
     asioInputChannel: "asioInputChannel",
     asioOutputChannel: "asioOutputChannel",
+    exclusiveMode: "exclusiveMode",
     echoCancel: "echoCancel",
     noiseSuppression: "noiseSuppression",
     noiseSuppression2: "noiseSuppression2",
@@ -255,6 +256,7 @@ export type VoiceChangerServerSetting = {
     serverMonitorAudioGain: number;
     asioInputChannel: number;
     asioOutputChannel: number;
+    exclusiveMode: number;
     echoCancel: boolean;
     noiseSuppression: boolean;
     noiseSuppression2: boolean;
@@ -452,6 +454,7 @@ export const DefaultServerSetting: ServerInfo = {
     serverMonitorAudioGain: 1.0,
     asioInputChannel: -1,
     asioOutputChannel: -1,
+    exclusiveMode: 0,
     echoCancel: false,
     noiseSuppression: false,
     noiseSuppression2: false,

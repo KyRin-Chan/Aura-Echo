@@ -92,10 +92,12 @@ class VoiceChangerV2:
             self.vcmodel.set_audio_effects_manager(manager)
 
     def _warmup_post_sola(self, audio: torch.Tensor) -> None:
-        """Warm up SOLA conv1d kernels and GPU post-formant filter without touching CPU effects/mixer."""
+        """Warm up SOLA conv1d kernels, coherence lerp, post-RMS, and post-formant filter without touching CPU effects/mixer."""
         if audio is None or audio.numel() == 0:
             return
+        pre_sola_len = int(audio.shape[0])
         needed_conv = self.crossfade_frame + self.sola_search_frame
+        coherence = None
         if self.sola_buffer is not None and self.sola_ones is not None and needed_conv > 0:
             if audio.shape[0] < needed_conv:
                 conv_in_1d = F.pad(audio, (0, needed_conv - audio.shape[0]))
@@ -104,18 +106,34 @@ class VoiceChangerV2:
             conv_input = conv_in_1d[None, None, :]
             cor_nom = F.conv1d(conv_input, self.sola_buffer[None, None, :])
             cor_den = torch.sqrt(F.conv1d(conv_input ** 2, self.sola_ones) + 1e-8)
-            _ = torch.argmax(cor_nom[0, 0] / cor_den[0, 0])
+            scores = cor_nom[0, 0] / cor_den[0, 0]
+            sola_sum_sq = torch.dot(self.sola_buffer, self.sola_buffer)
+            sola_l2 = torch.sqrt(sola_sum_sq + 1e-8)
+            norm_scores = scores / sola_l2
+            offsets_f = self._sola_offsets[: norm_scores.shape[0]]
+            dist_frac = offsets_f / float(max(1, self.sola_search_frame))
+            best_offset = torch.argmax(norm_scores - 0.08 * (dist_frac * dist_frac))
+            corr_peak = torch.clamp(norm_scores[best_offset], 0.0, 1.0)
+            coherence = torch.clamp((corr_peak - 0.25) / 0.50, 0.0, 1.0)
 
         out_block_frame = self._compute_out_block_size(self.block_frame)
         needed_out = out_block_frame + self.crossfade_frame
         if audio.shape[0] < needed_out:
-            mixed = F.pad(audio, (0, needed_out - audio.shape[0]))[: out_block_frame]
+            audio_pad = F.pad(audio, (0, needed_out - audio.shape[0]))
         else:
-            mixed = audio[: out_block_frame]
+            audio_pad = audio
+        if coherence is not None and self.sola_buffer is not None and self.crossfade_frame > 0:
+            win_in = torch.lerp(self.fade_in_power_window, self.fade_in_window, coherence)
+            win_out = torch.lerp(self.fade_out_power_window, self.fade_out_window, coherence)
+            _ = audio_pad[: self.crossfade_frame] * win_in + self.sola_buffer * win_out
+        mixed = audio_pad[: out_block_frame]
+        voicing_gate = self._extract_voicing_gate(0, out_block_frame, pre_sola_len)
         if self.vcmodel is not None and getattr(type(self.vcmodel), "apply_post_sola_rms", None) is not None:
-            mixed = self.vcmodel.apply_post_sola_rms(mixed, 0, out_block_frame, int(audio.shape[0]))
+            mixed = self.vcmodel.apply_post_sola_rms(
+                mixed, 0, out_block_frame, pre_sola_len, voicing_conf=voicing_gate
+            )
         if self.vcmodel is not None and hasattr(self.vcmodel, "formant_filter") and self.vcmodel.formant_filter is not None:
-            _ = self.vcmodel.formant_filter.apply_post(mixed)
+            _ = self.vcmodel.formant_filter.apply_post(mixed, voicing_conf=voicing_gate)
 
     def warmup(self, step: int = 5, total: int = 5) -> None:
         if self._suppress_warmup > 0 or self.vcmodel is None:
@@ -263,7 +281,7 @@ class VoiceChangerV2:
                 self.warmup(step=5, total=5)
             elif key == 'f0Detector':
                 self.warmup(step=2, total=2)
-            elif key in {'serverReadChunkSize', 'extraConvertSize', 'crossFadeOverlapSize', 'silenceFront', 'inputSampleRate', 'outputSampleRate', 'formantShift', 'indexRatio', 'lookaheadSize'}:
+            elif key in {'serverReadChunkSize', 'extraConvertSize', 'crossFadeOverlapSize', 'silenceFront', 'inputSampleRate', 'outputSampleRate', 'formantShift', 'lookaheadSize'}:
                 self.warmup(step=1, total=1)
 
     def _generate_strength(self):
@@ -633,7 +651,10 @@ class VoiceChangerV2:
                 audio_in, sample_rate=self.settings.inputSampleRate
             )
         if hasattr(self.vcmodel, "feed_context"):
-            self.vcmodel.feed_context(audio_in)
+            try:
+                self.vcmodel.feed_context(audio_in, preserve_speech_state=True)
+            except TypeError:
+                self.vcmodel.feed_context(audio_in)
 
         out_block_size = self._compute_out_block_size(block_size)
         mixed_np = self._flush_silence_sola_np(out_block_size)

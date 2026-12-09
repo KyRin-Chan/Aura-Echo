@@ -124,7 +124,7 @@ class Pipeline:
 
         self.settings = None
         self.last_f0_smoothed: Optional[torch.Tensor | float] = None
-        self._nsf_phase: float = 0.0
+        self._nsf_phase: torch.Tensor = torch.zeros(1, device=self.device, dtype=torch.float32)
         self._online_src_log2_ema: Optional[float] = None
         self._online_src_voiced_frames: int = 0
         self._online_src_cfg_key: Optional[tuple] = None
@@ -168,9 +168,26 @@ class Pipeline:
         self._online_src_voiced_frames = 0
         self._online_src_cfg_key = None
 
+    def _get_nsf_phase_tensor(self, device: Optional[torch.device] = None) -> torch.Tensor:
+        target_dev = device or getattr(self, "device", torch.device("cpu"))
+        val = getattr(self, "_nsf_phase", None)
+        if isinstance(val, torch.Tensor) and val.numel() == 1:
+            t = val.detach().to(device=target_dev, dtype=torch.float32).reshape(1)
+            self._nsf_phase = t
+            return t
+        t = torch.tensor([float(val or 0.0)], device=target_dev, dtype=torch.float32)
+        self._nsf_phase = t
+        return t
+
     def reset_phase_state(self) -> None:
         """Reset cross-chunk NSF harmonic phase accumulator."""
-        self._nsf_phase = 0.0
+        val = getattr(self, "_nsf_phase", None)
+        if isinstance(val, torch.Tensor) and val.numel() == 1:
+            val.zero_()
+            self._nsf_phase = val.reshape(1)
+        else:
+            target_dev = getattr(self, "device", torch.device("cpu"))
+            self._nsf_phase = torch.zeros(1, device=target_dev, dtype=torch.float32)
 
     def getPipelineInfo(self):
         inferencerInfo = self.inferencer.getInferencerInfo() if self.inferencer else {}
@@ -1173,11 +1190,7 @@ class Pipeline:
                 t.record("mid-precess")
 
                 if self.use_f0 and getattr(self.inferencer, "supports_init_phase", False):
-                    init_phase_t = torch.tensor(
-                        [float(getattr(self, "_nsf_phase", 0.0))],
-                        device=self.device,
-                        dtype=torch.float32,
-                    )
+                    init_phase_t = self._get_nsf_phase_tensor(self.device)
                     out = self.inferencer.infer(
                         feats_in,
                         p_len,
@@ -1213,10 +1226,15 @@ class Pipeline:
                         frame_sec = float(self.model_window) / float(max(1, self.model_sr))
                         n_full = min(int(math.floor(float(hop_frames_exact))), n_seg)
                         frac = max(0.0, float(hop_frames_exact) - float(n_full))
-                        phase_delta = float(f0_seg[:n_full].sum().item()) * frame_sec if n_full > 0 else 0.0
+                        delta_t = (
+                            f0_seg[:n_full].sum() * frame_sec
+                            if n_full > 0
+                            else torch.zeros((), device=f0_seg.device, dtype=torch.float32)
+                        )
                         if frac > 1e-6 and n_full < n_seg:
-                            phase_delta += frac * float(f0_seg[n_full].item()) * frame_sec
-                        self._nsf_phase = (float(getattr(self, "_nsf_phase", 0.0)) + phase_delta) % 1.0
+                            delta_t = delta_t + f0_seg[n_full] * (frac * frame_sec)
+                        cur_phase = self._get_nsf_phase_tensor(f0_seg.device)
+                        self._nsf_phase = torch.remainder(cur_phase + delta_t.reshape(1), 1.0).detach()
                 t.record("infer")
 
                 target_sr = int(output_sr) if (output_sr is not None and int(output_sr) > 0) else int(self.model_sr)

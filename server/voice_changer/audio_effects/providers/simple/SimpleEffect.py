@@ -230,14 +230,20 @@ class SimpleEffect(AudioEffect):
         frequency = min(max(float(self.parameters.get("frequency", 3000.0)), 20.0), sr * 0.4)
         drive = min(max(float(self.parameters.get("drive", 2.0)), 0.5), 8.0)
         mix = min(max(float(self.parameters.get("mix", 0.3)), 0.0), 2.0)
+        if mix <= 1e-6:
+            return audio_np
         character = min(max(float(self.parameters.get("character", 0.4)), 0.0), 1.0)
         self._update_exciter_shaper(drive, 0.8 * character)
 
         upper = min(max(0.25 * sr, 1.5 * frequency), 0.45 * sr)
-        sos_pre = np.vstack([
-            self._get_butter_sos("exc_hp", frequency, "highpass", sr, order=4),
-            self._get_butter_sos("exc_lp", upper, "lowpass", sr, order=2),
-        ])
+        pre_key = ("exc_pre", round(frequency, 2), round(upper, 2), sr)
+        sos_pre = self._sos_cache.get(pre_key)
+        if sos_pre is None:
+            sos_pre = np.vstack([
+                self._get_butter_sos("exc_hp", frequency, "highpass", sr, order=4),
+                self._get_butter_sos("exc_lp", upper, "lowpass", sr, order=2),
+            ])
+            self._sos_cache[pre_key] = sos_pre
         if self._exc_pre_zi is None or self._exc_pre_zi.shape[0] != sos_pre.shape[0]:
             self._exc_pre_zi = np.zeros((sos_pre.shape[0], 2))
         band, self._exc_pre_zi = scipy.signal.sosfilt(
@@ -247,22 +253,30 @@ class SimpleEffect(AudioEffect):
         sub_len = max(1, int(round(sr * 0.001)))
         n_subs = -(-n // sub_len)
         abs_b = np.abs(band)
-        pad = n_subs * sub_len - n
-        if pad:
-            abs_b = np.concatenate([abs_b, np.zeros(pad)])
-        peaks = abs_b.reshape(n_subs, sub_len).max(axis=1)
         dt = sub_len / sr
         g_att, g_rel = math.exp(-dt / 0.001), math.exp(-dt / 0.050)
-        knots = np.empty(n_subs + 1)
-        knots[0] = env = self._exc_env
-        for i in range(n_subs):
-            pk = float(peaks[i])
-            c = g_att if pk > env else g_rel
-            env = c * env + (1.0 - c) * pk
-            knots[i + 1] = env
-        self._exc_env = env
-        knot_x = np.minimum(np.arange(n_subs + 1) * sub_len, n).astype(np.float64)
-        envelope = np.maximum(np.interp(np.arange(n, dtype=np.float64), knot_x, knots), _EXC_ENV_FLOOR)
+        if float(np.max(abs_b)) < _EXC_ENV_FLOOR * 0.25 and self._exc_env <= _EXC_ENV_FLOOR:
+            self._exc_env *= g_rel ** n_subs
+            envelope = np.full(n, _EXC_ENV_FLOOR, dtype=np.float64)
+        else:
+            pad = n_subs * sub_len - n
+            if pad:
+                abs_b = np.concatenate([abs_b, np.zeros(pad)])
+            peaks = abs_b.reshape(n_subs, sub_len).max(axis=1)
+            one_m_att = 1.0 - g_att
+            one_m_rel = 1.0 - g_rel
+            env = self._exc_env
+            knots_list = [env]
+            for pk in peaks.tolist():
+                if pk > env:
+                    env = g_att * env + one_m_att * pk
+                else:
+                    env = g_rel * env + one_m_rel * pk
+                knots_list.append(env)
+            self._exc_env = env
+            knots = np.asarray(knots_list, dtype=np.float64)
+            knot_x = np.minimum(np.arange(n_subs + 1, dtype=np.float64) * sub_len, float(n))
+            envelope = np.maximum(np.interp(np.arange(n, dtype=np.float64), knot_x, knots), _EXC_ENV_FLOOR)
 
         u = band * (drive / envelope)
         G = self._exc_G(u)

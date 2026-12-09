@@ -160,6 +160,7 @@ class TestAudioFeeder:
         self._orig_audio: Optional[np.ndarray] = None
         self._orig_sr: int = 48000
         self._play_audio: Optional[np.ndarray] = None
+        self._total_samples: int = 0
         self._play_sr: int = 48000
         self._filename: str = ""
         self._cursor: int = 0
@@ -170,19 +171,42 @@ class TestAudioFeeder:
     def is_playing(self) -> bool:
         return self._playing
 
-    def _status_unlocked(self) -> dict:
-        loaded = self._play_audio is not None and self._play_audio.size > 0
-        total = int(self._play_audio.shape[0]) if loaded else 0
-        sr = int(self._play_sr)
+    @staticmethod
+    def _build_status(
+        play_audio: Optional[np.ndarray],
+        total: int,
+        sr: int,
+        cursor: int,
+        filename: str,
+        orig_sr: int,
+        playing: bool,
+        loop: bool,
+    ) -> dict:
+        loaded = play_audio is not None and total > 0
+        eff_total = max(0, int(total)) if loaded else 0
+        eff_sr = int(sr)
+        eff_cursor = max(0, min(int(cursor), eff_total))
         return {
             "loaded": loaded,
-            "filename": self._filename if loaded else "",
-            "duration": float(total / sr) if loaded and sr > 0 else 0.0,
-            "position": float(min(self._cursor, total) / sr) if loaded and sr > 0 else 0.0,
-            "sample_rate": int(self._orig_sr) if loaded else 0,
-            "is_playing": bool(self._playing and loaded),
-            "loop": bool(self._loop),
+            "filename": filename if loaded else "",
+            "duration": float(eff_total / eff_sr) if loaded and eff_sr > 0 else 0.0,
+            "position": float(eff_cursor / eff_sr) if loaded and eff_sr > 0 else 0.0,
+            "sample_rate": int(orig_sr) if loaded else 0,
+            "is_playing": bool(playing and loaded),
+            "loop": bool(loop),
         }
+
+    def _status_unlocked(self) -> dict:
+        return self._build_status(
+            self._play_audio,
+            self._total_samples,
+            self._play_sr,
+            self._cursor,
+            self._filename,
+            self._orig_sr,
+            self._playing,
+            self._loop,
+        )
 
     def load(self, audio: np.ndarray, sr: int, filename: str, target_sr: int) -> dict:
         mono = np.asarray(audio, dtype=np.float32).reshape(-1)
@@ -201,6 +225,7 @@ class TestAudioFeeder:
             self._orig_audio = mono
             self._orig_sr = src_sr
             self._play_audio = play_audio
+            self._total_samples = int(play_audio.shape[0]) if play_audio is not None else 0
             self._play_sr = dst_sr
             self._filename = filename
             self._cursor = 0
@@ -233,6 +258,7 @@ class TestAudioFeeder:
             # Verify source did not change while resampling outside lock
             if self._orig_audio is orig_audio:
                 self._play_audio = play_audio
+                self._total_samples = int(play_audio.shape[0]) if play_audio is not None else 0
                 self._play_sr = dst_sr
                 self._cursor = min(int(round(pos_sec * dst_sr)), int(play_audio.shape[0]))
 
@@ -273,14 +299,23 @@ class TestAudioFeeder:
         with self._lock:
             self._orig_audio = None
             self._play_audio = None
+            self._total_samples = 0
             self._filename = ""
             self._cursor = 0
             self._playing = False
             return self._status_unlocked()
 
     def get_status(self) -> dict:
-        with self._lock:
-            return self._status_unlocked()
+        # Lock-free atomic attribute snapshot to avoid contending with audio callback read_into()
+        play_audio = self._play_audio
+        total = self._total_samples
+        sr = self._play_sr
+        cursor = self._cursor
+        filename = self._filename
+        orig_sr = self._orig_sr
+        playing = self._playing
+        loop = self._loop
+        return self._build_status(play_audio, total, sr, cursor, filename, orig_sr, playing, loop)
 
     def read_into(self, dst: np.ndarray) -> bool:
         with self._lock:
@@ -322,6 +357,7 @@ class ServerAudio:
         self.performance = [0, 0, 0]
 
         self.stream = None
+        self.input_stream = None
         self.monitor = None
         self.running = False
         self._state_lock = threading.RLock()
@@ -343,7 +379,7 @@ class ServerAudio:
         self._cb_out_buf = np.zeros(16384, dtype=np.float32)
         self._mon_out_buf = np.zeros(16384, dtype=np.float32)
         self._out_xfade_scratch = np.zeros(128, dtype=np.float32)
-        self._mon_xfade_scratch = np.zeros(128, dtype=np.float32)
+        self._mon_xfade_scratch = np.zeros(512, dtype=np.float32)
         self._worker_in_buf = np.zeros(2048, dtype=np.float32)
         self._worker_skip_buf = np.zeros(2048, dtype=np.float32)
         self._aec_lock = threading.Lock()
@@ -354,6 +390,9 @@ class ServerAudio:
         self._fade_in_64 = np.linspace(0.0, 1.0, 64, dtype=np.float32)
         self._fade_out_128 = np.linspace(1.0, 0.0, 128, dtype=np.float32)
         self._xfade_alpha_128 = np.linspace(0.0, 1.0, 128, dtype=np.float32)
+        self._mon_xfade_alpha_512 = (
+            np.sin(0.5 * np.pi * np.linspace(0.0, 1.0, 512, dtype=np.float32)) ** 2
+        ).astype(np.float32)
         self._out_underrun = True
         self._out_last_sample = 0.0
         self._out_has_started = False
@@ -753,6 +792,18 @@ class ServerAudio:
             outdata.fill(0.0)
             logger.exception(e)
 
+    def audio_input_only_callback(self, indata: np.ndarray, frames, times, status):
+        try:
+            if status and getattr(status, "input_overflow", False):
+                self._cb_in_overflows += 1
+            if not self._test_feeder.is_playing:
+                mono = indata[:, 0] if indata.shape[1] == 1 else indata.mean(axis=1)
+                if self.in_ring is not None:
+                    self.in_ring.write(mono)
+                    self._in_event.set()
+        except Exception as e:
+            logger.exception(e)
+
     def audio_output_only_callback(self, outdata: np.ndarray, frames, times, status):
         try:
             self._last_cb_frames = int(frames)
@@ -776,8 +827,8 @@ class ServerAudio:
                 return
 
             # Protect against clock drift between main output and monitor audio devices
-            high_water = max(self._block_frame * 3, int(self._mon_sr * 0.12))
-            target_level = max(self._block_frame, int(self._mon_sr * 0.04))
+            high_water = max(self._block_frame * 4, int(self._mon_sr * 0.25))
+            target_level = max(self._block_frame * 2, int(self._mon_sr * 0.10))
             avail = mon_ring.available()
             xfade_copied = 0
             if avail > high_water:
@@ -786,8 +837,12 @@ class ServerAudio:
 
             got = mon_ring.read_into(buf)
             if xfade_copied > 0 and got > 0:
-                blend_len = min(xfade_copied, got, 128)
-                alpha = np.linspace(0.0, 1.0, blend_len, dtype=np.float32)
+                blend_len = min(xfade_copied, got, 512)
+                alpha = (
+                    self._mon_xfade_alpha_512
+                    if blend_len == 512
+                    else (np.sin(0.5 * np.pi * np.linspace(0.0, 1.0, blend_len, dtype=np.float32)) ** 2).astype(np.float32)
+                )
                 buf[:blend_len] = (
                     buf[:blend_len] * alpha + self._mon_xfade_scratch[:blend_len] * (1.0 - alpha)
                 )
@@ -850,7 +905,7 @@ class ServerAudio:
 
         self.in_ring = Float32RingBuffer(max(block_frame * 8, 32768))
         self.out_ring = Float32RingBuffer(max(block_frame * 8, 32768))
-        self.mon_ring = Float32RingBuffer(max(block_frame * 12, int(self._mon_sr * 0.5))) if has_monitor else None
+        self.mon_ring = Float32RingBuffer(max(block_frame * 12, int(self._mon_sr * 0.6))) if has_monitor else None
 
         comm_active = False
         if use_win_comm_aec:
@@ -944,6 +999,140 @@ class ServerAudio:
             extra_settings=(inputExtraSetting, outputExtraSetting),
         )
 
+    def _open_and_start_primary_streams(
+        self,
+        block_frame: int,
+        inputMaxChannel: int,
+        outputMaxChannel: int,
+        inputExtraSetting,
+        outputExtraSetting,
+        in_dev: int,
+        out_dev: int,
+        sr: int,
+        comm_active: bool,
+        output_exclusive: bool = False,
+    ) -> None:
+        if comm_active:
+            out_stream = self._open_primary_stream(
+                block_frame,
+                inputMaxChannel,
+                outputMaxChannel,
+                inputExtraSetting,
+                outputExtraSetting,
+                in_dev,
+                out_dev,
+                sr,
+                True,
+            )
+            try:
+                out_stream.start()
+                self.stream = out_stream
+                self.input_stream = None
+                return
+            except Exception as e:
+                try:
+                    out_stream.close()
+                except Exception:
+                    pass
+                if not output_exclusive:
+                    raise
+                logger.warning(
+                    f"[ServerAudio] WASAPI exclusive output failed ({e}); falling back to WASAPI shared output."
+                )
+                shared_out = sd.WasapiSettings(exclusive=False, auto_convert=True)
+                out_stream = self._open_primary_stream(
+                    block_frame,
+                    inputMaxChannel,
+                    outputMaxChannel,
+                    inputExtraSetting,
+                    shared_out,
+                    in_dev,
+                    out_dev,
+                    sr,
+                    True,
+                )
+                out_stream.start()
+                self.stream = out_stream
+                self.input_stream = None
+                return
+
+        if output_exclusive:
+            out_stream = None
+            in_stream = None
+            try:
+                # Split async input/output streams require a 1-block cushion floor to absorb clock/thread jitter.
+                self._out_min_cushion = block_frame
+                self._out_target_cushion = block_frame
+                out_stream = sd.OutputStream(
+                    callback=self.audio_output_only_callback,
+                    latency='low',
+                    dtype="float32",
+                    device=out_dev,
+                    blocksize=block_frame,
+                    samplerate=sr,
+                    channels=outputMaxChannel,
+                    extra_settings=outputExtraSetting,
+                )
+                in_stream = sd.InputStream(
+                    callback=self.audio_input_only_callback,
+                    latency='low',
+                    dtype="float32",
+                    device=in_dev,
+                    blocksize=block_frame,
+                    samplerate=sr,
+                    channels=inputMaxChannel,
+                    extra_settings=inputExtraSetting,
+                )
+                out_stream.start()
+                in_stream.start()
+                self.stream = out_stream
+                self.input_stream = in_stream
+                logger.info("[ServerAudio] Started split streams with WASAPI exclusive main output and shared input.")
+                return
+            except Exception as e:
+                for st in (in_stream, out_stream):
+                    if st is not None:
+                        try:
+                            st.close()
+                        except Exception:
+                            pass
+                self._out_min_cushion = 0
+                self._out_target_cushion = 0
+                logger.warning(
+                    f"[ServerAudio] WASAPI exclusive output failed ({e}); falling back to WASAPI shared duplex mode."
+                )
+                shared_out = sd.WasapiSettings(exclusive=False, auto_convert=True)
+                duplex = self._open_primary_stream(
+                    block_frame,
+                    inputMaxChannel,
+                    outputMaxChannel,
+                    inputExtraSetting,
+                    shared_out,
+                    in_dev,
+                    out_dev,
+                    sr,
+                    False,
+                )
+                duplex.start()
+                self.stream = duplex
+                self.input_stream = None
+                return
+
+        duplex = self._open_primary_stream(
+            block_frame,
+            inputMaxChannel,
+            outputMaxChannel,
+            inputExtraSetting,
+            outputExtraSetting,
+            in_dev,
+            out_dev,
+            sr,
+            False,
+        )
+        duplex.start()
+        self.stream = duplex
+        self.input_stream = None
+
     def run_no_monitor(
         self,
         block_frame: int,
@@ -956,6 +1145,7 @@ class ServerAudio:
         sampleRate: Optional[int] = None,
         inputDeviceName: Optional[str] = None,
         useWinCommAec: bool = False,
+        outputExclusive: bool = False,
     ):
         in_dev = self.settings.serverInputDeviceId if inputDeviceId is None else inputDeviceId
         out_dev = self.settings.serverOutputDeviceId if outputDeviceId is None else outputDeviceId
@@ -968,7 +1158,7 @@ class ServerAudio:
             use_win_comm_aec=useWinCommAec,
         )
         with PORTAUDIO_LOCK:
-            self.stream = self._open_primary_stream(
+            self._open_and_start_primary_streams(
                 block_frame,
                 inputMaxChannel,
                 outputMaxChannel,
@@ -978,8 +1168,8 @@ class ServerAudio:
                 out_dev,
                 sr,
                 comm_active,
+                output_exclusive=outputExclusive,
             )
-            self.stream.start()
 
     def run_with_monitor(
         self,
@@ -996,6 +1186,7 @@ class ServerAudio:
         sampleRate: Optional[int] = None,
         inputDeviceName: Optional[str] = None,
         useWinCommAec: bool = False,
+        outputExclusive: bool = False,
     ):
         in_dev = self.settings.serverInputDeviceId if inputDeviceId is None else inputDeviceId
         out_dev = self.settings.serverOutputDeviceId if outputDeviceId is None else outputDeviceId
@@ -1011,7 +1202,7 @@ class ServerAudio:
             use_win_comm_aec=useWinCommAec,
         )
         with PORTAUDIO_LOCK:
-            self.stream = self._open_primary_stream(
+            self._open_and_start_primary_streams(
                 block_frame,
                 inputMaxChannel,
                 outputMaxChannel,
@@ -1021,6 +1212,7 @@ class ServerAudio:
                 out_dev,
                 sr,
                 comm_active,
+                output_exclusive=outputExclusive,
             )
             self.monitor = sd.OutputStream(
                 callback=self.audio_monitor_callback,
@@ -1032,7 +1224,6 @@ class ServerAudio:
                 channels=monitorMaxChannel,
                 extra_settings=monitorExtraSetting
             )
-            self.stream.start()
             self.monitor.start()
 
     def stop(self):
@@ -1052,8 +1243,13 @@ class ServerAudio:
                 except Exception:
                     pass
 
-            if self.stream is not None or self.monitor is not None:
+            if self.stream is not None or self.input_stream is not None or self.monitor is not None:
                 with PORTAUDIO_LOCK:
+                    if self.input_stream is not None:
+                        try:
+                            self.input_stream.close()
+                        finally:
+                            self.input_stream = None
                     if self.stream is not None:
                         try:
                             self.stream.close()
@@ -1105,12 +1301,15 @@ class ServerAudio:
                     self.callbacks.emit_to(0, self.performance, ('ERR_GENERIC_SERVER_AUDIO_ERROR', ERR_GENERIC_SERVER_AUDIO_ERROR))
                     return
 
-                wasapiExclusiveMode = bool(self.settings.exclusiveMode)
+                want_output_exclusive = (
+                    bool(self.settings.exclusiveMode)
+                    and "WASAPI" in serverOutputAudioDevice.hostAPI
+                )
 
                 inputChannels = serverInputAudioDevice.maxInputChannels
                 inputExtraSetting = None
                 if serverInputAudioDevice and "WASAPI" in serverInputAudioDevice.hostAPI:
-                    inputExtraSetting = sd.WasapiSettings(exclusive=wasapiExclusiveMode, auto_convert=not wasapiExclusiveMode)
+                    inputExtraSetting = sd.WasapiSettings(exclusive=False, auto_convert=True)
                 elif serverInputAudioDevice and "ASIO" in serverInputAudioDevice.hostAPI and self.settings.asioInputChannel != -1:
                     inputExtraSetting = sd.AsioSettings(channel_selectors=[self.settings.asioInputChannel])
                     inputChannels = 1
@@ -1118,14 +1317,17 @@ class ServerAudio:
                 outputChannels = serverOutputAudioDevice.maxOutputChannels
                 outputExtraSetting = None
                 if serverOutputAudioDevice and "WASAPI" in serverOutputAudioDevice.hostAPI:
-                    outputExtraSetting = sd.WasapiSettings(exclusive=wasapiExclusiveMode, auto_convert=not wasapiExclusiveMode)
+                    outputExtraSetting = sd.WasapiSettings(
+                        exclusive=want_output_exclusive,
+                        auto_convert=not want_output_exclusive,
+                    )
                 elif serverOutputAudioDevice and "ASIO" in serverOutputAudioDevice.hostAPI and self.settings.asioOutputChannel != -1:
                     outputExtraSetting = sd.AsioSettings(channel_selectors=[self.settings.asioOutputChannel])
                     outputChannels = 1
 
                 monitorExtraSetting = None
                 if serverMonitorAudioDevice and "WASAPI" in serverMonitorAudioDevice.hostAPI:
-                    monitorExtraSetting = sd.WasapiSettings(exclusive=wasapiExclusiveMode, auto_convert=not wasapiExclusiveMode)
+                    monitorExtraSetting = sd.WasapiSettings(exclusive=False, auto_convert=True)
 
                 logger.info("Devices:")
                 logger.info(f"  [Input]: {serverInputAudioDevice} {inputExtraSetting}")
@@ -1137,7 +1339,7 @@ class ServerAudio:
                 self.settings.serverOutputAudioSampleRate = sample_rate
                 self.settings.serverMonitorAudioSampleRate = sample_rate
 
-                if "WASAPI" not in serverInputAudioDevice.hostAPI and not wasapiExclusiveMode:
+                if "WASAPI" not in serverInputAudioDevice.hostAPI:
                     inputAudioSampleRateAvailable = checkSamplingRate(input_dev_id, sample_rate, "input")
                     outputAudioSampleRateAvailable = checkSamplingRate(output_dev_id, sample_rate, "output")
                     monitorAudioSampleRateAvailable = checkSamplingRate(monitor_dev_id, sample_rate, "output") if serverMonitorAudioDevice else True
@@ -1180,11 +1382,10 @@ class ServerAudio:
                     sys.platform == "win32"
                     and want_echo_cancel
                     and "ASIO" not in serverInputAudioDevice.hostAPI
-                    and not wasapiExclusiveMode
                 )
                 if want_echo_cancel and not use_win_aec:
                     logger.warning(
-                        "[ServerAudio] Windows native AEC requires Windows shared mode (non-ASIO, non-exclusive); "
+                        "[ServerAudio] Windows native AEC requires Windows shared capture (non-ASIO); "
                         "echo cancellation disabled for current driver/mode."
                     )
 
@@ -1201,6 +1402,7 @@ class ServerAudio:
                             sampleRate=sample_rate,
                             inputDeviceName=serverInputAudioDevice.name,
                             useWinCommAec=use_win_aec,
+                            outputExclusive=want_output_exclusive,
                         )
                     else:
                         self.run_with_monitor(
@@ -1217,6 +1419,7 @@ class ServerAudio:
                             sampleRate=sample_rate,
                             inputDeviceName=serverInputAudioDevice.name,
                             useWinCommAec=use_win_aec,
+                            outputExclusive=want_output_exclusive,
                         )
                     self.running = True
                     self.settings.serverAudioStated = 1

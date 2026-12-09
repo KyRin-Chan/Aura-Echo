@@ -6635,6 +6635,278 @@ class TestAudioPipelineQuality(unittest.TestCase):
         vc.process_audio(np.zeros(block, dtype=np.float32))
         self.assertEqual(vc._last_sola_offset, 384)
 
+    def test_nsf_phase_on_device_tensor_no_item_sync_and_offline_preserve(self):
+        from types import SimpleNamespace
+        from voice_changer.RVC.pipeline.Pipeline import Pipeline
+
+        pipe = Pipeline.__new__(Pipeline)
+        pipe.device = torch.device("cpu")
+        pipe.dtype = torch.float32
+        pipe.use_f0 = True
+        pipe.use_index = False
+        pipe.model_sr = 32000
+        pipe.model_window = 320
+        pipe._executor = None
+        pipe._pitch_stream = None
+        pipe._embedder_stream = None
+        pipe._infer_stream = None
+        pipe._cached_plen_val = None
+        pipe._cached_plen_tensor = None
+        pipe._cached_sid_val = None
+        pipe._cached_sid_tensor = None
+        pipe._formant_resamplers = {}
+        pipe._online_src_log2_ema = None
+        pipe._online_src_voiced_frames = 0
+        pipe._online_src_cfg_key = None
+        pipe.audio_effects_manager = None
+        pipe.last_f0_smoothed = None
+        pipe._nsf_phase = torch.zeros(1, device=pipe.device, dtype=torch.float32)
+
+        embedder = MagicMock()
+        embedder.extract_features.side_effect = lambda audio_emb, *a, **kw: torch.zeros(1, 5, 768, dtype=torch.float32)
+        pitch_extractor = MagicMock()
+        pitch_extractor.extract_with_confidence.side_effect = lambda audio, *a, **kw: (
+            torch.full((10,), 220.0, dtype=torch.float32),
+            torch.full((10,), 0.9, dtype=torch.float32),
+        )
+        captured_phases = []
+
+        class StubInferencer:
+            supports_init_phase = True
+
+            def infer(self, feats, p_len, pitch, pitchf, sid, skip_head, return_length, formant_length, init_phase=None):
+                captured_phases.append(init_phase.clone())
+                return torch.zeros(return_length * 320, dtype=torch.float32)
+
+        pipe.embedder = embedder
+        pipe.pitchExtractor = pitch_extractor
+        pipe.inferencer = StubInferencer()
+
+        with patch.object(Pipeline, "_get_cached_plen", side_effect=lambda n: torch.tensor([n], dtype=torch.int64)), patch.object(
+            Pipeline, "_get_cached_sid", side_effect=lambda s: torch.tensor([s], dtype=torch.int64)
+        ):
+            pipe._executor = __import__("concurrent.futures").futures.ThreadPoolExecutor(max_workers=1)
+            try:
+                audio = torch.zeros(10 * 160, dtype=torch.float32)
+                pitch = torch.zeros(11, dtype=torch.int64)
+                pitchf = torch.zeros(11, dtype=torch.float32)
+                vc_buf = torch.zeros(11, dtype=torch.float32)
+                pipe.exec(
+                    0, audio, pitch, pitchf, 0.0, 0.0, 10, 0, 12, False, 6, 4, 0.3,
+                    pitch_hop_frames=2, hop_frames_exact=2.0, voicing_conf=vc_buf,
+                )
+                self.assertIsInstance(pipe._nsf_phase, torch.Tensor)
+                # 220 Hz * 2 frames * 0.01s = 4.4 -> 0.4 mod 1
+                self.assertAlmostEqual(float(pipe._nsf_phase.item()), 0.4, places=5)
+                self.assertAlmostEqual(float(captured_phases[0].item()), 0.0, places=5)
+
+                pipe.exec(
+                    0, audio, pitch, pitchf, 0.0, 0.0, 10, 0, 12, False, 6, 4, 0.3,
+                    pitch_hop_frames=2, hop_frames_exact=2.0, voicing_conf=vc_buf,
+                )
+                self.assertAlmostEqual(float(captured_phases[1].item()), 0.4, places=5)
+                self.assertAlmostEqual(float(pipe._nsf_phase.item()), 0.8, places=5)
+            finally:
+                pipe._executor.shutdown(wait=True)
+
+        # Verify convert_offline preserves live _nsf_phase tensor
+        settings = VoiceChangerSettings()
+        slot = RVCModelSlot(samplingRate=32000, f0=True)
+        rvc = RVCr2(slot, settings)
+        rvc.pipeline = pipe
+        rvc.convert_feature_size_16k = 10
+        rvc.skip_head = 6
+        rvc.return_length = 4
+        rvc.silence_front = 0
+        rvc.output_sample_rate = 32000
+        live_phase_val = float(pipe._nsf_phase.item())
+        pipe.exec = MagicMock(return_value=torch.zeros(4 * 320, dtype=torch.float32))
+        rvc.convert_offline(np.zeros(1600, dtype=np.float32), 16000)
+        self.assertIsInstance(pipe._nsf_phase, torch.Tensor)
+        self.assertAlmostEqual(float(pipe._nsf_phase.item()), live_phase_val, places=5)
+
+        pipe.reset_phase_state()
+        self.assertIsInstance(pipe._nsf_phase, torch.Tensor)
+        self.assertAlmostEqual(float(pipe._nsf_phase.item()), 0.0, places=6)
+
+    def test_index_ratio_skips_warmup_and_warmup_defers_rms_for_post_sola(self):
+        settings = VoiceChangerSettings()
+        settings.inputSampleRate = 48000
+        settings.outputSampleRate = 48000
+        settings.serverReadChunkSize = 24
+        settings.extraConvertSize = 0.1
+        settings.crossFadeOverlapSize = 0.04
+
+        slot = RVCModelSlot(samplingRate=48000, f0=True)
+        rvc = RVCr2(slot, settings)
+        stub_pipeline = self._make_stub_pipeline(48000)
+
+        vc = VoiceChangerV2(settings)
+        with patch("voice_changer.RVC.RVCr2.createPipeline", return_value=stub_pipeline):
+            vc.initialize(rvc)
+
+        # indexRatio change must NOT trigger lock-holding warmup
+        with patch.object(vc, "warmup") as mock_warmup:
+            settings.indexRatio = 0.72
+            vc.update_settings("indexRatio", 0.72, 0.3)
+            mock_warmup.assert_not_called()
+
+        # RVCr2.warmup with on_audio_out passes defer_rms_envelope=True so _last_rms_ref_16k is available
+        observed_refs = []
+        orig_apply = rvc.apply_post_sola_rms
+
+        def _spy_apply(mixed, sola_offset, out_block_size, pre_sola_len, voicing_conf=None):
+            observed_refs.append(rvc._last_rms_ref_16k is not None)
+            return orig_apply(mixed, sola_offset, out_block_size, pre_sola_len, voicing_conf=voicing_conf)
+
+        with patch.object(rvc, "apply_post_sola_rms", side_effect=_spy_apply):
+            vc.warmup(step=1, total=1)
+
+        self.assertEqual(observed_refs, [True])
+
+    def test_peak_limiter_fast_path_and_exciter_cached_sos_consistency(self):
+        from voice_changer.audio_effects.providers.simple.SimpleEffect import SimpleEffect
+
+        sr = 48000
+        limiter = StatefulPeakLimiter(threshold=0.85, ceiling=0.98)
+        quiet = 0.4 * np.sin(2.0 * math.pi * 440.0 * np.arange(1024, dtype=np.float32) / sr)
+        out_q = limiter.process(quiet, sr)
+        self.assertIs(out_q, quiet)
+        self.assertLessEqual(limiter._env, 0.45)
+
+        exc = SimpleEffect("exciter", "output")
+        exc.set_parameters({"frequency": 3000.0, "drive": 2.0, "mix": 0.3, "character": 0.4})
+        t = np.arange(sr // 2, dtype=np.float32) / sr
+        sig = (0.15 * np.sin(2.0 * math.pi * 3500.0 * t)).astype(np.float32)
+        _ = exc.process_numpy(sig[:4800], sr)
+        self.assertTrue(any(isinstance(k, tuple) and k[0] == "exc_pre" for k in exc._sos_cache.keys()))
+
+        silent = np.zeros(480, dtype=np.float32)
+        out_s = exc.process_numpy(silent, sr)
+        self.assertEqual(out_s.shape, silent.shape)
+        self.assertTrue(np.all(np.isfinite(out_s)))
+
+    def test_server_audio_output_only_wasapi_exclusive_fallback_feeder_and_stale_skip(self):
+        from voice_changer.Local.AudioDeviceList import ServerAudioDevice
+        from voice_changer.Local.ServerAudio import ServerAudio, TestAudioFeeder
+
+        # 1. VoiceChangerSettings.exclusiveMode accepts bool/str/int
+        settings = VoiceChangerSettings()
+        for raw, exp in ((True, 1), ("true", 1), ("1", 1), (0, 0), ("false", 0)):
+            settings.exclusiveMode = raw
+            self.assertEqual(settings.exclusiveMode, exp)
+
+        # 2. ServerAudio.start sets exclusive ONLY on output, keeping input & monitor shared and Win AEC allowed
+        settings.exclusiveMode = 1
+        settings.echoCancel = True
+        settings.serverAudioSampleRate = 48000
+        settings.serverReadChunkSize = 24
+        settings.serverInputDeviceId = 1
+        settings.serverOutputDeviceId = 2
+        settings.serverMonitorDeviceId = 3
+
+        in_dev = ServerAudioDevice(index=1, name="Mic", hostAPI="Windows WASAPI", maxInputChannels=2, maxOutputChannels=0, default_samplerate=48000.0)
+        out_dev = ServerAudioDevice(index=2, name="LiteAudio VAC", hostAPI="Windows WASAPI", maxInputChannels=0, maxOutputChannels=2, default_samplerate=48000.0)
+        mon_dev = ServerAudioDevice(index=3, name="Speaker", hostAPI="Windows WASAPI", maxInputChannels=0, maxOutputChannels=2, default_samplerate=48000.0)
+
+        sa = ServerAudio(MagicMock(), settings)
+        captured_kw = {}
+
+        def _fake_run_with_monitor(*args, **kwargs):
+            captured_kw["args"] = args
+            captured_kw["kwargs"] = kwargs
+
+        with (
+            patch("voice_changer.Local.ServerAudio.reinitialize_portaudio"),
+            patch.object(sa, "getServerInputAudioDevice", return_value=in_dev),
+            patch.object(sa, "getServerOutputAudioDevice", side_effect=lambda idx: out_dev if idx == 2 else mon_dev),
+            patch("voice_changer.Local.ServerAudio.sd.WasapiSettings", side_effect=lambda exclusive=False, auto_convert=True: {"exclusive": exclusive, "auto_convert": auto_convert}),
+            patch.object(sa, "run_with_monitor", side_effect=_fake_run_with_monitor),
+        ):
+            sa.start()
+
+        args = captured_kw["args"]
+        kw = captured_kw["kwargs"]
+        self.assertEqual(args[4], {"exclusive": False, "auto_convert": True})   # inputExtraSetting
+        self.assertEqual(args[5], {"exclusive": True, "auto_convert": False})   # outputExtraSetting
+        self.assertEqual(args[6], {"exclusive": False, "auto_convert": True})   # monitorExtraSetting
+        self.assertTrue(kw["useWinCommAec"])
+        self.assertTrue(kw["outputExclusive"])
+
+        # 3. Split exclusive stream opening succeeds -> 1-block cushion floor; fails -> falls back to shared duplex
+        mock_out = MagicMock()
+        mock_in = MagicMock()
+        mock_duplex = MagicMock()
+        with (
+            patch("voice_changer.Local.ServerAudio.sd.OutputStream", return_value=mock_out) as out_cls,
+            patch("voice_changer.Local.ServerAudio.sd.InputStream", return_value=mock_in) as in_cls,
+        ):
+            sa._open_and_start_primary_streams(
+                2048, 2, 2, {"exclusive": False}, {"exclusive": True}, 1, 2, 48000, False, output_exclusive=True
+            )
+            out_cls.assert_called_once()
+            in_cls.assert_called_once()
+            mock_out.start.assert_called_once()
+            mock_in.start.assert_called_once()
+            self.assertEqual(sa._out_min_cushion, 2048)
+            self.assertEqual(sa._out_target_cushion, 2048)
+            self.assertIs(sa.stream, mock_out)
+            self.assertIs(sa.input_stream, mock_in)
+
+        with (
+            patch("voice_changer.Local.ServerAudio.sd.OutputStream", side_effect=RuntimeError("AUDCLNT_E_UNSUPPORTED_FORMAT")),
+            patch("voice_changer.Local.ServerAudio.sd.WasapiSettings", side_effect=lambda exclusive=False, auto_convert=True: {"exclusive": exclusive, "auto_convert": auto_convert}),
+            patch("voice_changer.Local.ServerAudio.sd.Stream", return_value=mock_duplex) as duplex_cls,
+        ):
+            sa._open_and_start_primary_streams(
+                2048, 2, 2, {"exclusive": False}, {"exclusive": True}, 1, 2, 48000, False, output_exclusive=True
+            )
+            duplex_cls.assert_called_once()
+            mock_duplex.start.assert_called_once()
+            self.assertEqual(sa._out_min_cushion, 0)
+            self.assertEqual(sa._out_target_cushion, 0)
+            self.assertIsNone(sa.input_stream)
+
+        # 4. Lock-free TestAudioFeeder.get_status does not touch _lock
+        feeder = TestAudioFeeder()
+        feeder.load(np.ones(4800, dtype=np.float32), 48000, "test.wav", 48000)
+        feeder.play()
+        feeder.seek(0.05)
+        with patch.object(feeder, "_lock") as mock_lock:
+            st = feeder.get_status()
+            mock_lock.__enter__.assert_not_called()
+        self.assertTrue(st["loaded"])
+        self.assertTrue(st["is_playing"])
+        self.assertAlmostEqual(st["position"], 0.05, places=3)
+
+        # 5. Softer stale skip via RVCr2.feed_context(..., preserve_speech_state=True) holds pitch & advances _nsf_phase
+        slot = RVCModelSlot(samplingRate=32000, f0=True)
+        rvc = RVCr2(slot, settings)
+        rvc.input_sample_rate = 16000
+        rvc.resampler_in = torch.nn.Identity()
+        rvc.audio_buffer = torch.zeros(3200, dtype=torch.float32)
+        rvc.convert_buffer = torch.zeros(3200, dtype=torch.float32)
+        rvc._audio_scratch = torch.empty_like(rvc.audio_buffer)
+        rvc._convert_scratch = torch.empty_like(rvc.convert_buffer)
+        rvc.pitch_buffer = torch.full((10,), 100, dtype=torch.int64)
+        rvc.pitchf_buffer = torch.full((10,), 220.0, dtype=torch.float32)
+        rvc.voicing_conf_buffer = torch.full((10,), 0.8, dtype=torch.float32)
+        rvc._pitch_scratch = torch.empty_like(rvc.pitch_buffer)
+        rvc._pitchf_scratch = torch.empty_like(rvc.pitchf_buffer)
+        rvc._voicing_conf_scratch = torch.empty_like(rvc.voicing_conf_buffer)
+        rvc._pitch_sample_acc = 0
+        rvc.pipeline = MagicMock()
+        rvc.pipeline.model_sr = 32000
+        rvc.pipeline.model_window = 320
+        rvc.pipeline._nsf_phase = torch.tensor([0.1], dtype=torch.float32)
+        rvc.pipeline._get_nsf_phase_tensor = lambda dev=None: rvc.pipeline._nsf_phase
+
+        rvc.feed_context(np.zeros(320, dtype=np.float32), preserve_speech_state=True)
+        self.assertTrue(torch.allclose(rvc.pitchf_buffer[-2:], torch.full((2,), 220.0)))
+        self.assertTrue(torch.allclose(rvc.voicing_conf_buffer[-2:], torch.full((2,), 0.4)))
+        # 0.1 + (220 * 2 * 0.01) = 4.5 -> 0.5 mod 1.0
+        self.assertAlmostEqual(float(rvc.pipeline._nsf_phase.item()), 0.5, places=5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

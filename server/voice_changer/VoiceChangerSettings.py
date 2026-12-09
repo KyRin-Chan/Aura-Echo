@@ -358,8 +358,8 @@ class VoiceChangerSettings:
         return self._exclusiveMode
 
     @exclusiveMode.setter
-    def exclusiveMode(self, enabled: str):
-        self._exclusiveMode = int(enabled)
+    def exclusiveMode(self, enabled: Any):
+        self._exclusiveMode = int(_parse_bool(enabled))
 
     @property
     def asioInputChannel(self):

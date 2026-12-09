@@ -447,6 +447,53 @@ class RVCr2(VoiceChangerModel):
             if hasattr(self.pipeline.pitchExtractor, "reset"):
                 self.pipeline.pitchExtractor.reset()
 
+    def _shift_pitch_buffers_hold(self, pitch_hop_frames: int) -> None:
+        if self.pitch_buffer is None or self.pitchf_buffer is None:
+            return
+        hop = min(max(0, pitch_hop_frames), self.pitchf_buffer.shape[0])
+        if hop > 0:
+            keep = self.pitchf_buffer.shape[0] - hop
+            if keep > 0:
+                if self._pitch_scratch is not None:
+                    self._pitch_scratch[:keep].copy_(self.pitch_buffer[hop:])
+                    self.pitch_buffer[:keep].copy_(self._pitch_scratch[:keep])
+                else:
+                    self.pitch_buffer[:keep] = self.pitch_buffer[hop:].detach().clone()
+                if self._pitchf_scratch is not None:
+                    self._pitchf_scratch[:keep].copy_(self.pitchf_buffer[hop:])
+                    self.pitchf_buffer[:keep].copy_(self._pitchf_scratch[:keep])
+                else:
+                    self.pitchf_buffer[:keep] = self.pitchf_buffer[hop:].detach().clone()
+                if self.voicing_conf_buffer is not None:
+                    if self._voicing_conf_scratch is not None:
+                        self._voicing_conf_scratch[:keep].copy_(self.voicing_conf_buffer[hop:])
+                        self.voicing_conf_buffer[:keep].copy_(self._voicing_conf_scratch[:keep])
+                    else:
+                        self.voicing_conf_buffer[:keep] = self.voicing_conf_buffer[hop:].detach().clone()
+
+                last_pitch = self.pitch_buffer[keep - 1 : keep]
+                last_pitchf = self.pitchf_buffer[keep - 1 : keep]
+                self.pitch_buffer[-hop:].copy_(last_pitch.expand(hop))
+                self.pitchf_buffer[-hop:].copy_(last_pitchf.expand(hop))
+                if self.voicing_conf_buffer is not None:
+                    last_conf = self.voicing_conf_buffer[keep - 1 : keep]
+                    self.voicing_conf_buffer[-hop:].copy_(last_conf.expand(hop) * 0.5)
+
+                if self.pipeline is not None and getattr(self.slotInfo, "f0", True):
+                    model_sr = int(getattr(self.pipeline, "model_sr", 0) or getattr(self.slotInfo, "samplingRate", 32000) or 32000)
+                    model_win = int(getattr(self.pipeline, "model_window", 0) or max(1, model_sr // 100))
+                    frame_sec = float(model_win) / float(max(1, model_sr))
+                    delta_t = last_pitchf.float().reshape(1) * (float(hop) * frame_sec)
+                    if hasattr(self.pipeline, "_get_nsf_phase_tensor"):
+                        cur_phase = self.pipeline._get_nsf_phase_tensor(last_pitchf.device)
+                        self.pipeline._nsf_phase = torch.remainder(cur_phase + delta_t.to(device=cur_phase.device), 1.0).detach()
+            else:
+                self.pitch_buffer[-hop:].zero_()
+                self.pitchf_buffer[-hop:].zero_()
+                if self.voicing_conf_buffer is not None:
+                    self.voicing_conf_buffer[-hop:].zero_()
+        self._last_tail_voiced_ratio = None
+
     def _prepare_16k_input(self, audio_in: AudioInOutFloat) -> tuple[torch.Tensor, int]:
         if isinstance(audio_in, torch.Tensor):
             audio_np = audio_in.detach().cpu().numpy()
@@ -463,14 +510,17 @@ class RVCr2(VoiceChangerModel):
 
         return audio_in_16k, pitch_hop_frames
 
-    def feed_context(self, audio_in: AudioInOutFloat) -> None:
+    def feed_context(self, audio_in: AudioInOutFloat, preserve_speech_state: bool = False) -> None:
         """Advance resampler/conversion context buffers when a chunk's inference is skipped."""
         if self.pipeline is None or self.resampler_in is None:
             return
         audio_in_16k, pitch_hop_frames = self._prepare_16k_input(audio_in)
         circular_write(audio_in_16k, self.audio_buffer, scratch=self._audio_scratch)
         circular_write(audio_in_16k, self.convert_buffer, scratch=self._convert_scratch)
-        self._shift_pitch_buffers_zero(pitch_hop_frames)
+        if preserve_speech_state:
+            self._shift_pitch_buffers_hold(pitch_hop_frames)
+        else:
+            self._shift_pitch_buffers_zero(pitch_hop_frames)
 
     @torch.no_grad()
     def convert_offline(
@@ -580,6 +630,8 @@ class RVCr2(VoiceChangerModel):
         saved_last_f0 = self.pipeline.last_f0_smoothed
         self.pipeline.last_f0_smoothed = None
         saved_nsf_phase = getattr(self.pipeline, "_nsf_phase", 0.0)
+        if isinstance(saved_nsf_phase, torch.Tensor):
+            saved_nsf_phase = saved_nsf_phase.detach().clone()
         if hasattr(self.pipeline, "reset_phase_state"):
             self.pipeline.reset_phase_state()
         saved_pe_cent = getattr(self.pipeline.pitchExtractor, "_last_voiced_cent", None)
@@ -923,7 +975,7 @@ class RVCr2(VoiceChangerModel):
         dummy_audio = (0.15 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32, copy=False)
 
         dev = self.device_manager.device
-        warmup_runs = 2 if dev.type == "cuda" else 1
+        warmup_runs = 3 if dev.type == "cuda" else 1
 
         logger.info(
             f"Warming up pipeline ({warmup_runs} pass(es), chunk={n_samples} samples @ {self.input_sample_rate}Hz, device={dev})..."
@@ -931,8 +983,13 @@ class RVCr2(VoiceChangerModel):
         t0 = perf_counter()
         try:
             with torch.no_grad():
+                defer_rms = on_audio_out is not None
                 for _ in range(warmup_runs):
-                    out_audio, _ = self.inference(dummy_audio, bypass_silence_gate=True)
+                    out_audio, _ = self.inference(
+                        dummy_audio,
+                        bypass_silence_gate=True,
+                        defer_rms_envelope=defer_rms,
+                    )
                     if on_audio_out is not None and out_audio is not None:
                         on_audio_out(out_audio)
                 if dev.type == "cuda":

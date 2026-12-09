@@ -119,6 +119,7 @@ export declare const ServerSettingKey: {
     readonly serverMonitorAudioGain: "serverMonitorAudioGain";
     readonly asioInputChannel: "asioInputChannel";
     readonly asioOutputChannel: "asioOutputChannel";
+    readonly exclusiveMode: "exclusiveMode";
     readonly echoCancel: "echoCancel";
     readonly noiseSuppression: "noiseSuppression";
     readonly noiseSuppression2: "noiseSuppression2";
@@ -208,6 +209,7 @@ export type VoiceChangerServerSetting = {
     serverMonitorAudioGain: number;
     asioInputChannel: number;
     asioOutputChannel: number;
+    exclusiveMode: number;
     echoCancel: boolean;
     noiseSuppression: boolean;
     noiseSuppression2: boolean;

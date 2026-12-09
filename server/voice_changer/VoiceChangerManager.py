@@ -10,7 +10,7 @@ from data.ModelSlot import _validate_model_id
 from voice_changer.Local.ServerAudio import ServerAudio, ServerAudioCallbacks
 from voice_changer.ModelSlotManager import ModelSlotManager
 from const import STORED_SETTING_FILE, UPLOAD_DIR
-from voice_changer.VoiceChangerSettings import VoiceChangerSettings
+from voice_changer.VoiceChangerSettings import STATEFUL_KEYS, VoiceChangerSettings
 from voice_changer.VoiceChangerV2 import VoiceChangerV2
 from voice_changer.utils.LoadModelParams import LoadModelParams
 from voice_changer.utils.LoadSoundParams import LoadSoundParams
@@ -75,6 +75,7 @@ class VoiceChangerManager(ServerAudioCallbacks):
         self._last_progress: tuple[int, int, str] | None = None
         self._init_thread: threading.Thread | None = None
         self._init_lock = threading.Lock()
+        self._store_lock = threading.Lock()
         self.params = get_settings()
 
         self.modelSlotManager = ModelSlotManager.get_instance(self.params.model_dir)
@@ -186,8 +187,26 @@ class VoiceChangerManager(ServerAudioCallbacks):
             self._init_thread.start()
 
     def store_setting(self):
-        with open(STORED_SETTING_FILE, "w", encoding="utf-8") as f:
-            json.dump(self.settings.to_dict_stateless(), f, indent=4, ensure_ascii=False)
+        lock = getattr(self, "_store_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._store_lock = lock
+        payload = json.dumps(self.settings.to_dict_stateless(), indent=4, ensure_ascii=False)
+        target_dir = os.path.dirname(os.path.abspath(STORED_SETTING_FILE)) or "."
+        tmp_path = f"{STORED_SETTING_FILE}.tmp.{os.getpid()}.{threading.get_ident()}"
+        with lock:
+            os.makedirs(target_dir, exist_ok=True)
+            try:
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    f.write(payload)
+                os.replace(tmp_path, STORED_SETTING_FILE)
+            except Exception:
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except OSError:
+                    pass
+                raise
 
     @classmethod
     def get_instance(cls, defer_model_init: bool = False):
@@ -428,8 +447,9 @@ class VoiceChangerManager(ServerAudioCallbacks):
             self.settings._useTensorRT = 0
             self.store_setting()
             return self.get_info()
-        # TODO: Storing settings on each change is suboptimal. Maybe timed autosave?
-        self.store_setting()
+        # Persist non-stateful settings atomically without redundant writes for runtime-only flags.
+        if key not in STATEFUL_KEYS:
+            self.store_setting()
 
         # Prebuild incremental audio effects outside device_manager.lock to avoid stalling live audio
         prebuilt_effects = None

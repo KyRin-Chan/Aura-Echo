@@ -1373,9 +1373,15 @@ class StatefulPeakLimiter:
 
         n = audio.shape[0]
         sr = max(1, int(sample_rate))
-        sub_len = max(1, int(round(sr * 0.0005)))
         abs_x = np.abs(audio)
+        block_peak = float(np.max(abs_x))
+        if block_peak <= self.threshold and self._env <= self.threshold and self._prev_gain >= 0.999999:
+            decayed = self._env * math.exp(-(n / float(sr)) / (self.release_ms / 1000.0))
+            self._env = min(self.threshold, max(block_peak, decayed))
+            self._prev_gain = 1.0
+            return audio
 
+        sub_len = max(1, int(round(sr * 0.0005)))
         full_subs = n // sub_len
         if full_subs > 0 and full_subs * sub_len == n:
             peaks = abs_x.reshape(full_subs, sub_len).max(axis=1)
@@ -1384,38 +1390,42 @@ class StatefulPeakLimiter:
             tail_peak = np.array([abs_x[full_subs * sub_len :].max()], dtype=np.float32)
             peaks = np.concatenate([head_peaks, tail_peak])
         else:
-            peaks = np.array([abs_x.max()], dtype=np.float32)
+            peaks = np.array([block_peak], dtype=np.float32)
 
         dt_sub = sub_len / float(sr)
         g_attack = math.exp(-dt_sub / (self.attack_ms / 1000.0))
         g_release = math.exp(-dt_sub / (self.release_ms / 1000.0))
+        one_m_att = 1.0 - g_attack
+        one_m_rel = 1.0 - g_release
 
         n_subs = peaks.shape[0]
+        env = self._env
+        envs = []
+        for peak in peaks.tolist():
+            if peak > env:
+                env = g_attack * env + one_m_att * peak
+            else:
+                env = g_release * env + one_m_rel * peak
+            envs.append(env)
+        self._env = env
+
+        envs_np = np.asarray(envs, dtype=np.float64)
         gain_knots = np.empty(n_subs + 1, dtype=np.float32)
         gain_knots[0] = self._prev_gain
-
-        env = self._env
-        for i in range(n_subs):
-            peak = float(peaks[i])
-            if peak > env:
-                env = g_attack * env + (1.0 - g_attack) * peak
-            else:
-                env = g_release * env + (1.0 - g_release) * peak
-            gain_knots[i + 1] = self._gain_for_env(env)
-
-        self._env = env
+        headroom = max(self.ceiling - self.threshold, 1e-6)
+        over = (envs_np > self.threshold) & (envs_np > 1e-8)
+        gains_tail = np.ones(n_subs, dtype=np.float32)
+        if np.any(over):
+            e_over = envs_np[over]
+            target_peak = self.threshold + headroom * np.tanh((e_over - self.threshold) / headroom)
+            gains_tail[over] = np.minimum(1.0, target_peak / e_over).astype(np.float32)
+        gain_knots[1:] = gains_tail
         self._prev_gain = float(gain_knots[-1])
 
         if np.all(gain_knots >= 0.999999):
             return audio
 
-        knot_x = np.empty(n_subs + 1, dtype=np.float32)
-        knot_x[0] = 0.0
-        for i in range(full_subs):
-            knot_x[i + 1] = float((i + 1) * sub_len)
-        if full_subs * sub_len < n:
-            knot_x[-1] = float(n)
-
+        knot_x = np.minimum(np.arange(n_subs + 1, dtype=np.float32) * float(sub_len), float(n))
         sample_x = np.arange(n, dtype=np.float32)
         gain_curve = np.interp(sample_x, knot_x, gain_knots).astype(np.float32)
         return (audio * gain_curve).astype(np.float32, copy=False)

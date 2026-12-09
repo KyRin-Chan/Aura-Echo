@@ -15,9 +15,9 @@ class RealtimeGCScheduler:
         deep_idle_duration_sec: float = 5.0,
         full_gc_interval_sec: float = 180.0,
         min_voiced_for_full_gc: int = 300,
-        safety_gen0_chunks: int = 400,
-        safety_gen1_chunks: int = 800,
-        safety_max_interval_sec: float = 90.0,
+        safety_gen0_chunks: int = 1200,
+        safety_gen1_chunks: int = 3600,
+        safety_max_interval_sec: float = 300.0,
     ):
         self._min_voiced_for_idle_gc = max(1, int(min_voiced_for_idle_gc))
         self._min_idle_interval_sec = max(0.0, float(min_idle_interval_sec))
