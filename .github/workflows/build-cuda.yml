@@ -20,7 +20,6 @@ on:
 env:
   BACKEND: cuda
   PYTHONWARNINGS: ignore
-  PYINSTALLER_CACHE_DIR: ${{ github.workspace }}/.pyinstaller_cache
 
 jobs:
   build-win-cuda:
@@ -57,7 +56,7 @@ jobs:
           
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             CHANGED_FILES=$(git diff --name-only ${{ github.event.pull_request.base.sha }} ${{ github.event.pull_request.head.sha }})
-          elif [ "${{ github.event_name }}" = "push" ] && [ -n "${{ github.event.before }}" ] && [ "${{ github.event_name }}" != "0000000000000000000000000000000000000000" ]; then
+          elif [ "${{ github.event_name }}" = "push" ] && [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
             CHANGED_FILES=$(git diff --name-only ${{ github.event.before }} ${{ github.sha }} 2>/dev/null || echo "ALL")
           else
             CHANGED_FILES="ALL"
@@ -80,7 +79,15 @@ jobs:
         echo "Final Build Type: $BUILD_TYPE"
         echo "build_type=${BUILD_TYPE}" >> $GITHUB_OUTPUT
 
+    - name: Cache Modern GUI Dist
+      uses: actions/cache@v4
+      id: cache-client-dist
+      with:
+        path: client/modern-gui/dist
+        key: client-dist-${{ hashFiles('client/lib/**', 'client/modern-gui/**') }}
+
     - name: Set up Node.js
+      if: steps.cache-client-dist.outputs.cache-hit != 'true'
       uses: actions/setup-node@v4
       with:
         node-version: '20'
@@ -89,16 +96,26 @@ jobs:
           client/lib/package-lock.json
           client/modern-gui/package-lock.json
 
+    - name: Cache Client Library Dist
+      if: steps.cache-client-dist.outputs.cache-hit != 'true'
+      uses: actions/cache@v4
+      id: cache-client-lib-dist
+      with:
+        path: client/lib/dist
+        key: client-lib-dist-${{ hashFiles('client/lib/**') }}
+
     - name: Install and Build Client Library
+      if: steps.cache-client-dist.outputs.cache-hit != 'true' && steps.cache-client-lib-dist.outputs.cache-hit != 'true'
       working-directory: ./client/lib
       run: |
-        npm install --legacy-peer-deps
+        npm install --legacy-peer-deps --prefer-offline --no-audit --no-fund
         npm run build:prod
 
     - name: Install and Build Modern GUI
+      if: steps.cache-client-dist.outputs.cache-hit != 'true'
       working-directory: ./client/modern-gui
       run: |
-        npm install --legacy-peer-deps
+        npm install --legacy-peer-deps --prefer-offline --no-audit --no-fund
         xcopy "..\lib\dist\*" "node_modules\@dannadori\voice-changer-client-js\dist\" /S /E /Y /I
         npm run build:prod
 
@@ -112,51 +129,37 @@ jobs:
       id: cache-venv
       with:
         path: .venv
-        key: venv-${{ runner.os }}-full-${{ hashFiles('server/requirements-common.txt', 'server/requirements-cuda.txt') }}
+        key: venv-${{ runner.os }}-py312-df056-${{ hashFiles('server/requirements-common.txt', 'server/requirements-cuda.txt') }}
 
     - name: Cache PyInstaller Build Cache
       uses: actions/cache@v4
       with:
         path: server/build
-        key: pyinstaller-build-${{ runner.os }}-${{ steps.determine_build.outputs.build_type }}-${{ github.sha }}
-        restore-keys: |
-          pyinstaller-build-${{ runner.os }}-${{ steps.determine_build.outputs.build_type }}-
+        key: pyinstaller-build-${{ runner.os }}-${{ steps.determine_build.outputs.build_type }}-${{ hashFiles('server/requirements-common.txt', 'server/requirements-cuda.txt', 'server/AuraEcho.spec') }}
 
-    - name: Setup Virtual Environment
+    - name: Set up uv
       if: steps.cache-venv.outputs.cache-hit != 'true'
-      run: |
-        python -m venv .venv
-        .venv\Scripts\python -m pip install --upgrade pip wheel setuptools pyinstaller
-
-    - name: Install Common Dependencies
-      working-directory: ./server
-      run: |
-        ..\.venv\Scripts\python -m pip install -r requirements-common.txt
-
-    - name: Install CUDA Dependencies (Full Build Only)
-      working-directory: ./server
-      run: |
-        ..\.venv\Scripts\python -m pip install -r requirements-cuda.txt
-
-    - name: Install DeepFilterNet3 (No Deps)
-      working-directory: ./server
-      run: |
-        ..\.venv\Scripts\python -m pip install deepfilternet==0.5.6 --no-deps
-
-    - name: Cache PyInstaller Directory
-      uses: actions/cache@v4
+      uses: astral-sh/setup-uv@v5
       with:
-        path: .pyinstaller_cache
-        key: pyinstaller-cache-${{ runner.os }}-${{ hashFiles('server/requirements-common.txt', 'server/requirements-cuda.txt') }}
+        enable-cache: false
 
-    - name: Create PyInstaller Cache Directory
-      run: mkdir -p .pyinstaller_cache
+    - name: Setup Virtual Environment and Install Dependencies
+      if: steps.cache-venv.outputs.cache-hit != 'true'
       shell: bash
+      working-directory: ./server
+      run: |
+        python -m venv ../.venv
+        uv pip install --python ../.venv/Scripts/python.exe wheel setuptools pyinstaller
+        uv pip install --python ../.venv/Scripts/python.exe -r requirements-common.txt
+        uv pip install --python ../.venv/Scripts/python.exe --index-strategy unsafe-best-match -r requirements-cuda.txt
+        uv pip install --python ../.venv/Scripts/python.exe deepfilternet==0.5.6 --no-deps
 
     - name: Building executable
       working-directory: ./server
+      env:
+        BUILD_TYPE: ${{ steps.determine_build.outputs.build_type }}
       run: |
-        ..\.venv\Scripts\python -m PyInstaller --clean -y --dist ./dist AuraEcho.spec
+        ..\.venv\Scripts\python -m PyInstaller -y --dist ./dist AuraEcho.spec
 
 
     - name: Copy utils
@@ -172,7 +175,7 @@ jobs:
         VOLUME_ARG="-v2000m"
         if [ "${{ steps.determine_build.outputs.build_type }}" = "full-patch" ]; then
           ARCHIVE_NAME="${ARCHIVE_NAME}-patch"
-          EXTRA_7Z_ARGS="-mx=9 -ms=on -xr!torch -xr!torchaudio -xr!tensorrt -xr!onnxruntime -xr!onnx -xr!onnxscript -xr!onnxslim -xr!torchcrepe -xr!torchfcpe -xr!scipy -xr!faiss -xr!cublas*.dll -xr!cudnn*.dll -xr!cufft*.dll -xr!curand*.dll -xr!cusparse*.dll -xr!cusolver*.dll -xr!npp*.dll -xr!nvrtc*.dll -xr!libonnxruntime*.dll -xr!nvinfer*.dll -xr!tensorrt*.dll -xr!libnv*.dll"
+          EXTRA_7Z_ARGS="-mx=5 -ms=on -mmt=on -xr!torch -xr!torchaudio -xr!tensorrt -xr!onnxruntime -xr!onnx -xr!onnxscript -xr!onnxslim -xr!torchcrepe -xr!torchfcpe -xr!scipy -xr!faiss -xr!cublas*.dll -xr!cudnn*.dll -xr!cufft*.dll -xr!curand*.dll -xr!cusparse*.dll -xr!cusolver*.dll -xr!npp*.dll -xr!nvrtc*.dll -xr!libonnxruntime*.dll -xr!nvinfer*.dll -xr!tensorrt*.dll -xr!libnv*.dll"
           VOLUME_ARG=""
         fi
         echo "ARCHIVE_NAME=$ARCHIVE_NAME" >> $GITHUB_ENV
@@ -191,3 +194,4 @@ jobs:
       with:
         name: ${{ env.ARCHIVE_NAME }}
         path: ./server/artifacts
+        compression-level: 0

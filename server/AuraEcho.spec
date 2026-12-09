@@ -4,6 +4,7 @@ import sys
 import os.path
 import site
 import subprocess
+import fnmatch
 
 sys.setrecursionlimit(sys.getrecursionlimit() * 5)
 
@@ -149,6 +150,33 @@ def filter_unwanted(collected_list):
 
 a.datas = filter_unwanted(a.datas)
 a.binaries = filter_unwanted(a.binaries)
+
+if os.environ.get('BUILD_TYPE', '').strip() == 'full-patch':
+    _patch_excluded_dirs = {
+        'torch', 'torchaudio', 'tensorrt', 'onnxruntime', 'onnx',
+        'onnxscript', 'onnxslim', 'torchcrepe', 'torchfcpe', 'scipy', 'faiss',
+    }
+    _patch_excluded_globs = (
+        'cublas*.dll', 'cudnn*.dll', 'cufft*.dll', 'curand*.dll',
+        'cusparse*.dll', 'cusolver*.dll', 'npp*.dll', 'nvrtc*.dll',
+        'libonnxruntime*.dll', 'nvinfer*.dll', 'tensorrt*.dll', 'libnv*.dll',
+    )
+
+    def _filter_patch_items(collected_list):
+        kept = []
+        for item in collected_list:
+            dest_norm = item[0].replace('\\', '/').lower()
+            parts = [p for p in dest_norm.split('/') if p]
+            if any(p in _patch_excluded_dirs for p in parts):
+                continue
+            base = parts[-1] if parts else ''
+            if any(fnmatch.fnmatch(base, pat) for pat in _patch_excluded_globs):
+                continue
+            kept.append(item)
+        return kept
+
+    a.datas = _filter_patch_items(a.datas)
+    a.binaries = _filter_patch_items(a.binaries)
 
 pyz = PYZ(a.pure)
 
