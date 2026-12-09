@@ -134,13 +134,13 @@ jobs:
       id: cache-venv
       with:
         path: .venv
-        key: venv-${{ runner.os }}-py312-df056-${{ hashFiles('server/requirements-common.txt', 'server/requirements-cuda.txt') }}
+        key: venv-${{ runner.os }}-py312-df056-np126-${{ hashFiles('server/requirements-common.txt', 'server/requirements-cuda.txt') }}
 
     - name: Cache PyInstaller Build Cache
       uses: actions/cache@v4
       with:
         path: server/build
-        key: pyinstaller-build-${{ runner.os }}-${{ steps.determine_build.outputs.build_type }}-${{ hashFiles('server/requirements-common.txt', 'server/requirements-cuda.txt', 'server/AuraEcho.spec') }}
+        key: pyinstaller-build-v2-${{ runner.os }}-${{ steps.determine_build.outputs.build_type }}-${{ hashFiles('server/requirements-common.txt', 'server/requirements-cuda.txt', 'server/AuraEcho.spec') }}
 
     - name: Set up uv
       if: steps.cache-venv.outputs.cache-hit != 'true'
@@ -155,9 +155,9 @@ jobs:
       run: |
         python -m venv ../.venv
         uv pip install --python ../.venv/Scripts/python.exe wheel setuptools pyinstaller
-        uv pip install --python ../.venv/Scripts/python.exe -r requirements-common.txt
-        uv pip install --python ../.venv/Scripts/python.exe --index-strategy unsafe-best-match -r requirements-cuda.txt
+        uv pip install --python ../.venv/Scripts/python.exe --index-strategy unsafe-best-match -r requirements-common.txt -r requirements-cuda.txt
         uv pip install --python ../.venv/Scripts/python.exe deepfilternet==0.5.6 --no-deps
+        ../.venv/Scripts/python.exe -c "import numpy, scipy, torch; assert numpy.__version__ == '1.26.4', f'Unexpected numpy version: {numpy.__version__}'; print('Verified:', numpy.__version__, scipy.__version__, torch.__version__)"
 
     - name: Building executable
       working-directory: ./server

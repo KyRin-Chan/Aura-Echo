@@ -69,9 +69,21 @@ def setup_arg_parser():
     return parser
 
 
-def _preload_heavy_imports() -> None:
+def _configure_runtime_env() -> None:
+    """Configure runtime environment variables before heavy ML/C-extension imports."""
+    if sys.platform == 'darwin':
+        os.environ['PYTORCH_ENABLE_MPS_FALLBACK'] = '1'
+    os.environ['CUDA_PATH'] = ''
+    os.environ['CUDNN_PATH'] = ''
+    os.environ['OMP_WAIT_POLICY'] = 'PASSIVE'
+
+
+def _preload_heavy_imports(stop_event: threading.Event) -> None:
     """Warm up heavy Python imports in the background during the pre-boot countdown."""
+    _configure_runtime_env()
     for mod in ("numpy", "scipy", "torch", "torchaudio", "onnxruntime", "faiss"):
+        if stop_event.is_set():
+            return
         try:
             __import__(mod)
         except Exception:
@@ -209,13 +221,26 @@ async def main():
     parser = setup_arg_parser()
     args = parser.parse_args()
 
+    _configure_runtime_env()
+
     quick_env = os.environ.get("AURAECHO_QUICK_BOOT", "").strip().lower() in ("1", "true", "yes")
     if args.quick or quick_env:
         boot_mode, boot_host = "http", "127.0.0.1"
     else:
         # Overlap heavy Python module imports with the interactive menu countdown
-        threading.Thread(target=_preload_heavy_imports, name="ImportPreloader", daemon=True).start()
-        boot_mode, boot_host = show_pre_boot_menu(timeout=8)
+        preloader_stop = threading.Event()
+        preloader_thread = threading.Thread(
+            target=_preload_heavy_imports,
+            args=(preloader_stop,),
+            name="ImportPreloader",
+            daemon=True,
+        )
+        preloader_thread.start()
+        try:
+            boot_mode, boot_host = show_pre_boot_menu(timeout=8)
+        finally:
+            preloader_stop.set()
+            preloader_thread.join()
     
     # Setup logging
     global logger
