@@ -3429,6 +3429,191 @@ class TestAudioPipelineQuality(unittest.TestCase):
         out_chunked = np.concatenate([de_chunked.process_numpy(burst[i : i + 1024], sr) for i in range(0, 8192, 1024)])
         self.assertLess(float(np.max(np.abs(out_chunked - out_single))), 2e-3)
 
+    def test_dynamic_eq_dsp_quality(self):
+        from voice_changer.audio_effects.providers.simple.SimpleEffect import SimpleEffect
+
+        sr = 48000
+        t8k = np.arange(8192, dtype=np.float32) / sr
+
+        # 1. Below-threshold bypass (exact preservation)
+        deq_quiet = SimpleEffect("dynamicEq", "output")
+        deq_quiet.set_parameters({
+            "frequency": 3500.0,
+            "q": 2.0,
+            "threshold": -20.0,
+            "ratio": 3.0,
+            "maxReduction": 6.0,
+        })
+        quiet_tone = (0.01 * np.sin(2.0 * math.pi * 3500.0 * t8k)).astype(np.float32)
+        out_quiet = deq_quiet.process_numpy(quiet_tone, sr)
+        self.assertTrue(np.allclose(out_quiet, quiet_tone, atol=1e-6))
+
+        # 2. Above-threshold attenuation at 3500 Hz while preserving 300 Hz & 10 kHz
+        deq_act = SimpleEffect("dynamicEq", "output")
+        deq_act.set_parameters({
+            "frequency": 3500.0,
+            "q": 2.0,
+            "threshold": -24.0,
+            "ratio": 4.0,
+            "maxReduction": 8.0,
+            "attack": 2.0,
+            "release": 75.0,
+        })
+        mix = (
+            0.25 * np.sin(2.0 * math.pi * 300.0 * t8k)
+            + 0.40 * np.sin(2.0 * math.pi * 3500.0 * t8k)
+            + 0.15 * np.sin(2.0 * math.pi * 10000.0 * t8k)
+        ).astype(np.float32)
+        out_mix = np.concatenate([deq_act.process_numpy(mix[i : i + 960], sr) for i in range(0, 8192, 960)])
+        freqs = np.fft.rfftfreq(4096, d=1.0 / sr)
+        spec_in = np.abs(np.fft.rfft(mix[4096:]))
+        spec_out = np.abs(np.fft.rfft(out_mix[4096:]))
+        idx_300 = int(np.argmin(np.abs(freqs - 300.0)))
+        idx_3500 = int(np.argmin(np.abs(freqs - 3500.0)))
+        idx_10000 = int(np.argmin(np.abs(freqs - 10000.0)))
+        self.assertGreater(spec_out[idx_300] / spec_in[idx_300], 0.95)
+        self.assertLess(spec_out[idx_3500] / spec_in[idx_3500], 0.65)
+        self.assertGreater(spec_out[idx_10000] / spec_in[idx_10000], 0.95)
+
+        # 3. Max reduction cap enforcement (4 dB cap -> linear gain >= 10^(-4/20) = 0.631)
+        deq_cap = SimpleEffect("dynamicEq", "output")
+        deq_cap.set_parameters({
+            "frequency": 3500.0,
+            "q": 2.0,
+            "threshold": -36.0,
+            "ratio": 10.0,
+            "maxReduction": 4.0,
+            "attack": 1.0,
+            "release": 50.0,
+        })
+        loud_whistle = (0.80 * np.sin(2.0 * math.pi * 3500.0 * t8k)).astype(np.float32)
+        out_cap = np.concatenate([deq_cap.process_numpy(loud_whistle[i : i + 960], sr) for i in range(0, 8192, 960)])
+        cap_gain = float(np.sqrt(np.mean(out_cap[4096:] ** 2)) / np.sqrt(np.mean(loud_whistle[4096:] ** 2)))
+        self.assertGreaterEqual(cap_gain, 0.58)
+        self.assertLessEqual(cap_gain, 0.70)
+
+        # 4. Block-size invariance (960-sample sub-block-aligned chunks vs single-shot)
+        burst = (0.35 * np.sin(2.0 * math.pi * 3500.0 * t8k)).astype(np.float32)
+        deq_single = SimpleEffect("dynamicEq", "output")
+        deq_single.set_parameters({"frequency": 3500.0, "q": 2.0, "threshold": -24.0, "ratio": 3.0, "maxReduction": 6.0})
+        out_single = deq_single.process_numpy(burst, sr)
+
+        deq_chunked = SimpleEffect("dynamicEq", "output")
+        deq_chunked.set_parameters({"frequency": 3500.0, "q": 2.0, "threshold": -24.0, "ratio": 3.0, "maxReduction": 6.0})
+        out_chunked = np.concatenate([deq_chunked.process_numpy(burst[i : i + 960], sr) for i in range(0, 8192, 960)])
+        self.assertLess(float(np.max(np.abs(out_chunked - out_single))), 1e-5)
+
+        # 5. Parameter change smoothness (no click when changing frequency)
+        deq_smooth = SimpleEffect("dynamicEq", "output")
+        deq_smooth.set_parameters({"frequency": 3500.0, "q": 2.0, "threshold": -24.0, "ratio": 4.0, "maxReduction": 6.0})
+        y1 = deq_smooth.process_numpy(burst[:960], sr)
+        deq_smooth.set_parameters({"frequency": 4200.0, "q": 2.5, "threshold": -24.0, "ratio": 4.0, "maxReduction": 6.0})
+        y2 = deq_smooth.process_numpy(burst[960:1920], sr)
+        dx = abs(float(burst[960] - burst[959]))
+        dy = abs(float(y2[0] - y1[-1]))
+        self.assertLessEqual(dy, 3.0 * dx + 1e-3)
+
+    def test_transient_shaper_dsp_quality(self):
+        from voice_changer.audio_effects.providers.simple.SimpleEffect import SimpleEffect
+
+        sr = 48000
+
+        # 1. Silence / low-level noise floor immunity (-70 dBFS noise must not be amplified)
+        ts_noise = SimpleEffect("transientShaper", "output")
+        ts_noise.set_parameters({"attack": 9.0, "sustain": 3.0, "sensitivity": 2.0, "sidechainHpf": 1200.0})
+        rng = np.random.default_rng(42)
+        noise = (0.0003 * rng.standard_normal(4800)).astype(np.float32)  # ~ -70 dBFS
+        out_noise = ts_noise.process_numpy(noise, sr)
+        in_noise_rms = float(np.sqrt(np.mean(noise ** 2)))
+        out_noise_rms = float(np.sqrt(np.mean(out_noise ** 2)))
+        self.assertLess(abs(out_noise_rms - in_noise_rms) / (in_noise_rms + 1e-12), 0.02)
+
+        # 2. Transient onset boost vs steady-state tail at 3 kHz
+        n_total = 9600  # 200 ms
+        t = np.arange(n_total, dtype=np.float32) / sr
+        env = np.ones(n_total, dtype=np.float32) * 0.15
+        env[:480] = 0.0  # 10 ms initial silence
+        # Sharp onset at sample 480 -> 0.55 decaying to 0.25 steady tail
+        decay_len = 960
+        env[480 : 480 + decay_len] = np.linspace(0.55, 0.25, decay_len, dtype=np.float32)
+        env[480 + decay_len :] = 0.25
+        burst_3k = (env * np.sin(2.0 * math.pi * 3000.0 * t)).astype(np.float32)
+
+        ts_boost = SimpleEffect("transientShaper", "output")
+        ts_boost.set_parameters({"attack": 6.0, "sustain": 0.0, "sensitivity": 2.0, "sidechainHpf": 1200.0})
+        out_3k = ts_boost.process_numpy(burst_3k, sr)
+
+        onset_in_rms = float(np.sqrt(np.mean(burst_3k[480:960] ** 2)))
+        onset_out_rms = float(np.sqrt(np.mean(out_3k[480:960] ** 2)))
+        tail_in_rms = float(np.sqrt(np.mean(burst_3k[7200:9600] ** 2)))
+        tail_out_rms = float(np.sqrt(np.mean(out_3k[7200:9600] ** 2)))
+        self.assertGreater(onset_out_rms / onset_in_rms, 1.25)
+        self.assertLess(abs(tail_out_rms / tail_in_rms - 1.0), 0.10)
+
+        # 3. Sidechain HPF selectivity: 100 Hz burst barely affected when sidechainHpf=1200 Hz
+        env_100 = env.copy()
+        ramp_len = 144  # 3 ms smooth onset ramp to avoid artificial 1-sample step click
+        env_100[480 : 480 + ramp_len] = np.linspace(0.0, 0.55, ramp_len, dtype=np.float32)
+        env_100[480 + ramp_len : 480 + decay_len] = np.linspace(0.55, 0.25, decay_len - ramp_len, dtype=np.float32)
+        burst_100 = (env_100 * np.sin(2.0 * math.pi * 100.0 * t)).astype(np.float32)
+        ts_hpf = SimpleEffect("transientShaper", "output")
+        ts_hpf.set_parameters({"attack": 6.0, "sustain": 0.0, "sensitivity": 2.0, "sidechainHpf": 1200.0})
+        out_100 = ts_hpf.process_numpy(burst_100, sr)
+        onset_100_in = float(np.sqrt(np.mean(burst_100[480:960] ** 2)))
+        onset_100_out = float(np.sqrt(np.mean(out_100[480:960] ** 2)))
+        self.assertLess(onset_100_out / onset_100_in, 1.08)
+
+        # 4. Block-size invariance (960-sample chunks vs single-shot)
+        ts_single = SimpleEffect("transientShaper", "output")
+        ts_single.set_parameters({"attack": 4.0, "sustain": -2.0, "sensitivity": 1.5, "sidechainHpf": 1200.0})
+        out_single = ts_single.process_numpy(burst_3k, sr)
+
+        ts_chunked = SimpleEffect("transientShaper", "output")
+        ts_chunked.set_parameters({"attack": 4.0, "sustain": -2.0, "sensitivity": 1.5, "sidechainHpf": 1200.0})
+        out_chunked = np.concatenate([ts_chunked.process_numpy(burst_3k[i : i + 960], sr) for i in range(0, n_total, 960)])
+        self.assertLess(float(np.max(np.abs(out_chunked - out_single))), 1e-5)
+
+    def test_dual_stage_deesser_and_whistle_band(self):
+        from voice_changer.audio_effects.providers.simple.SimpleProvider import SimpleProvider
+
+        provider = SimpleProvider()
+        self.assertTrue(provider.validate_effect_parameters("deesser", {"cutoff": 10000, "threshold": -30, "ratio": 4.0}))
+        self.assertTrue(provider.validate_effect_parameters("dynamicEq", {"frequency": 3500, "q": 2.0, "threshold": -24, "ratio": 3.0, "maxReduction": 4.5}))
+        self.assertTrue(provider.validate_effect_parameters("transientShaper", {"attack": 2.5, "sustain": 0.0, "sensitivity": 1.5, "sidechainHpf": 1200}))
+        self.assertTrue(provider.validate_effect_parameters("resonanceSuppressor", {"frequencyRange": "whistle"}))
+
+        de_high = provider.create_effect("deesser", "output", order=4)
+        de_high.set_parameters({"cutoff": 10000, "threshold": -30, "ratio": 6.0, "mode": "bell"})
+        self.assertEqual(de_high.parameters["cutoff"], 10000)
+
+        dyneq = provider.create_effect("dynamicEq", "output", order=1)
+        self.assertEqual(dyneq.parameters["frequency"], 3500)
+
+        ts = provider.create_effect("transientShaper", "output", order=2)
+        self.assertEqual(ts.parameters["attack"], 2.5)
+
+        # Verify resonanceSuppressor with frequencyRange="whistle" attenuates 3500 Hz peak while preserving 1000 Hz
+        sr = 48000
+        n = 16384
+        t = np.arange(n, dtype=np.float32) / sr
+        rng = np.random.default_rng(7)
+        sig = (
+            0.03 * rng.standard_normal(n).astype(np.float32)
+            + 0.25 * np.sin(2.0 * math.pi * 1000.0 * t)
+            + 0.35 * np.sin(2.0 * math.pi * 3500.0 * t)
+        ).astype(np.float32)
+        rs = provider.create_effect("resonanceSuppressor", "output", order=0)
+        rs.set_parameters({"threshold": 4.0, "amount": 0.8, "frequencyRange": "whistle"})
+        out_rs = np.concatenate([rs.process_numpy(sig[i : i + 1024], sr) for i in range(0, n, 1024)])
+        # Account for 512-sample OLA latency by comparing steady spectral bins in tail
+        freqs = np.fft.rfftfreq(4096, d=1.0 / sr)
+        spec_in = np.abs(np.fft.rfft(sig[8192 : 8192 + 4096]))
+        spec_out = np.abs(np.fft.rfft(out_rs[8192 : 8192 + 4096]))
+        idx_1000 = int(np.argmin(np.abs(freqs - 1000.0)))
+        idx_3500 = int(np.argmin(np.abs(freqs - 3500.0)))
+        self.assertGreater(spec_out[idx_1000] / spec_in[idx_1000], 0.90)
+        self.assertLess(spec_out[idx_3500] / spec_in[idx_3500], 0.65)
+
     def test_harmonic_exciter_v2(self):
         from voice_changer.audio_effects.providers.simple.SimpleEffect import SimpleEffect
 

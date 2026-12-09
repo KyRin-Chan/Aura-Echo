@@ -60,6 +60,18 @@ class SimpleEffect(AudioEffect):
             self._res_prev_gains = None
         elif self.effect_type == "noiseExpander":
             self._expander_env = 0.0
+        elif self.effect_type == "dynamicEq":
+            self._dyneq_bp_zi = None
+            self._dyneq_gr_db = 0.0
+            self._dyneq_config = None
+            self._dyneq_prev_sos = None
+        elif self.effect_type == "transientShaper":
+            self._ts_sc_zi = None
+            self._ts_sc_cfg = None
+            self._ts_fast_env = 0.0
+            self._ts_slow_env = 0.0
+            self._ts_full_env = 0.0
+            self._ts_gain_db = 0.0
         elif self.effect_type == "autoTune":
             pass
 
@@ -113,6 +125,10 @@ class SimpleEffect(AudioEffect):
                 return self._apply_resonance_suppressor_np(arr, sample_rate)
             elif self.effect_type == "noiseExpander":
                 return self._apply_noise_expander_np(arr, sample_rate)
+            elif self.effect_type == "dynamicEq":
+                return self._apply_dynamic_eq_np(arr, sample_rate)
+            elif self.effect_type == "transientShaper":
+                return self._apply_transient_shaper_np(arr, sample_rate)
             elif self.effect_type == "autoTune":
                 return arr
             else:
@@ -486,6 +502,8 @@ class SimpleEffect(AudioEffect):
         n_freqs = len(freqs)
         if freq_range == "mid-high":
             mask = (freqs >= 1000.0) & (freqs <= 8000.0)
+        elif freq_range == "whistle":
+            mask = (freqs >= 2500.0) & (freqs <= 5000.0)
         elif freq_range == "high":
             mask = freqs >= 4000.0
         else:
@@ -591,5 +609,182 @@ class SimpleEffect(AudioEffect):
 
         gain_linear = (10.0 ** (gain_db / 20.0)).astype(np.float32)
         processed = audio_np * gain_linear
+        processed = np.nan_to_num(processed, nan=0.0, posinf=0.0, neginf=0.0)
+        return processed.astype(np.float32, copy=False)
+
+    def _apply_dynamic_eq_np(self, audio_np: np.ndarray, sample_rate: int) -> np.ndarray:
+        """Zero-latency single-band dynamic bell EQ targeting synthetic resonances."""
+        sr = max(1, int(sample_rate))
+        frequency = min(max(float(self.parameters.get("frequency", 3500.0)), 20.0), sr * 0.46)
+        q = min(max(float(self.parameters.get("q", 2.0)), 0.5), 8.0)
+        threshold_db = float(self.parameters.get("threshold", -24.0))
+        ratio = max(1.0, float(self.parameters.get("ratio", 3.0)))
+        max_reduction_db = min(max(float(self.parameters.get("maxReduction", 4.5)), 0.0), 24.0)
+        attack_s = max(0.0002, float(self.parameters.get("attack", 2.0)) / 1000.0)
+        release_s = max(0.005, float(self.parameters.get("release", 75.0)) / 1000.0)
+
+        if max_reduction_db <= 1e-6 or ratio <= 1.0 + 1e-6:
+            return audio_np
+
+        x64 = audio_np.astype(np.float64)
+        n = len(x64)
+
+        cfg = (round(frequency, 2), round(q, 3), sr)
+        prev_cfg = self._dyneq_config
+        xfade_len = 0
+        if prev_cfg is None or prev_cfg[2] != sr:
+            self._dyneq_bp_zi = None
+            self._dyneq_prev_sos = None
+        elif prev_cfg[0] != cfg[0] or prev_cfg[1] != cfg[1]:
+            xfade_len = min(n, max(1, int(round(sr * 0.005))))
+
+        sos_bp = self._get_rbj_bandpass_sos(frequency, q, sr)
+        if xfade_len > 0 and self._dyneq_prev_sos is not None and self._dyneq_bp_zi is not None:
+            old_bp_zi = self._dyneq_bp_zi
+            self._dyneq_bp_zi = np.zeros((sos_bp.shape[0], 2), dtype=np.float64)
+            band, self._dyneq_bp_zi = scipy.signal.sosfilt(sos_bp, x64, zi=self._dyneq_bp_zi)
+            old_band, _ = scipy.signal.sosfilt(self._dyneq_prev_sos, x64[:xfade_len], zi=old_bp_zi)
+            fade = np.linspace(0.0, 1.0, xfade_len, endpoint=False, dtype=np.float64)
+            band[:xfade_len] = (1.0 - fade) * old_band + fade * band[:xfade_len]
+        else:
+            if self._dyneq_bp_zi is None or self._dyneq_bp_zi.shape[0] != sos_bp.shape[0]:
+                self._dyneq_bp_zi = np.zeros((sos_bp.shape[0], 2), dtype=np.float64)
+            band, self._dyneq_bp_zi = scipy.signal.sosfilt(sos_bp, x64, zi=self._dyneq_bp_zi)
+        self._dyneq_prev_sos = sos_bp
+        self._dyneq_config = cfg
+
+        sub_len = max(1, int(round(sr * 0.0005)))
+        band_rms, seg_lens = self._subblock_rms(band, sub_len)
+
+        gr_db = float(self._dyneq_gr_db)
+        n_subs = len(band_rms)
+        gain_knots = np.empty(n_subs + 1, dtype=np.float64)
+        gain_knots[0] = 10.0 ** (gr_db / 20.0)
+
+        knee_db = 6.0
+        half_knee = 3.0
+        slope = 1.0 - 1.0 / ratio
+
+        for i in range(n_subs):
+            dt_i = float(seg_lens[i]) / float(sr)
+            band_db = 20.0 * math.log10(float(band_rms[i]) + 1e-12)
+            over = band_db - threshold_db
+            if over <= -half_knee:
+                target_gr_db = 0.0
+            elif over < half_knee:
+                target_gr_db = -slope * ((over + half_knee) ** 2) / (2.0 * knee_db)
+            else:
+                target_gr_db = -slope * over
+            target_gr_db = max(target_gr_db, -max_reduction_db)
+
+            tau = attack_s if target_gr_db < gr_db else release_s
+            c = math.exp(-dt_i / tau)
+            gr_db = c * gr_db + (1.0 - c) * target_gr_db
+            gain_knots[i + 1] = 10.0 ** (gr_db / 20.0)
+
+        self._dyneq_gr_db = gr_db
+
+        if np.all(gain_knots >= 1.0 - 1e-7):
+            return audio_np
+
+        knot_x = np.empty(n_subs + 1, dtype=np.float64)
+        knot_x[0] = 0.0
+        knot_x[1:] = np.cumsum(seg_lens, dtype=np.float64)
+        gain_curve = np.interp(np.arange(n, dtype=np.float64), knot_x, gain_knots)
+        processed = x64 + (gain_curve - 1.0) * band
+        processed = np.nan_to_num(processed, nan=0.0, posinf=0.0, neginf=0.0)
+        return processed.astype(np.float32, copy=False)
+
+    def _apply_transient_shaper_np(self, audio_np: np.ndarray, sample_rate: int) -> np.ndarray:
+        """Zero-latency dual-envelope transient shaper to restore vocoder-smoothed consonants."""
+        sr = max(1, int(sample_rate))
+        attack_db = min(max(float(self.parameters.get("attack", 2.5)), -12.0), 12.0)
+        sustain_db = min(max(float(self.parameters.get("sustain", 0.0)), -12.0), 6.0)
+        sensitivity = min(max(float(self.parameters.get("sensitivity", 1.5)), 0.5), 3.0)
+        sidechain_hpf = min(max(float(self.parameters.get("sidechainHpf", 1200.0)), 20.0), sr * 0.44)
+
+        if abs(attack_db) < 1e-4 and abs(sustain_db) < 1e-4:
+            return audio_np
+
+        x64 = audio_np.astype(np.float64)
+        n = len(x64)
+
+        sc_cfg = (round(sidechain_hpf, 1), sr)
+        if self._ts_sc_cfg != sc_cfg:
+            self._ts_sc_zi = None
+            self._ts_sc_cfg = sc_cfg
+
+        use_sc_hpf = sidechain_hpf > 25.0
+        if use_sc_hpf:
+            sos_sc = self._get_butter_sos("ts_sc_hp", sidechain_hpf, "highpass", sr, order=4)
+            if self._ts_sc_zi is None or self._ts_sc_zi.shape[0] != sos_sc.shape[0]:
+                self._ts_sc_zi = np.zeros((sos_sc.shape[0], 2), dtype=np.float64)
+            sc, self._ts_sc_zi = scipy.signal.sosfilt(sos_sc, x64, zi=self._ts_sc_zi)
+        else:
+            sc = x64
+
+        sub_len = max(1, int(round(sr * 0.0005)))
+        sc_rms, seg_lens = self._subblock_rms(sc, sub_len)
+        full_rms, _ = self._subblock_rms(x64, sub_len) if use_sc_hpf else (sc_rms, seg_lens)
+
+        fast_env = float(self._ts_fast_env)
+        slow_env = float(self._ts_slow_env)
+        full_env = float(self._ts_full_env)
+        gain_db = float(self._ts_gain_db)
+
+        n_subs = len(sc_rms)
+        gain_knots = np.empty(n_subs + 1, dtype=np.float64)
+        gain_knots[0] = 10.0 ** (gain_db / 20.0)
+
+        floor_val = 1e-3
+        for i in range(n_subs):
+            dt_i = float(seg_lens[i]) / float(sr)
+            r = float(sc_rms[i])
+            full_r = float(full_rms[i])
+
+            tau_fast = 0.001 if r > fast_env else 0.015
+            c_fast = math.exp(-dt_i / tau_fast)
+            fast_env = c_fast * fast_env + (1.0 - c_fast) * r
+
+            tau_full = 0.001 if full_r > full_env else 0.015
+            c_full = math.exp(-dt_i / tau_full)
+            full_env = c_full * full_env + (1.0 - c_full) * full_r
+
+            tau_slow = 0.025 if r > slow_env else 0.080
+            c_slow = math.exp(-dt_i / tau_slow)
+            slow_env = c_slow * slow_env + (1.0 - c_slow) * r
+
+            fast_db = 20.0 * math.log10(max(fast_env, floor_val))
+            slow_db = 20.0 * math.log10(max(slow_env, floor_val))
+            diff_db = fast_db - slow_db
+
+            if fast_env <= floor_val * 1.5:
+                att_amt = 0.0
+                sus_amt = 0.0
+            else:
+                att_amt = math.tanh((max(0.0, diff_db) * sensitivity) / 12.0)
+                if use_sc_hpf:
+                    sc_ratio = fast_env / (full_env + 1e-12)
+                    hf_weight = min(1.0, max(0.0, (sc_ratio - 0.05) / 0.20))
+                    att_amt *= hf_weight
+                level_gate = min(1.0, max(0.0, (slow_db + 55.0) / 15.0))
+                sus_amt = max(0.0, 1.0 - att_amt) * level_gate
+
+            target_gain_db = attack_db * att_amt + sustain_db * sus_amt
+            tau_gain = 0.001 if abs(target_gain_db) > abs(gain_db) else 0.020
+            c_gain = math.exp(-dt_i / tau_gain)
+            gain_db = c_gain * gain_db + (1.0 - c_gain) * target_gain_db
+            gain_knots[i + 1] = 10.0 ** (gain_db / 20.0)
+
+        self._ts_fast_env = fast_env
+        self._ts_slow_env = slow_env
+        self._ts_full_env = full_env
+        self._ts_gain_db = gain_db
+
+        knot_x = np.empty(n_subs + 1, dtype=np.float64)
+        knot_x[0] = 0.0
+        knot_x[1:] = np.cumsum(seg_lens, dtype=np.float64)
+        gain_curve = np.interp(np.arange(n, dtype=np.float64), knot_x, gain_knots)
+        processed = x64 * gain_curve
         processed = np.nan_to_num(processed, nan=0.0, posinf=0.0, neginf=0.0)
         return processed.astype(np.float32, copy=False)
