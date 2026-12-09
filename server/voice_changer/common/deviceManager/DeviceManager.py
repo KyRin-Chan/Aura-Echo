@@ -371,7 +371,7 @@ class DeviceManager(object):
                 cuda_opts = {
                     "device_id": self.device.index,
                     "cudnn_conv_algo_search": "HEURISTIC",
-                    "do_copy_in_default_stream": True,
+                    "do_copy_in_default_stream": cuda_stream is None,
                 }
                 if cuda_stream is not None:
                     cuda_opts["user_compute_stream"] = str(cuda_stream.cuda_stream)

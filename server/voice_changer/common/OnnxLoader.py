@@ -66,10 +66,11 @@ def _quantize(fpath: str, q8_fpath: str):
         extra_options={"WeightSymmetric": False, "MatMulConstBOnly": True},
     )
 
-_FP16_CACHE_VERSION = "fp16_v2"
+_FP16_CACHE_VERSION = "fp16_v3"
 _FP16_OP_BLOCK_LIST = sorted(
     set(DEFAULT_OP_BLOCK_LIST)
     | {
+        "GRU",
         "LayerNormalization",
         "SimplifiedLayerNormalization",
         "SkipLayerNormalization",

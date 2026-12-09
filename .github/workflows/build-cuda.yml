@@ -25,6 +25,11 @@ jobs:
   build-win-cuda:
     runs-on: windows-latest
     steps:
+    - name: Exclude workspace from Windows Defender
+      shell: pwsh
+      run: |
+        Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:RUNNER_TEMP"
+
     - uses: actions/checkout@v4
       with:
         fetch-depth: 0

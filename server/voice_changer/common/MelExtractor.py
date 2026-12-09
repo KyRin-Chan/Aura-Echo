@@ -45,7 +45,7 @@ class MelSpectrogram(torch.nn.Module):
     def forward(self, audio: torch.Tensor) -> torch.Tensor:
         magnitude = self.stft.transform(audio)
         mel_output = torch.matmul(self.mel_basis, magnitude)
-        if self.is_half:
-            mel_output = mel_output.half()
         log_mel_spec = torch.log(torch.clamp(mel_output, min=self.clamp))
+        if self.is_half:
+            log_mel_spec = log_mel_spec.half()
         return log_mel_spec

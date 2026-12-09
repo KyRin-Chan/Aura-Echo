@@ -29,7 +29,8 @@ class HPARMVPEOnnxPitchExtractor(PitchExtractor):
 
         device_manager = DeviceManager.get_instance()
         self._cuda_stream = device_manager.pitch_stream
-        model, self.is_half = load_onnx_model_safe(file, device_manager.use_onnx_fp16())
+        # Keep HPA-RMVPE ONNX in FP32 so Sigmoid salience decoding, GRU, and HyperACE match PyTorch accuracy.
+        model, self.is_half = load_onnx_model_safe(file, False)
 
         so = onnxruntime.SessionOptions()
         so.log_severity_level = 3

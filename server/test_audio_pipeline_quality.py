@@ -6230,7 +6230,8 @@ class TestAudioPipelineQuality(unittest.TestCase):
         import tempfile
         import onnx
         from onnx import TensorProto, helper
-        from voice_changer.common.OnnxLoader import convert_fp16, load_cached_fp16_model
+        from voice_changer.common.OnnxLoader import _FP16_OP_BLOCK_LIST, convert_fp16, load_cached_fp16_model
+        self.assertIn("GRU", _FP16_OP_BLOCK_LIST)
 
         x_info = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4, 8])
         y_info = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4, 8])
@@ -6268,7 +6269,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
             self.assertEqual(reloaded.graph.input[0].type.tensor_type.elem_type, TensorProto.FLOAT16)
             with open(hash_path, "r", encoding="utf-8") as f:
                 new_hash = f.read()
-            self.assertTrue(new_hash.startswith("fp16_v2:"))
+            self.assertTrue(new_hash.startswith("fp16_v3:"))
 
     def test_sola_low_coherence_uses_short_crossfade_without_40ms_smear(self):
         from types import SimpleNamespace
@@ -6906,6 +6907,53 @@ class TestAudioPipelineQuality(unittest.TestCase):
         self.assertTrue(torch.allclose(rvc.voicing_conf_buffer[-2:], torch.full((2,), 0.4)))
         # 0.1 + (220 * 2 * 0.01) = 4.5 -> 0.5 mod 1.0
         self.assertAlmostEqual(float(rvc.pipeline._nsf_phase.item()), 0.5, places=5)
+
+    def test_hpa_rmvpe_onnx_fp32_mel_extractor_and_ort_stream_copy(self):
+        from types import SimpleNamespace
+        from voice_changer.common.MelExtractor import MelSpectrogram as OnnxMel
+        from voice_changer.common.deviceManager.DeviceManager import DeviceManager
+        from voice_changer.pitch_extractor.HPARMVPEOnnxPitchExtractor import HPARMVPEOnnxPitchExtractor
+
+        # 1. MelSpectrogram(is_half=True) computes log(clamp) in FP32 before casting to FP16
+        quiet = torch.full((1, 4096), 1e-4, dtype=torch.float32)
+        mel_f32 = OnnxMel(False, 128, 16000, 1024, 160, mel_fmin=30, mel_fmax=8000)(quiet)
+        mel_f16 = OnnxMel(True, 128, 16000, 1024, 160, mel_fmin=30, mel_fmax=8000)(quiet)
+        self.assertEqual(mel_f16.dtype, torch.float16)
+        self.assertTrue(torch.equal(mel_f16, mel_f32.half()))
+
+        # 2. HPARMVPEOnnxPitchExtractor loads ONNX model in FP32 even when use_onnx_fp16 is True
+        mock_dm = SimpleNamespace(
+            pitch_stream=None,
+            device=torch.device("cpu"),
+            use_onnx_fp16=lambda: True,
+        )
+        fake_sess = MagicMock()
+        fake_sess.get_inputs.return_value = [SimpleNamespace(name="mel", type="tensor(float)")]
+        fake_sess.get_outputs.return_value = [SimpleNamespace(name="f0")]
+        with (
+            patch("voice_changer.pitch_extractor.HPARMVPEOnnxPitchExtractor.DeviceManager.get_instance", return_value=mock_dm),
+            patch("voice_changer.pitch_extractor.HPARMVPEOnnxPitchExtractor.load_onnx_model_safe", return_value=(MagicMock(), False)) as mock_load,
+            patch("voice_changer.pitch_extractor.HPARMVPEOnnxPitchExtractor.create_ort_session_with_stream", return_value=(fake_sess, False)),
+        ):
+            ext = HPARMVPEOnnxPitchExtractor("dummy_hpa.onnx")
+        mock_load.assert_called_once_with("dummy_hpa.onnx", False)
+        self.assertFalse(ext.is_half)
+
+        # 3. DeviceManager.get_onnx_execution_provider sets do_copy_in_default_stream based on custom stream
+        dm = DeviceManager.__new__(DeviceManager)
+        dm.device = torch.device("cuda", 0)
+        dm.use_tensorrt = False
+        dm.fp16_available = True
+        dm.force_fp32 = False
+        dm.inference_precision = "fp16"
+        with patch("onnxruntime.get_available_providers", return_value=["CUDAExecutionProvider", "CPUExecutionProvider"]):
+            provs_default, opts_default = dm.get_onnx_execution_provider(cuda_stream=None)
+            provs_stream, opts_stream = dm.get_onnx_execution_provider(cuda_stream=SimpleNamespace(cuda_stream=12345))
+        self.assertEqual(provs_default[0], "CUDAExecutionProvider")
+        self.assertTrue(opts_default[0]["do_copy_in_default_stream"])
+        self.assertEqual(provs_stream[0], "CUDAExecutionProvider")
+        self.assertFalse(opts_stream[0]["do_copy_in_default_stream"])
+        self.assertEqual(opts_stream[0]["user_compute_stream"], "12345")
 
 
 if __name__ == "__main__":
