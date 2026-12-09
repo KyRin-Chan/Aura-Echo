@@ -6096,7 +6096,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
         self.assertEqual(prog["stage"], "done")
         self.assertEqual(prog["progress"], 100)
 
-    def test_calibrate_match_eq_auto_formant_shift_wide_range_and_0125_step(self):
+    def test_calibrate_match_eq_auto_formant_shift_wide_range_and_005_step(self):
         import io
         import threading
         import wave
@@ -6143,7 +6143,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
                 sr = 16000
                 dur = max(0.4, len(audio_in) / float(sample_rate))
                 t = np.arange(int(sr * dur), dtype=np.float32) / float(sr)
-                peak = 1200.0 + 400.0 * (fs + 2.125)
+                peak = 1200.0 + 400.0 * (fs + 2.15)
                 sig = np.zeros_like(t)
                 for k in range(1, 25):
                     fk = k * 240.0
@@ -6157,7 +6157,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
         vc_mgr = MagicMock()
         vc_mgr.settings = VoiceChangerSettings()
         vc_mgr.settings.outputSampleRate = 48000
-        vc_mgr.settings.activeModelId = "m_auto_wide_0125"
+        vc_mgr.settings.activeModelId = "m_auto_wide_005"
         vc_mgr.device_manager = MagicMock()
         vc_mgr.device_manager.lock = threading.Lock()
         vc_mgr.vc = MagicMock()
@@ -6172,13 +6172,13 @@ class TestAudioPipelineQuality(unittest.TestCase):
                 run_rvc=True,
                 formant_shift=0.0,
                 auto_formant_shift=True,
-                job_id="job-wide-0125",
+                job_id="job-wide-005",
             )
         )
         payload = json.loads(resp.body.decode("utf-8"))
         self.assertTrue(payload["success"], payload)
-        self.assertAlmostEqual(payload["calibrated_formant_shift"], -2.125, places=3)
-        self.assertEqual(fake_model.calls[-1][1], -2.125)
+        self.assertAlmostEqual(payload["calibrated_formant_shift"], -2.15, places=3)
+        self.assertEqual(fake_model.calls[-1][1], -2.15)
 
     def test_edge_preserving_temporal_smoothing_blocks_consonant_vowel_bleed(self):
         # Sharp orthogonal jump between frames 0..3 (consonant) and 4..7 (vowel)

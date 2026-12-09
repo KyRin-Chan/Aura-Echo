@@ -1,3 +1,4 @@
+import math
 import numpy as np
 from time import time
 from typing import Union
@@ -345,7 +346,7 @@ class MMVC_Rest_VoiceChanger:
                 if auto_fs_enabled and abs(eff_formant_shift) < 1e-4:
                     y_probe = _select_uniform_active_audio(y_in, int(sr_in), 5.0, n_segments=3)
                     coarse_candidates = (-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0)
-                    refine_deltas = (0.5, 0.25, 0.125)
+                    refine_deltas = (0.5, 0.25, 0.10, 0.05)
 
                     def _fmt_fs(val: float) -> str:
                         return f"{val:+.3f}" if abs(val * 100.0 - round(val * 100.0)) > 1e-3 else f"{val:+.2f}"
@@ -391,9 +392,15 @@ class MMVC_Rest_VoiceChanger:
                         evaluated: set[float] = set()
                         step_idx = 0
                         cur_total = len(coarse_candidates) + 2 * len(refine_deltas)
+                        model_window = getattr(getattr(vcmodel, "pipeline", None), "model_window", None)
+                        has_model_window = (
+                            isinstance(model_window, int)
+                            and not isinstance(model_window, bool)
+                            and model_window > 0
+                        )
 
                         for cand_fs in coarse_candidates:
-                            cand_r = round(float(cand_fs), 3)
+                            cand_r = round(float(cand_fs), 2)
                             evaluated.add(cand_r)
                             step_idx += 1
                             score = _evaluate_candidate(cand_r, step_idx, cur_total)
@@ -404,8 +411,15 @@ class MMVC_Rest_VoiceChanger:
                         for idx, delta in enumerate(refine_deltas):
                             stage_cands = []
                             for d in (-delta, delta):
-                                cand_r = round(best_fs + d, 3)
+                                cand_r = round(best_fs + d, 2)
                                 if -3.0 <= cand_r <= 3.0 and cand_r not in evaluated:
+                                    if (
+                                        has_model_window
+                                        and cand_r != 0.0
+                                        and max(1, int(math.floor((2.0 ** (cand_r / 12.0)) * model_window)))
+                                        == model_window
+                                    ):
+                                        continue
                                     stage_cands.append(cand_r)
                             remaining_stages = len(refine_deltas) - idx - 1
                             cur_total = step_idx + len(stage_cands) + 2 * remaining_stages
