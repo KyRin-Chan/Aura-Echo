@@ -179,6 +179,7 @@ export const ServerSettingKey = {
     inferencePrecision: "inferencePrecision",
     disableJit: "disableJit",
     useTensorRT: "useTensorRT",
+    useCudaGraph: "useCudaGraph",
     modelSamplingRate: "modelSamplingRate",
     silenceFront: "silenceFront",
     activeModelId: "activeModelId",
@@ -284,6 +285,7 @@ export type VoiceChangerServerSetting = {
     inferencePrecision: InferencePrecision;
     disableJit: number; // 0:off, 1:on
     useTensorRT: number; // 0:off, 1:on
+    useCudaGraph: number; // 0:off, 1:on
     modelSamplingRate: ModelSamplingRate; // 32000,40000,48000
     activeModelId: string;
 
@@ -491,6 +493,7 @@ export const DefaultServerSetting: ServerInfo = {
     inferencePrecision: "amp_fp16",
     disableJit: 0,
     useTensorRT: 0,
+    useCudaGraph: 0,
     activeModelId: "",
     audioEffects: [],
     audioBackgrounds: [],

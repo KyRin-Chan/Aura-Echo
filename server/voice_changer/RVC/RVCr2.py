@@ -230,6 +230,12 @@ class RVCr2(VoiceChangerModel):
             self.initialize(True)
         elif key == 'useONNX':
             self.initialize()
+        elif key == 'useCudaGraph' and self.pipeline is not None:
+            if hasattr(self.pipeline.inferencer, "reset_cuda_graph"):
+                self.pipeline.inferencer.reset_cuda_graph()
+            rm = getattr(self.pipeline.pitchExtractor, "rmvpe", None)
+            if rm is not None and hasattr(rm, "reset_cuda_graph"):
+                rm.reset_cuda_graph()
         elif key == "f0Detector" and self.pipeline is not None:
             self.change_pitch_extractor()
         elif key == "indexSearchDevice" and self.pipeline is not None and hasattr(self.pipeline, "set_index_search_device"):

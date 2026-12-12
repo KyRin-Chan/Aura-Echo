@@ -426,6 +426,11 @@ class RMVPE:
             self._cuda_graph_runner = runner
         return runner
 
+    def reset_cuda_graph(self) -> None:
+        runner = getattr(self, "_cuda_graph_runner", None)
+        if runner is not None:
+            runner.reset()
+
     def mel2hidden(self, mel: torch.Tensor) -> torch.Tensor:
         n_frames = mel.shape[-1]
         pad_len = 32 * ((n_frames - 1) // 32 + 1) - n_frames

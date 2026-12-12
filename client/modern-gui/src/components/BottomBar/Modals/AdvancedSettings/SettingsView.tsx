@@ -194,6 +194,20 @@ function SettingsView(): JSX.Element {
     }
   };
 
+  // Handle use CUDA Graph change
+  const handleUseCudaGraphChange = async (val: boolean) => {
+    const value = val ? 1 : 0;
+    uiState.startLoading(value === 1 ? t('enablingCudaGraph') : t('disablingCudaGraph'));
+    try {
+      await appState.serverSetting.updateServerSettings({
+        ...appState.serverSetting.serverSetting,
+        useCudaGraph: value
+      });
+    } finally {
+      uiState.stopLoading();
+    }
+  };
+
   // Handle protect change
   const handleProtectChange = async (val: number) => {
     await appState.serverSetting.updateServerSettings({
@@ -585,6 +599,15 @@ function SettingsView(): JSX.Element {
             {trtStatus && !trtStatus.installed && trtStatus.supported && !trtStatus.pendingDelete && (
               <p className="pl-1 text-[11px] text-on-surface-variant/75 leading-snug">{t('tensorRtGoToDownloaderHint')}</p>
             )}
+          </div>
+
+          <div className="space-y-1.5">
+            <MD3Switch
+              checked={appState.serverSetting.serverSetting.useCudaGraph === 1}
+              onChange={handleUseCudaGraphChange}
+              label={t('useCudaGraphLabel')}
+            />
+            <p className="pl-1 text-[11px] text-on-surface-variant/75 leading-snug">{t('useCudaGraphHint')}</p>
           </div>
 
           <div className="pt-2 border-t border-outline-variant/40 space-y-1.5">

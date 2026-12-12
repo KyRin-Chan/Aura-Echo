@@ -445,6 +445,16 @@ class DeviceManager(object):
             onnx_providers, _ = self.get_onnx_execution_provider()
             logger.info(f'Selected ONNX Runtime execution providers: {onnx_providers}')
 
+    def set_use_cuda_graph(self, use_cuda_graph: bool):
+        if self.mps_enabled:
+            torch.mps.empty_cache()
+        elif self.cuda_enabled:
+            torch.cuda.empty_cache()
+        self.cuda_graph_requested = bool(use_cuda_graph)
+        logger.info(
+            f"CUDA Graph requested: {self.cuda_graph_requested} (effective: {self.use_cuda_graph()})"
+        )
+
     def is_int8_avalable(self):
         if self.device.type == 'cpu':
             return True
