@@ -57,6 +57,7 @@ class DeviceManager(object):
         self.force_fp32 = False
         self.disable_jit = False
         self.use_tensorrt = False
+        self.cuda_graph_requested = False
         self.lock = threading.RLock()
         self.pitch_stream: Optional[torch.cuda.Stream] = None
         self.embedder_stream: Optional[torch.cuda.Stream] = None
@@ -75,7 +76,10 @@ class DeviceManager(object):
         disable_jit: bool,
         use_tensorrt: bool = False,
         inference_precision: Optional[str] = None,
+        use_cuda_graph: Optional[bool] = None,
     ):
+        if use_cuda_graph is not None:
+            self.cuda_graph_requested = bool(use_cuda_graph)
         if inference_precision is not None and str(inference_precision).strip().lower() in VALID_INFERENCE_PRECISIONS:
             self.inference_precision = str(inference_precision).strip().lower()
         else:
@@ -189,6 +193,21 @@ class DeviceManager(object):
         if eff == "fp16":
             return torch.float16
         return torch.float32
+
+    def use_cuda_graph(self) -> bool:
+        """Whether static-shape CUDA Graph replay is enabled for graph-safe inference modules.
+
+        Opt-in (default off). Enabled via ``initialize(use_cuda_graph=True)`` or the environment
+        variable ``RVC_CUDA_GRAPH=1`` (``RVC_CUDA_GRAPH=0`` force-disables). CUDA devices only.
+        """
+        env = os.environ.get("RVC_CUDA_GRAPH", "").strip()
+        requested = self.cuda_graph_requested if env not in ("0", "1") else env == "1"
+        return bool(
+            requested
+            and self.device.type == 'cuda'
+            and torch.cuda.is_available()
+            and hasattr(torch.cuda, 'CUDAGraph')
+        )
 
     def use_jit_compile(self):
         # FIXME: DirectML backend seems to have issues with JIT. Disable it for now.

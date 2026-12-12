@@ -407,6 +407,25 @@ class RMVPE:
         self.idx = torch.arange(360, device=device)[None, None, :]
         self.idx_cents = self.idx * 20 + 1997.3794084376191
 
+    def _get_graph_runner(self, device: torch.device):
+        # Opt-in static-shape CUDA Graph for the network only (mel extraction / decode stay eager).
+        from voice_changer.common.deviceManager.DeviceManager import DeviceManager
+
+        if device.type != "cuda" or not DeviceManager.get_instance().use_cuda_graph():
+            return None
+        runner = getattr(self, "_cuda_graph_runner", None)
+        if runner is None:
+            from voice_changer.common.TorchUtils import StaticCUDAGraphRunner
+
+            runner = StaticCUDAGraphRunner(
+                lambda m: self.model(m),
+                warmup_steps=5 if self.use_jit else 3,
+                name="RMVPE",
+                max_graphs=4,
+            )
+            self._cuda_graph_runner = runner
+        return runner
+
     def mel2hidden(self, mel: torch.Tensor) -> torch.Tensor:
         n_frames = mel.shape[-1]
         pad_len = 32 * ((n_frames - 1) // 32 + 1) - n_frames
@@ -418,8 +437,9 @@ class RMVPE:
             if (amp_dtype is not None and mel.device.type == "cuda")
             else contextlib.nullcontext()
         )
+        runner = self._get_graph_runner(mel.device) if amp_dtype is None else None
         with torch.jit.optimized_execution(self.use_jit), amp_ctx:
-            hidden = self.model(mel)
+            hidden = runner.run((mel,)) if runner is not None else self.model(mel)
             return hidden[:, :n_frames].float()
 
     def decode(self, hidden: torch.Tensor, threshold: float):
