@@ -57,6 +57,7 @@ class DeviceManager(object):
         self.force_fp32 = False
         self.disable_jit = False
         self.use_tensorrt = False
+        self.cuda_graph_requested = False
         self.lock = threading.RLock()
         self.pitch_stream: Optional[torch.cuda.Stream] = None
         self.embedder_stream: Optional[torch.cuda.Stream] = None
@@ -75,7 +76,10 @@ class DeviceManager(object):
         disable_jit: bool,
         use_tensorrt: bool = False,
         inference_precision: Optional[str] = None,
+        use_cuda_graph: Optional[bool] = None,
     ):
+        if use_cuda_graph is not None:
+            self.cuda_graph_requested = bool(use_cuda_graph)
         if inference_precision is not None and str(inference_precision).strip().lower() in VALID_INFERENCE_PRECISIONS:
             self.inference_precision = str(inference_precision).strip().lower()
         else:
@@ -189,6 +193,21 @@ class DeviceManager(object):
         if eff == "fp16":
             return torch.float16
         return torch.float32
+
+    def use_cuda_graph(self) -> bool:
+        """Whether static-shape CUDA Graph replay is enabled for graph-safe inference modules.
+
+        Opt-in (default off). Enabled via ``initialize(use_cuda_graph=True)`` or the environment
+        variable ``RVC_CUDA_GRAPH=1`` (``RVC_CUDA_GRAPH=0`` force-disables). CUDA devices only.
+        """
+        env = os.environ.get("RVC_CUDA_GRAPH", "").strip()
+        requested = self.cuda_graph_requested if env not in ("0", "1") else env == "1"
+        return bool(
+            requested
+            and self.device.type == 'cuda'
+            and torch.cuda.is_available()
+            and hasattr(torch.cuda, 'CUDAGraph')
+        )
 
     def use_jit_compile(self):
         # FIXME: DirectML backend seems to have issues with JIT. Disable it for now.
@@ -338,7 +357,7 @@ class DeviceManager(object):
                 return True
         return False
 
-    def get_onnx_execution_provider(self, cuda_stream: Optional[torch.cuda.Stream] = None):
+    def get_onnx_execution_provider(self, cuda_stream: Optional[torch.cuda.Stream] = None, cuda_graph: bool = False):
         cpu_settings = {
             "intra_op_num_threads": 8,
             "execution_mode": onnxruntime.ExecutionMode.ORT_PARALLEL,
@@ -373,6 +392,8 @@ class DeviceManager(object):
                     "cudnn_conv_algo_search": "HEURISTIC",
                     "do_copy_in_default_stream": cuda_stream is None,
                 }
+                if cuda_graph:
+                    cuda_opts["enable_cuda_graph"] = "1"
                 if cuda_stream is not None:
                     cuda_opts["user_compute_stream"] = str(cuda_stream.cuda_stream)
                 options.append(cuda_opts)
@@ -425,6 +446,16 @@ class DeviceManager(object):
         if self.device.type == 'cuda':
             onnx_providers, _ = self.get_onnx_execution_provider()
             logger.info(f'Selected ONNX Runtime execution providers: {onnx_providers}')
+
+    def set_use_cuda_graph(self, use_cuda_graph: bool):
+        if self.mps_enabled:
+            torch.mps.empty_cache()
+        elif self.cuda_enabled:
+            torch.cuda.empty_cache()
+        self.cuda_graph_requested = bool(use_cuda_graph)
+        logger.info(
+            f"CUDA Graph requested: {self.cuda_graph_requested} (effective: {self.use_cuda_graph()})"
+        )
 
     def is_int8_avalable(self):
         if self.device.type == 'cpu':

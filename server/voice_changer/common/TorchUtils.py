@@ -1,6 +1,10 @@
-from typing import Any, Callable, Optional, Tuple
+import logging
+import threading
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import torch
+
+logger = logging.getLogger(__name__)
 
 
 def circular_write(
@@ -39,24 +43,191 @@ def circular_write(
     return target
 
 
+
+
+def _clone_tensor_tree(obj: Any) -> Any:
+    if isinstance(obj, torch.Tensor):
+        return obj.clone()
+    if isinstance(obj, tuple):
+        return tuple(_clone_tensor_tree(x) for x in obj)
+    if isinstance(obj, list):
+        return [_clone_tensor_tree(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _clone_tensor_tree(v) for k, v in obj.items()}
+    return obj
+
+
+class _GraphEntry:
+    """One captured graph for one exact (shapes, strides, dtypes, scalars) signature."""
+
+    __slots__ = ("graph", "static_inputs", "static_output")
+
+    def __init__(self, graph: torch.cuda.CUDAGraph, static_inputs: Tuple[torch.Tensor, ...], static_output: Any):
+        self.graph = graph
+        self.static_inputs = static_inputs
+        self.static_output = static_output
+
+
 class StaticCUDAGraphRunner:
     """
-    Compatibility pass-through runner (CUDA Graph capture disabled to prevent
-    PyTorch RNG and CUDACachingAllocator corruption with dynamic TorchScript models).
+    Static-shape CUDA Graph runner for graph-safe (pure tensor, no host sync, no data-dependent
+    control flow) callables.
+
+    Contract
+    --------
+    * ``fn(*tensor_args, *scalar_args)`` must only launch CUDA kernels. Python scalars in
+      ``scalar_args`` are baked into the graph and are part of the signature key.
+    * Every distinct signature (tensor shape/stride/dtype/device + scalars) gets its own graph
+      with **static input buffers** that are reused on each replay (inputs are copied in-place
+      with ``copy_``; no per-call input allocation).
+    * At most ``max_graphs`` signatures are captured. Any further signature runs eagerly instead of
+      evicting/recapturing, so a drifting shape can never cause capture storms in the realtime path.
+    * Graphs of one runner share a single private memory pool; replays are serialized with a lock
+      and outputs are cloned out of the pool before the lock is released.
+    * Any capture/replay error disables that signature permanently and falls back to eager.
+    * Capture uses ``thread_local`` error mode so other threads (embedder/pitch workers) may keep
+      issuing CUDA work on their own streams while this thread captures.
     """
 
-    def __init__(self, fn: Callable[..., Any], warmup_steps: int = 2, name: str = "CUDAGraph"):
+    # Capture is process-wide serialized: only one thread captures at a time.
+    _capture_lock = threading.RLock()
+
+    def __init__(
+        self,
+        fn: Callable[..., Any],
+        warmup_steps: int = 3,
+        name: str = "CUDAGraph",
+        max_graphs: int = 4,
+    ):
         self.fn = fn
-        self.warmup_steps = max(1, warmup_steps)
+        self.warmup_steps = max(1, int(warmup_steps))
         self.name = name
+        self.max_graphs = max(1, int(max_graphs))
+        self._entries: Dict[Tuple[Any, ...], _GraphEntry] = {}
+        self._failed: set = set()
+        self._pool: Any = None
+        self._lock = threading.RLock()
+        self._warned_full = False
+        self.stats = {"captures": 0, "replays": 0, "eager": 0, "failures": 0, "capture_ms": 0.0}
+
+    # ------------------------------------------------------------------ utils
+    @staticmethod
+    def is_supported(device: Optional[torch.device] = None) -> bool:
+        if not torch.cuda.is_available() or not hasattr(torch.cuda, "CUDAGraph"):
+            return False
+        return device is None or device.type == "cuda"
+
+    @staticmethod
+    def _signature(tensor_args: Tuple[torch.Tensor, ...], scalar_args: Tuple[Any, ...]) -> Tuple[Any, ...]:
+        return (
+            tuple((tuple(t.shape), tuple(t.stride()), t.dtype, t.device.index) for t in tensor_args),
+            tuple(scalar_args),
+        )
 
     def reset(self) -> None:
-        pass
+        """Drop all captured graphs and their memory pool."""
+        with self._lock:
+            had = bool(self._entries)
+            self._entries.clear()
+            self._failed.clear()
+            self._pool = None
+            self._warned_full = False
+        if had and torch.cuda.is_available():
+            try:
+                torch.cuda.synchronize()
+            except Exception:
+                pass
 
+    # ---------------------------------------------------------------- capture
+    def _capture(self, tensor_args: Tuple[torch.Tensor, ...], scalar_args: Tuple[Any, ...]) -> _GraphEntry:
+        dev = tensor_args[0].device
+        static_inputs = tuple(
+            torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, device=t.device) for t in tensor_args
+        )
+        for s, t in zip(static_inputs, tensor_args):
+            s.copy_(t)
+
+        with StaticCUDAGraphRunner._capture_lock, torch.cuda.device(dev), torch.no_grad():
+            cur = torch.cuda.current_stream(dev)
+            side = torch.cuda.Stream(device=dev)
+            side.wait_stream(cur)
+            with torch.cuda.stream(side):
+                # Warm-up on a side stream: lazy init, cuDNN autotune, TorchScript profiling executor.
+                for _ in range(self.warmup_steps):
+                    self.fn(*static_inputs, *scalar_args)
+            cur.wait_stream(side)
+            torch.cuda.synchronize(dev)
+
+            if self._pool is None:
+                self._pool = torch.cuda.graph_pool_handle()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=self._pool, capture_error_mode="thread_local"):
+                static_output = self.fn(*static_inputs, *scalar_args)
+            torch.cuda.synchronize(dev)
+        return _GraphEntry(graph, static_inputs, static_output)
+
+    # -------------------------------------------------------------------- run
     @torch.no_grad()
     def run(
         self,
         tensor_args: Tuple[torch.Tensor, ...],
         scalar_args: Tuple[Any, ...] = (),
     ) -> Any:
-        return self.fn(*tensor_args, *scalar_args)
+        if (
+            len(tensor_args) == 0
+            or any((not isinstance(t, torch.Tensor)) or t.device.type != "cuda" for t in tensor_args)
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            self.stats["eager"] += 1
+            return self.fn(*tensor_args, *scalar_args)
+
+        key = self._signature(tensor_args, scalar_args)
+        with self._lock:
+            if key in self._failed:
+                self.stats["eager"] += 1
+                return self.fn(*tensor_args, *scalar_args)
+
+            entry = self._entries.get(key)
+            if entry is None:
+                if len(self._entries) >= self.max_graphs:
+                    if not self._warned_full:
+                        self._warned_full = True
+                        logger.warning(
+                            f"[{self.name}] {self.max_graphs} CUDA graphs already captured; "
+                            f"unseen signature {key[0]} runs eagerly (shape is not static)."
+                        )
+                    self.stats["eager"] += 1
+                    return self.fn(*tensor_args, *scalar_args)
+                try:
+                    import time
+
+                    t0 = time.perf_counter()
+                    entry = self._capture(tensor_args, scalar_args)
+                    ms = (time.perf_counter() - t0) * 1000.0
+                    self._entries[key] = entry
+                    self.stats["captures"] += 1
+                    self.stats["capture_ms"] += ms
+                    logger.info(f"[{self.name}] Captured CUDA Graph {key[0]} scalars={key[1]} in {ms:.0f} ms")
+                except Exception as e:
+                    logger.warning(f"[{self.name}] CUDA graph capture failed ({e}); using eager for this signature.")
+                    self._failed.add(key)
+                    self.stats["failures"] += 1
+                    try:
+                        torch.cuda.synchronize()
+                    except Exception:
+                        pass
+                    return self.fn(*tensor_args, *scalar_args)
+
+            try:
+                for s, t in zip(entry.static_inputs, tensor_args):
+                    s.copy_(t, non_blocking=True)
+                entry.graph.replay()
+                out = _clone_tensor_tree(entry.static_output)
+                self.stats["replays"] += 1
+                return out
+            except Exception as e:
+                logger.warning(f"[{self.name}] CUDA graph replay failed ({e}); disabling this signature.")
+                self._entries.pop(key, None)
+                self._failed.add(key)
+                self.stats["failures"] += 1
+                return self.fn(*tensor_args, *scalar_args)

@@ -143,6 +143,7 @@ export declare const ServerSettingKey: {
     readonly inferencePrecision: "inferencePrecision";
     readonly disableJit: "disableJit";
     readonly useTensorRT: "useTensorRT";
+    readonly useCudaGraph: "useCudaGraph";
     readonly modelSamplingRate: "modelSamplingRate";
     readonly silenceFront: "silenceFront";
     readonly activeModelId: "activeModelId";
@@ -234,6 +235,7 @@ export type VoiceChangerServerSetting = {
     inferencePrecision: InferencePrecision;
     disableJit: number;
     useTensorRT: number;
+    useCudaGraph: number;
     modelSamplingRate: ModelSamplingRate;
     activeModelId: string;
     inputSampleRate: InputSampleRate;

@@ -21,6 +21,8 @@ class EmbedderManager:
             and cls.embedder.matchCondition(embedder_type) \
             and not force_reload:
             logger.info('Reusing embedder.')
+            if hasattr(cls.embedder, 'sync_cuda_graph'):
+                cls.embedder.sync_cuda_graph()
             return cls.embedder
         cls.embedder = cls.load_embedder(embedder_type)
         return cls.embedder

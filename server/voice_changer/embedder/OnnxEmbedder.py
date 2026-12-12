@@ -1,4 +1,5 @@
 import logging
+import threading
 import numpy as np
 import onnxruntime
 import torch
@@ -6,6 +7,7 @@ from const import EmbedderType
 from voice_changer.common.OnnxLoader import load_onnx_model
 from voice_changer.common.OnnxIOHelper import (
     OnnxCudaIOBufferCache,
+    ort_value_to_torch,
     create_ort_session_with_stream,
     ort_cuda_context,
 )
@@ -52,9 +54,31 @@ class OnnxEmbedder(Embedder):
         so.log_severity_level = 3
         self.fp_dtype_t = torch.float16 if self.is_half else torch.float32
         self.fp_dtype_np = np.float16 if self.is_half else np.float32
-        self.onnx_session, self._bound_to_stream = create_ort_session_with_stream(
-            model, so, device_manager, cuda_stream=self._cuda_stream
+        want_graph = (
+            device_manager.device.type == "cuda"
+            and device_manager.use_cuda_graph()
+            and "CUDAExecutionProvider" in onnxruntime.get_available_providers()
         )
+        self._graph_capable = False
+        self.onnx_session, self._bound_to_stream = create_ort_session_with_stream(
+            model, so, device_manager, cuda_stream=self._cuda_stream, cuda_graph=want_graph
+        )
+        # ORT native CUDA Graph needs fully static GPU-resident I/O: only enabled for models with a
+        # single audio input (no CPU-side auxiliary inputs) that actually run on CUDAExecutionProvider.
+        if want_graph:
+            only_audio = len(self.onnx_session.get_inputs()) == 1
+            on_cuda = self.onnx_session.get_providers()[:1] == ["CUDAExecutionProvider"]
+            if only_audio and on_cuda:
+                self._graph_capable = True
+            else:
+                self.onnx_session, self._bound_to_stream = create_ort_session_with_stream(
+                    model, so, device_manager, cuda_stream=self._cuda_stream, cuda_graph=False
+                )
+        self._graph_entries = {}
+        self._graph_failed = set()
+        self._graph_lock = threading.RLock()
+        self._load_args = (file, embedder_type)
+        self.cuda_graph_stats = {"captures": 0, "replays": 0, "eager": 0, "failures": 0}
 
         inputs = self.onnx_session.get_inputs()
         outputs = self.onnx_session.get_outputs()
@@ -137,6 +161,89 @@ class OnnxEmbedder(Embedder):
                 )
         return feeds
 
+    # One graph only: ORT captures in global mode and a second capture on a live session proved fragile.
+    MAX_GRAPHS = 1
+
+    def sync_cuda_graph(self) -> None:
+        """Rebuild the ORT session if the CUDA Graph request changed since it was loaded."""
+        want = DeviceManager.get_instance().use_cuda_graph()
+        if want != self._graph_capable and getattr(self, "_load_args", None) is not None:
+            file, embedder_type = self._load_args
+            self.load_model(file, embedder_type)
+
+    @staticmethod
+    def _graph_run_options(graph_id: int) -> onnxruntime.RunOptions:
+        ro = onnxruntime.RunOptions()
+        ro.add_run_config_entry("gpu_graph_id", str(graph_id))
+        return ro
+
+    def _graph_entry(self, feats_t: torch.Tensor, target_output: str):
+        """Return (entry|None). Captures lazily; one ORT graph id per distinct input shape."""
+        key = (tuple(feats_t.shape), target_output)
+        if key in self._graph_failed:
+            return None
+        entry = self._graph_entries.get(key)
+        if entry is not None:
+            return entry
+        if len(self._graph_entries) >= self.MAX_GRAPHS:
+            return None
+        graph_id = len(self._graph_entries)
+        try:
+            in_buf = feats_t.clone()
+            # Probe the output shape/dtype with a non-graph run (id -1) and dynamic output binding.
+            probe = self.onnx_session.io_binding()
+            probe.bind_input(
+                self._input_name, device_type="cuda", device_id=feats_t.device.index,
+                element_type=self._audio_dtype_np, shape=tuple(in_buf.shape), buffer_ptr=in_buf.data_ptr(),
+            )
+            probe.bind_output(target_output, device_type="cuda", device_id=feats_t.device.index)
+            self.onnx_session.run_with_iobinding(probe, self._graph_run_options(-1))
+            probe_out = ort_value_to_torch(probe.get_outputs()[0], feats_t.device)
+            out_buf = torch.empty_like(probe_out.contiguous())
+            np_dtype = {torch.float16: np.float16, torch.float32: np.float32}[out_buf.dtype]
+            binding = self.onnx_session.io_binding()
+            binding.bind_input(
+                self._input_name, device_type="cuda", device_id=feats_t.device.index,
+                element_type=self._audio_dtype_np, shape=tuple(in_buf.shape), buffer_ptr=in_buf.data_ptr(),
+            )
+            binding.bind_output(
+                target_output, device_type="cuda", device_id=feats_t.device.index,
+                element_type=np_dtype, shape=tuple(out_buf.shape), buffer_ptr=out_buf.data_ptr(),
+            )
+            ro = self._graph_run_options(graph_id)
+            # ORT 1.20 runs several eager passes before capturing (observed capture on run 7, replay on run 8).
+            # Complete both capture and a verification replay here while single-threaded.
+            for _ in range(8):
+                self.onnx_session.run_with_iobinding(binding, ro)
+            torch.cuda.current_stream(feats_t.device).synchronize()
+            entry = (in_buf, out_buf, binding, ro)
+            self._graph_entries[key] = entry
+            self.cuda_graph_stats["captures"] += 1
+            logger.info("[Embedder] ORT CUDA Graph captured: input=%s graph_id=%d", key[0], graph_id)
+            return entry
+        except Exception as e:
+            logger.warning("[Embedder] ORT CUDA Graph capture failed (%s); falling back to eager.", e)
+            self._graph_failed.add(key)
+            self.cuda_graph_stats["failures"] += 1
+            return None
+
+    def ensure_graph(self, feats: torch.Tensor, embOutputLayer=9, useFinalProj=True) -> None:
+        """Capture the ORT graph (if needed) from a quiet, single-threaded point.
+
+        ORT captures with cudaStreamCaptureModeGlobal, so any concurrent CUDA allocation from another
+        thread (e.g. the pitch worker) would abort the capture. Call this before spawning workers.
+        """
+        if not (self._graph_capable and feats.device.type == "cuda" and DeviceManager.get_instance().use_cuda_graph()):
+            return
+        target_output = self._select_output_name(embOutputLayer, useFinalProj)
+        feats_t = feats.to(dtype=self._audio_dtype_t).contiguous()
+        key = (tuple(feats_t.shape), target_output)
+        if key in self._graph_entries or key in self._graph_failed:
+            return
+        with ort_cuda_context(feats_t.device, self._bound_to_stream, self._cuda_stream):
+            with self._graph_lock:
+                self._graph_entry(feats_t, target_output)
+
     def extract_features(
         self, feats: torch.Tensor, embOutputLayer=9, useFinalProj=True
     ) -> torch.Tensor:
@@ -145,6 +252,24 @@ class OnnxEmbedder(Embedder):
         if feats.device.type == 'cuda':
             feats_t = feats.to(dtype=self._audio_dtype_t).contiguous()
             with ort_cuda_context(feats_t.device, self._bound_to_stream, self._cuda_stream):
+                graph_ok = self._graph_capable and DeviceManager.get_instance().use_cuda_graph()
+                if graph_ok:
+                    with self._graph_lock:
+                        entry = self._graph_entry(feats_t, target_output)
+                        if entry is not None:
+                            in_buf, out_buf, g_binding, g_ro = entry
+                            try:
+                                in_buf.copy_(feats_t)
+                                self.onnx_session.run_with_iobinding(g_binding, g_ro)
+                                self.cuda_graph_stats["replays"] += 1
+                                return out_buf.clone().to(dtype=self.fp_dtype_t)
+                            except Exception as e:
+                                logger.warning("[Embedder] ORT CUDA Graph replay failed (%s); falling back to eager.", e)
+                                self._graph_entries.pop((tuple(feats_t.shape), target_output), None)
+                                self._graph_failed.add((tuple(feats_t.shape), target_output))
+                                self.cuda_graph_stats["failures"] += 1
+                if self._graph_capable:
+                    self.cuda_graph_stats["eager"] += 1
                 binding = self.onnx_session.io_binding()
                 binding.bind_input(
                     self._input_name,
@@ -167,6 +292,7 @@ class OnnxEmbedder(Embedder):
                     [target_output],
                     input_sig,
                     feats_t.device,
+                    run_options=self._graph_run_options(-1) if self._graph_capable else None,
                 )[0]
         else:
             feed = {

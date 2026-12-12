@@ -277,7 +277,7 @@ class VoiceChangerV2:
 
             self.vcmodel.update_settings(key, val, old_val)
 
-            if key in {'gpu', 'forceFp32', 'inferencePrecision', 'disableJit', 'useTensorRT', 'useONNX'}:
+            if key in {'gpu', 'forceFp32', 'inferencePrecision', 'disableJit', 'useTensorRT', 'useONNX', 'useCudaGraph'}:
                 self.warmup(step=5, total=5)
             elif key == 'f0Detector':
                 self.warmup(step=2, total=2)

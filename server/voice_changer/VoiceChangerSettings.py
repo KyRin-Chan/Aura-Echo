@@ -99,6 +99,7 @@ class VoiceChangerSettings:
     _inferencePrecision: str = "fp16"
     _disableJit: int = 0
     _useTensorRT: int = 0
+    _useCudaGraph: int = 0
 
     _passThrough: bool = False
     _recordIO: int = 0
@@ -236,6 +237,14 @@ class VoiceChangerSettings:
     @useTensorRT.setter
     def useTensorRT(self, enable: str):
         self._useTensorRT = int(enable)
+
+    @property
+    def useCudaGraph(self):
+        return self._useCudaGraph
+
+    @useCudaGraph.setter
+    def useCudaGraph(self, enable: str):
+        self._useCudaGraph = int(enable)
 
     # Server Audio settings
     _serverAudioStated: int = 0

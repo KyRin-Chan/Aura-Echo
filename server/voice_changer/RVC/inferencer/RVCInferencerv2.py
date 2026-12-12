@@ -5,6 +5,7 @@ import logging
 from safetensors import safe_open
 from const import EnumInferenceTypes
 from voice_changer.common.JitCache import get_jit_cache_path, load_jit_cache, save_jit_cache
+from voice_changer.common.TorchUtils import StaticCUDAGraphRunner
 from voice_changer.common.deviceManager.DeviceManager import DeviceManager
 from voice_changer.RVC.inferencer.Inferencer import Inferencer
 from .rvc_models.infer_pack.models import SynthesizerTrnMs768NSFsid
@@ -90,6 +91,72 @@ class RVCInferencerv2(Inferencer):
         self.model = model
         return self
 
+    def _get_graph_runner(self, device: torch.device) -> StaticCUDAGraphRunner | None:
+        """Lazily create the CUDA Graph runner when enabled (opt-in) and on a CUDA device."""
+        if device.type != "cuda" or not DeviceManager.get_instance().use_cuda_graph():
+            return None
+        runner = getattr(self, "_cuda_graph_runner", None)
+        if runner is None:
+            # TorchScript's profiling executor needs several runs before kernels are stable.
+            runner = StaticCUDAGraphRunner(
+                self._graph_fn,
+                warmup_steps=5 if getattr(self, "use_jit", False) else 3,
+                name="RVCv2",
+                max_graphs=4,
+            )
+            self._cuda_graph_runner = runner
+        return runner
+
+    def reset_cuda_graph(self) -> None:
+        runner = getattr(self, "_cuda_graph_runner", None)
+        if runner is not None:
+            runner.reset()
+
+    def _run_model(
+        self,
+        feats_t: torch.Tensor,
+        pitch_length: torch.Tensor,
+        pitch: torch.Tensor,
+        pitchf_t: torch.Tensor,
+        sid: torch.Tensor,
+        skip_head: int,
+        return_length: int,
+        formant_length: int,
+        init_phase: torch.Tensor | None,
+        autocast_cache: bool = True,
+    ) -> torch.Tensor:
+        amp_dtype = getattr(self, "amp_dtype", None)
+        amp_ctx = (
+            # The autocast weight-cast cache must be off inside CUDA Graph capture (cached casts would
+            # live in the graph's private pool and be freed/overwritten afterwards).
+            torch.amp.autocast(device_type="cuda", dtype=amp_dtype, cache_enabled=autocast_cache)
+            if (amp_dtype is not None and feats_t.device.type == "cuda")
+            else contextlib.nullcontext()
+        )
+        with torch.jit.optimized_execution(self.use_jit), amp_ctx:
+            out = self.model.infer(
+                feats_t,
+                pitch_length,
+                pitch,
+                pitchf_t,
+                sid,
+                skip_head=skip_head,
+                return_length=return_length,
+                formant_length=formant_length,
+                init_phase=init_phase,
+            )
+            return out[0][0, 0]
+
+    def _graph_fn(self, *args) -> torch.Tensor:
+        # args = (feats, pitch_length, pitch, pitchf, sid[, init_phase], skip_head, return_length, formant_length)
+        *tensors, skip_head, return_length, formant_length = args
+        init_phase = tensors[5] if len(tensors) > 5 else None
+        return self._run_model(
+            tensors[0], tensors[1], tensors[2], tensors[3], tensors[4],
+            skip_head, return_length, formant_length, init_phase,
+            autocast_cache=False,
+        )
+
     @torch.no_grad()
     def infer(
         self,
@@ -109,23 +176,20 @@ class RVCInferencerv2(Inferencer):
         feats_t = feats.to(dtype=model_dtype)
         pitchf_t = pitchf.to(dtype=model_dtype) if pitchf is not None else pitchf
 
-        amp_dtype = getattr(self, "amp_dtype", None)
-        amp_ctx = (
-            torch.amp.autocast(device_type="cuda", dtype=amp_dtype)
-            if (amp_dtype is not None and feats_t.device.type == "cuda")
-            else contextlib.nullcontext()
+        # Graph-safe core: TextEncoder -> flow -> NSF decoder (static shapes, device-only ops).
+        # Pitch extraction / index search / smoothing stay eager in Pipeline (host syncs, dynamic flow).
+        runner = (
+            self._get_graph_runner(feats_t.device)
+            if (pitch is not None and pitchf_t is not None)
+            else None
         )
-        with torch.jit.optimized_execution(self.use_jit), amp_ctx:
-            out = self.model.infer(
-                feats_t,
-                pitch_length,
-                pitch,
-                pitchf_t,
-                sid,
-                skip_head=skip_head,
-                return_length=return_length,
-                formant_length=formant_length,
-                init_phase=init_phase,
-            )
-            res = out[0][0, 0]
-        return res
+        if runner is not None:
+            tensors = (feats_t, pitch_length, pitch, pitchf_t, sid)
+            if init_phase is not None:
+                tensors = tensors + (init_phase,)
+            return runner.run(tensors, (int(skip_head), int(return_length), int(formant_length)))
+
+        return self._run_model(
+            feats_t, pitch_length, pitch, pitchf_t, sid,
+            skip_head, return_length, formant_length, init_phase,
+        )

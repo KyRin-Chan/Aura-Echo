@@ -123,6 +123,7 @@ class VoiceChangerManager(ServerAudioCallbacks):
             self.settings.disableJit,
             self.settings.useTensorRT,
             self.settings.inferencePrecision,
+            use_cuda_graph=bool(self.settings.useCudaGraph),
         )
 
         self.vc = VoiceChangerV2(self.settings)
@@ -476,6 +477,8 @@ class VoiceChangerManager(ServerAudioCallbacks):
                 self.device_manager.set_disable_jit(val)
             elif key == 'useTensorRT':
                 self.device_manager.set_use_tensorrt(bool(val))
+            elif key == 'useCudaGraph':
+                self.device_manager.set_use_cuda_graph(bool(val))
             # FIXME: This is a very counter-intuitive handling of audio modes...
             # Map "serverAudioSampleRate" to "inputSampleRate" and "outputSampleRate"
             # since server audio can have its sample rate configured.

@@ -14,7 +14,7 @@ import torch.nn.functional as F
 from const import F0_MEL_MIN, F0_MEL_MAX, HUBERT_SAMPLE_RATE, WINDOW_SIZE
 from voice_changer.audio_effects.AudioEffectsManager import AudioEffectsManager
 from voice_changer.common.AudioDSP import ReflectKaiserResampler, map_f0_distribution
-from voice_changer.common.TorchUtils import circular_write
+from voice_changer.common.TorchUtils import StaticCUDAGraphRunner, circular_write
 from voice_changer.common.deviceManager.DeviceManager import DeviceManager
 from voice_changer.embedder.Embedder import Embedder
 from voice_changer.pitch_extractor.PitchExtractor import PitchExtractor
@@ -340,6 +340,72 @@ class Pipeline:
         x[1:-1] = torch.where(is_spike, med, mid)
         return x.to(dtype=f0.dtype)
 
+    def _get_post_graph_runner(self, like: torch.Tensor):
+        if like.device.type != "cuda" or not DeviceManager.get_instance().use_cuda_graph():
+            return None
+        runner = getattr(self, "_post_graph_runner", None)
+        if runner is None:
+            runner = StaticCUDAGraphRunner(self._pitch_post_core, warmup_steps=3, name="PitchPost", max_graphs=4)
+            self._post_graph_runner = runner
+        return runner
+
+    def reset_post_graph(self) -> None:
+        runner = getattr(self, "_post_graph_runner", None)
+        if runner is not None:
+            runner.reset()
+
+    def _get_f0_gain_tensor(self, f0_up_key: float, like: torch.Tensor) -> torch.Tensor:
+        """Persistent 0-d device scalar 2**(key/12); refreshed only when the key changes."""
+        key = (float(f0_up_key), like.device, like.dtype)
+        cached = getattr(self, "_f0_gain_cache", None)
+        if cached is None or cached[0] != key:
+            t = torch.tensor(2 ** (float(f0_up_key) / 12), dtype=like.dtype, device=like.device)
+            cached = (key, t)
+            self._f0_gain_cache = cached
+        return cached[1]
+
+    def _pitch_post_core(self, f0, raw_conf, gain_t, pitch_mode):
+        orig_voiced = f0 > 0
+        f0 = f0 * gain_t
+        f0 = self._stabilize_f0(f0, pitch_mode=pitch_mode)
+        raw_conf = raw_conf.reshape(-1).float()
+        orig_voiced_1d = orig_voiced.reshape(-1)
+        if raw_conf.shape[0] != f0.shape[0]:
+            if orig_voiced_1d.shape[0] == f0.shape[0]:
+                raw_conf = torch.where(
+                    orig_voiced_1d & (f0 > 0),
+                    torch.ones_like(f0, dtype=torch.float32),
+                    torch.where(
+                        f0 > 0,
+                        torch.full_like(f0, 0.2, dtype=torch.float32),
+                        torch.zeros_like(f0, dtype=torch.float32),
+                    ),
+                )
+            else:
+                raw_conf = (f0 > 0).float()
+        else:
+            if orig_voiced_1d.shape[0] == f0.shape[0]:
+                bridged_conf = torch.clamp(raw_conf, min=0.0, max=0.20)
+                voiced_conf = torch.clamp(raw_conf, min=0.35, max=1.0)
+                raw_conf = torch.where(
+                    f0 > 0,
+                    torch.where(orig_voiced_1d, voiced_conf, bridged_conf),
+                    torch.zeros_like(raw_conf),
+                )
+            else:
+                raw_conf = torch.where(
+                    f0 > 0,
+                    torch.clamp(raw_conf, min=0.35, max=1.0),
+                    torch.zeros_like(raw_conf),
+                )
+        mel_scale = 254.0 / (F0_MEL_MAX - F0_MEL_MIN)
+        mel_bias = 1.0 - F0_MEL_MIN * mel_scale
+        f0_mel = torch.log1p(f0 * (1.0 / 700.0))
+        f0_mel.mul_(1127.0 * mel_scale).add_(mel_bias).clamp_(1.0, 255.0).round_()
+        f0_coarse = f0_mel.long()
+        f0_coarse.masked_fill_(f0 == 0, 0)
+        return f0, f0_coarse, raw_conf
+
     def extract_pitch(
         self,
         audio: torch.Tensor,
@@ -380,108 +446,125 @@ class Pipeline:
             )
             raw_conf = (f0 > 0).float()
 
-        orig_voiced = f0 > 0
+        auto_tune_effect = self._get_active_autotune()
         pitch_mode = str(pitch_dist_cfg.get("pitch_mode", "speech")) if pitch_dist_cfg is not None else "speech"
-
-        if (
+        cfg_active = (
             pitch_dist_cfg is not None
             and float(pitch_dist_cfg.get("src_mean", 0.0)) > 0.0
             and float(pitch_dist_cfg.get("tgt_mean", 0.0)) > 0.0
-        ):
-            f0 = self._stabilize_f0(f0, pitch_mode=pitch_mode)
-            base_src_mean = float(pitch_dist_cfg["src_mean"])
-            tgt_mean_val = float(pitch_dist_cfg["tgt_mean"])
-            effective_src_mean = base_src_mean
-            if pitch_mode == "speech" and pitch_hop_frames is not None and pitch_hop_frames > 0 and f0.numel() > 0:
-                cfg_key = (round(base_src_mean, 4), round(tgt_mean_val, 4))
-                if self._online_src_cfg_key != cfg_key or self._online_src_log2_ema is None:
-                    self._online_src_cfg_key = cfg_key
-                    self._online_src_log2_ema = base_src_mean
-                    self._online_src_voiced_frames = 0
-
-                hop_n = min(int(pitch_hop_frames), int(f0.shape[0]))
-                f0_new = f0[-hop_n:].float()
-                log2_new = torch.log2(f0_new.clamp_min(1e-3))
-                inlier = (f0_new >= 55.0) & (f0_new <= 800.0) & ((log2_new - base_src_mean).abs() <= 1.2)
-                inlier_f = inlier.to(dtype=torch.float32)
-                n_v_f, sum_log2 = torch.stack([
-                    inlier_f.sum(),
-                    torch.where(inlier, log2_new, torch.zeros_like(log2_new)).sum(),
-                ]).tolist()
-                n_v = int(round(n_v_f))
-                if n_v > 0:
-                    mean_log2 = float(sum_log2) / float(n_v)
-                    alpha = 1.0 / 1500.0
-                    decay = (1.0 - alpha) ** n_v
-                    self._online_src_log2_ema = decay * float(self._online_src_log2_ema) + (1.0 - decay) * mean_log2
-                    self._online_src_voiced_frames += n_v
-
-                drift = max(-2.0 / 12.0, min(2.0 / 12.0, float(self._online_src_log2_ema) - base_src_mean))
-                ramp = min(1.0, float(self._online_src_voiced_frames) / 300.0)
-                effective_src_mean = base_src_mean + drift * ramp
-
-            f0 = map_f0_distribution(
-                f0,
-                src_log2_mean=effective_src_mean,
-                src_log2_std=float(pitch_dist_cfg.get("src_std", 0.0)),
-                tgt_log2_mean=tgt_mean_val,
-                tgt_log2_std=float(pitch_dist_cfg.get("tgt_std", 0.0)),
-                tgt_f0_p10=float(pitch_dist_cfg.get("tgt_p10", 0.0)),
-                tgt_f0_p90=float(pitch_dist_cfg.get("tgt_p90", 0.0)),
-                pitch_scale=float(pitch_dist_cfg.get("pitch_scale", 1.0)),
-                pitch_offset_semitones=float(pitch_dist_cfg.get("pitch_offset", 0.0)) - float(formant_pitch_comp),
-                pitch_mode=pitch_mode,
-            )
-        else:
-            f0 = f0 * (2 ** (f0_up_key / 12))
-            f0 = self._stabilize_f0(f0, pitch_mode=pitch_mode)
-
-        raw_conf = raw_conf.reshape(-1).float()
-        orig_voiced_1d = orig_voiced.reshape(-1)
-        if raw_conf.shape[0] != f0.shape[0]:
-            if orig_voiced_1d.shape[0] == f0.shape[0]:
-                raw_conf = torch.where(
-                    orig_voiced_1d & (f0 > 0),
-                    torch.ones_like(f0, dtype=torch.float32),
-                    torch.where(
-                        f0 > 0,
-                        torch.full_like(f0, 0.2, dtype=torch.float32),
-                        torch.zeros_like(f0, dtype=torch.float32),
-                    ),
-                )
-            else:
-                raw_conf = (f0 > 0).float()
-        else:
-            if orig_voiced_1d.shape[0] == f0.shape[0]:
-                bridged_conf = torch.clamp(raw_conf, min=0.0, max=0.20)
-                voiced_conf = torch.clamp(raw_conf, min=0.35, max=1.0)
-                raw_conf = torch.where(
-                    f0 > 0,
-                    torch.where(orig_voiced_1d, voiced_conf, bridged_conf),
-                    torch.zeros_like(raw_conf),
-                )
-            else:
-                raw_conf = torch.where(
-                    f0 > 0,
-                    torch.clamp(raw_conf, min=0.35, max=1.0),
-                    torch.zeros_like(raw_conf),
-                )
-
-        auto_tune_effect = self._get_active_autotune()
-        hop_frames = (
-            min(pitch_hop_frames, f0.shape[0])
-            if (pitch_hop_frames is not None and pitch_hop_frames > 0)
-            else f0.shape[0]
         )
-        if auto_tune_effect is not None:
-            f0 = self._apply_autotune_tail(f0, auto_tune_effect, hop_frames)
+        # Default path (no pitch-distribution mapping / autotune): the whole post-extraction tail
+        # (key shift, V-UV bridging, spike filter, confidence blend, mel coarse) is pure tensor math
+        # with static shapes -> one CUDA Graph replay instead of ~100 tiny launches.
+        post_runner = (
+            None if (cfg_active or auto_tune_effect is not None) else self._get_post_graph_runner(f0)
+        )
+        if post_runner is not None:
+            gain_t = self._get_f0_gain_tensor(f0_up_key, f0)
+            f0, f0_coarse, raw_conf = post_runner.run((f0, raw_conf, gain_t), (pitch_mode,))
+        else:
+            orig_voiced = f0 > 0
+            pitch_mode = str(pitch_dist_cfg.get("pitch_mode", "speech")) if pitch_dist_cfg is not None else "speech"
 
-        mel_scale = 254.0 / (F0_MEL_MAX - F0_MEL_MIN)
-        mel_bias = 1.0 - F0_MEL_MIN * mel_scale
-        f0_mel = torch.log1p(f0 * (1.0 / 700.0))
-        f0_mel.mul_(1127.0 * mel_scale).add_(mel_bias).clamp_(1.0, 255.0).round_()
-        f0_coarse = f0_mel.long()
-        f0_coarse.masked_fill_(f0 == 0, 0)
+            if (
+                pitch_dist_cfg is not None
+                and float(pitch_dist_cfg.get("src_mean", 0.0)) > 0.0
+                and float(pitch_dist_cfg.get("tgt_mean", 0.0)) > 0.0
+            ):
+                f0 = self._stabilize_f0(f0, pitch_mode=pitch_mode)
+                base_src_mean = float(pitch_dist_cfg["src_mean"])
+                tgt_mean_val = float(pitch_dist_cfg["tgt_mean"])
+                effective_src_mean = base_src_mean
+                if pitch_mode == "speech" and pitch_hop_frames is not None and pitch_hop_frames > 0 and f0.numel() > 0:
+                    cfg_key = (round(base_src_mean, 4), round(tgt_mean_val, 4))
+                    if self._online_src_cfg_key != cfg_key or self._online_src_log2_ema is None:
+                        self._online_src_cfg_key = cfg_key
+                        self._online_src_log2_ema = base_src_mean
+                        self._online_src_voiced_frames = 0
+
+                    hop_n = min(int(pitch_hop_frames), int(f0.shape[0]))
+                    f0_new = f0[-hop_n:].float()
+                    log2_new = torch.log2(f0_new.clamp_min(1e-3))
+                    inlier = (f0_new >= 55.0) & (f0_new <= 800.0) & ((log2_new - base_src_mean).abs() <= 1.2)
+                    inlier_f = inlier.to(dtype=torch.float32)
+                    n_v_f, sum_log2 = torch.stack([
+                        inlier_f.sum(),
+                        torch.where(inlier, log2_new, torch.zeros_like(log2_new)).sum(),
+                    ]).tolist()
+                    n_v = int(round(n_v_f))
+                    if n_v > 0:
+                        mean_log2 = float(sum_log2) / float(n_v)
+                        alpha = 1.0 / 1500.0
+                        decay = (1.0 - alpha) ** n_v
+                        self._online_src_log2_ema = decay * float(self._online_src_log2_ema) + (1.0 - decay) * mean_log2
+                        self._online_src_voiced_frames += n_v
+
+                    drift = max(-2.0 / 12.0, min(2.0 / 12.0, float(self._online_src_log2_ema) - base_src_mean))
+                    ramp = min(1.0, float(self._online_src_voiced_frames) / 300.0)
+                    effective_src_mean = base_src_mean + drift * ramp
+
+                f0 = map_f0_distribution(
+                    f0,
+                    src_log2_mean=effective_src_mean,
+                    src_log2_std=float(pitch_dist_cfg.get("src_std", 0.0)),
+                    tgt_log2_mean=tgt_mean_val,
+                    tgt_log2_std=float(pitch_dist_cfg.get("tgt_std", 0.0)),
+                    tgt_f0_p10=float(pitch_dist_cfg.get("tgt_p10", 0.0)),
+                    tgt_f0_p90=float(pitch_dist_cfg.get("tgt_p90", 0.0)),
+                    pitch_scale=float(pitch_dist_cfg.get("pitch_scale", 1.0)),
+                    pitch_offset_semitones=float(pitch_dist_cfg.get("pitch_offset", 0.0)) - float(formant_pitch_comp),
+                    pitch_mode=pitch_mode,
+                )
+            else:
+                f0 = f0 * (2 ** (f0_up_key / 12))
+                f0 = self._stabilize_f0(f0, pitch_mode=pitch_mode)
+
+            raw_conf = raw_conf.reshape(-1).float()
+            orig_voiced_1d = orig_voiced.reshape(-1)
+            if raw_conf.shape[0] != f0.shape[0]:
+                if orig_voiced_1d.shape[0] == f0.shape[0]:
+                    raw_conf = torch.where(
+                        orig_voiced_1d & (f0 > 0),
+                        torch.ones_like(f0, dtype=torch.float32),
+                        torch.where(
+                            f0 > 0,
+                            torch.full_like(f0, 0.2, dtype=torch.float32),
+                            torch.zeros_like(f0, dtype=torch.float32),
+                        ),
+                    )
+                else:
+                    raw_conf = (f0 > 0).float()
+            else:
+                if orig_voiced_1d.shape[0] == f0.shape[0]:
+                    bridged_conf = torch.clamp(raw_conf, min=0.0, max=0.20)
+                    voiced_conf = torch.clamp(raw_conf, min=0.35, max=1.0)
+                    raw_conf = torch.where(
+                        f0 > 0,
+                        torch.where(orig_voiced_1d, voiced_conf, bridged_conf),
+                        torch.zeros_like(raw_conf),
+                    )
+                else:
+                    raw_conf = torch.where(
+                        f0 > 0,
+                        torch.clamp(raw_conf, min=0.35, max=1.0),
+                        torch.zeros_like(raw_conf),
+                    )
+
+            auto_tune_effect = self._get_active_autotune()
+            hop_frames = (
+                min(pitch_hop_frames, f0.shape[0])
+                if (pitch_hop_frames is not None and pitch_hop_frames > 0)
+                else f0.shape[0]
+            )
+            if auto_tune_effect is not None:
+                f0 = self._apply_autotune_tail(f0, auto_tune_effect, hop_frames)
+
+            mel_scale = 254.0 / (F0_MEL_MAX - F0_MEL_MIN)
+            mel_bias = 1.0 - F0_MEL_MIN * mel_scale
+            f0_mel = torch.log1p(f0 * (1.0 / 700.0))
+            f0_mel.mul_(1127.0 * mel_scale).add_(mel_bias).clamp_(1.0, 255.0).round_()
+            f0_coarse = f0_mel.long()
+            f0_coarse.masked_fill_(f0 == 0, 0)
 
         if pitch is not None and pitchf is not None:
             if pitch_hop_frames is not None:
@@ -1006,6 +1089,9 @@ class Pipeline:
 
             # Pitch extraction and feature extraction in parallel via persistent executor
             audio_emb = audio.to(dtype=self.dtype).view(1, -1)
+            ensure_graph = getattr(self.embedder, "ensure_graph", None)
+            if ensure_graph is not None:
+                ensure_graph(audio_emb, embOutputLayer, useFinalProj)
             if self.use_f0:
                 def _run_feats_worker():
                     try:
