@@ -211,8 +211,9 @@ class OnnxEmbedder(Embedder):
                 element_type=np_dtype, shape=tuple(out_buf.shape), buffer_ptr=out_buf.data_ptr(),
             )
             ro = self._graph_run_options(graph_id)
-            # ORT warms up, then captures the graph on a later run with this exact binding.
-            for _ in range(4):
+            # ORT 1.20 runs several eager passes before capturing (observed capture on run 7, replay on run 8).
+            # Complete both capture and a verification replay here while single-threaded.
+            for _ in range(8):
                 self.onnx_session.run_with_iobinding(binding, ro)
             torch.cuda.current_stream(feats_t.device).synchronize()
             entry = (in_buf, out_buf, binding, ro)
@@ -257,10 +258,16 @@ class OnnxEmbedder(Embedder):
                         entry = self._graph_entry(feats_t, target_output)
                         if entry is not None:
                             in_buf, out_buf, g_binding, g_ro = entry
-                            in_buf.copy_(feats_t)
-                            self.onnx_session.run_with_iobinding(g_binding, g_ro)
-                            self.cuda_graph_stats["replays"] += 1
-                            return out_buf.clone().to(dtype=self.fp_dtype_t)
+                            try:
+                                in_buf.copy_(feats_t)
+                                self.onnx_session.run_with_iobinding(g_binding, g_ro)
+                                self.cuda_graph_stats["replays"] += 1
+                                return out_buf.clone().to(dtype=self.fp_dtype_t)
+                            except Exception as e:
+                                logger.warning("[Embedder] ORT CUDA Graph replay failed (%s); falling back to eager.", e)
+                                self._graph_entries.pop((tuple(feats_t.shape), target_output), None)
+                                self._graph_failed.add((tuple(feats_t.shape), target_output))
+                                self.cuda_graph_stats["failures"] += 1
                 if self._graph_capable:
                     self.cuda_graph_stats["eager"] += 1
                 binding = self.onnx_session.io_binding()
