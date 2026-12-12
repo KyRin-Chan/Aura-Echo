@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 SERVER_DIR = Path(__file__).resolve().parent
 if str(SERVER_DIR) not in sys.path:
@@ -32,6 +33,7 @@ from voice_changer.common.AudioDSP import (
     soft_knee_limit_np,
 )
 from voice_changer.common.deviceManager.DeviceManager import DeviceManager
+from voice_changer.common.TorchUtils import StaticCUDAGraphRunner
 from voice_changer.Local.ServerAudio import Float32RingBuffer, ServerAudio
 from voice_changer.pitch_extractor.RMVPEFcpePitchExtractor import RMVPEFcpePitchExtractor
 from voice_changer.RVC.pipeline.Pipeline import Pipeline
@@ -4331,6 +4333,263 @@ class TestAudioPipelineQuality(unittest.TestCase):
         self.assertIsNone(pipe._prev_index_delta_raw)
         self.assertIsNone(pipe._prev_index_gate)
         self.assertIsNone(pipe._prev_index_guide)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for IndexPrep graph replay")
+    def test_index_prep_graph_matches_eager_for_ten_chunks_and_dynamic_controls(self):
+        dm = DeviceManager.get_instance()
+        old_graph_setting = dm.use_cuda_graph()
+        old_device = dm.device
+        dm.device = torch.device("cuda")
+        dm.set_use_cuda_graph(True)
+        try:
+            torch.manual_seed(17)
+            device = torch.device("cuda")
+            bank = torch.randn(48, 16, device=device)
+
+            def make_pipe():
+                pipe = Pipeline.__new__(Pipeline)
+                pipe.device = device
+                pipe.use_index = True
+                pipe.use_f0 = False
+                pipe.use_gpu_index = False
+                pipe.use_torch_gpu_index = True
+                pipe.index_reconstruct = bank
+                pipe._gpu_index_norms = torch.sum(bank.float() ** 2, dim=1)
+                pipe._gpu_index_norms_match = pipe._gpu_index_norms.unsqueeze(0).contiguous()
+                pipe._gpu_index_unit = F.normalize(bank.float(), p=2, dim=1).to(bank.dtype).contiguous()
+                pipe._index_search_device = "auto"
+                pipe._prev_index_delta_raw = None
+                pipe._prev_index_guide = None
+                pipe._prev_index_gate = None
+                pipe._index_prep_graph_runner = None
+                pipe._index_scalar_tensors = {}
+                return pipe
+
+            eager_pipe = make_pipe()
+            graph_pipe = make_pipe()
+            eager_history = graph_history = None
+            eager_guide = graph_guide = None
+            max_diff = 0.0
+            for i in range(10):
+                feats = torch.randn(1, 8, 16, device=device) * 0.1 + i * 0.01
+                audio = torch.randn(16 * 160, device=device)
+                if eager_history is None:
+                    eager_history = feats[0, :8].clone()
+                    eager_history.copy_(eager_history[:1].expand_as(eager_history))
+                    graph_history = eager_history.clone()
+                    eager_guide = eager_history.clone()
+                    graph_guide = graph_history.clone()
+                rate = (0.45, 0.7, 0.3)[i % 3]
+                protect = (0.1, 0.6, 0.25, 0.8)[i % 4]
+                smooth = (0.35, 0.7)[i % 2]
+                gate_strength = (0.5, 1.0)[i % 2]
+                top_k_value = 1 + (i % 5)
+                dynamic_search, dynamic_gate = eager_pipe._search_index_with_gate(
+                    feats[0],
+                    top_k=torch.tensor(float(top_k_value), device=device),
+                    gate_strength=torch.tensor(gate_strength, device=device),
+                )
+                fixed_search, fixed_gate = eager_pipe._search_index_with_gate(
+                    feats[0], top_k=top_k_value, gate_strength=gate_strength
+                )
+                self.assertTrue(torch.allclose(dynamic_search, fixed_search, atol=2e-5, rtol=1e-5))
+                self.assertTrue(torch.allclose(dynamic_gate, fixed_gate, atol=2e-5, rtol=1e-5))
+
+                def args(pipe, hist, guide):
+                    scalars = (
+                        pipe._get_index_scalar_tensor("index_rate", rate, feats),
+                        pipe._get_index_scalar_tensor("protect", protect, feats),
+                        pipe._get_index_scalar_tensor("index_gate_strength", gate_strength, feats),
+                        pipe._get_index_scalar_tensor("index_smooth", smooth, feats),
+                        pipe._get_index_scalar_tensor("top_k", top_k_value, feats),
+                    )
+                    return (
+                        feats,
+                        audio,
+                        feats.new_empty((0,)),
+                        feats.new_empty((0,)),
+                        feats.new_empty((0,)),
+                        hist,
+                        guide,
+                        *scalars,
+                    )
+
+                scalar_args = (0, 16, 4, False, "auto")
+                eager_out = eager_pipe._index_and_blend_core(
+                    *args(eager_pipe, eager_history, eager_guide), *scalar_args
+                )
+                runner = graph_pipe._get_index_prep_graph_runner(feats)
+                self.assertIsInstance(runner, StaticCUDAGraphRunner)
+                graph_out = runner.run(
+                    args(graph_pipe, graph_history, graph_guide), scalar_args=scalar_args
+                )
+                max_diff = max(max_diff, float((eager_out[0] - graph_out[0]).abs().max().item()))
+                eager_history.copy_(eager_out[4])
+                graph_history.copy_(graph_out[4])
+                eager_guide.copy_(eager_out[5])
+                graph_guide.copy_(graph_out[5])
+
+            torch.cuda.synchronize()
+            self.assertLess(max_diff, 2e-5)
+            self.assertEqual(graph_pipe._index_prep_graph_runner.stats["captures"], 1)
+            self.assertEqual(graph_pipe._index_prep_graph_runner.stats["replays"], 10)
+
+            # Exercise the chunked >131072-vector retrieval path, including its global candidate shortlist.
+            large_bank = torch.randn(131073, 4, device=device)
+            chunk_pipe = Pipeline.__new__(Pipeline)
+            chunk_pipe.device = device
+            chunk_pipe.use_index = True
+            chunk_pipe.use_gpu_index = False
+            chunk_pipe.use_torch_gpu_index = True
+            chunk_pipe.index_reconstruct = large_bank
+            chunk_pipe._gpu_index_norms = torch.sum(large_bank ** 2, dim=1)
+            chunk_pipe._gpu_index_norms_match = chunk_pipe._gpu_index_norms.unsqueeze(0).contiguous()
+            chunk_pipe._gpu_index_unit = F.normalize(large_bank, p=2, dim=1).contiguous()
+            chunk_pipe._index_search_device = "auto"
+            queries = torch.randn(2, 4, device=device)
+            for k in (1, 4, 16, 17, 32):
+                out_dyn, gate_dyn = chunk_pipe._search_index_with_gate(
+                    queries,
+                    top_k=torch.tensor(float(k), device=device),
+                    gate_strength=torch.tensor(0.7, device=device),
+                )
+                out_ref, gate_ref = chunk_pipe._search_index_with_gate(queries, top_k=k, gate_strength=0.7)
+                self.assertTrue(torch.allclose(out_dyn, out_ref, atol=2e-5, rtol=1e-5))
+                self.assertTrue(torch.allclose(gate_dyn, gate_ref, atol=2e-5, rtol=1e-5))
+                if k > 16:
+                    out_16, gate_16 = chunk_pipe._search_index_with_gate(queries, top_k=16, gate_strength=0.7)
+                    self.assertTrue(torch.allclose(out_ref, out_16, atol=2e-5, rtol=1e-5))
+                    self.assertTrue(torch.allclose(gate_ref, gate_16, atol=2e-5, rtol=1e-5))
+        finally:
+            dm.set_use_cuda_graph(old_graph_setting)
+            dm.device = old_device
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for IndexPrep graph replay")
+    def test_index_prep_graph_matches_eager_when_f0_protect_crosses_threshold(self):
+        dm = DeviceManager.get_instance()
+        old_graph_setting = dm.use_cuda_graph()
+        old_device = dm.device
+        dm.device = torch.device("cuda")
+        dm.set_use_cuda_graph(True)
+        try:
+            device = torch.device("cuda")
+            torch.manual_seed(23)
+            bank = torch.randn(40, 16, device=device)
+
+            def make_pipe():
+                pipe = Pipeline.__new__(Pipeline)
+                pipe.device = device
+                pipe.use_index = True
+                pipe.use_f0 = True
+                pipe.use_gpu_index = False
+                pipe.use_torch_gpu_index = True
+                pipe.index_reconstruct = bank
+                pipe._gpu_index_norms = torch.sum(bank ** 2, dim=1)
+                pipe._gpu_index_norms_match = pipe._gpu_index_norms.unsqueeze(0).contiguous()
+                pipe._gpu_index_unit = F.normalize(bank, p=2, dim=1).contiguous()
+                pipe._index_search_device = "auto"
+                pipe._prev_index_delta_raw = None
+                pipe._prev_index_guide = None
+                pipe._prev_index_gate = None
+                pipe._index_prep_graph_runner = None
+                pipe._index_scalar_tensors = {}
+                return pipe
+
+            eager_pipe = make_pipe()
+            graph_pipe = make_pipe()
+            feats = torch.randn(1, 8, 16, device=device)
+            audio = torch.randn(16 * 160, device=device)
+            pitch = torch.arange(16, device=device, dtype=torch.long).view(1, -1)
+            pitchf = torch.linspace(100, 260, 16, device=device).view(1, -1)
+            conf = torch.linspace(0.05, 0.95, 16, device=device).view(1, -1)
+            eager_delta = feats[0].clone()
+            graph_delta = eager_delta.clone()
+            eager_delta.copy_(eager_delta[:1].expand_as(eager_delta))
+            graph_delta.copy_(graph_delta[:1].expand_as(graph_delta))
+            eager_guide = eager_delta.clone()
+            graph_guide = graph_delta.clone()
+
+            def args(pipe, delta, guide, protect):
+                return (
+                    feats,
+                    audio,
+                    pitch,
+                    pitchf,
+                    conf,
+                    delta,
+                    guide,
+                    pipe._get_index_scalar_tensor("index_rate", 0.8, feats),
+                    pipe._get_index_scalar_tensor("protect", protect, feats),
+                    pipe._get_index_scalar_tensor("index_gate_strength", 0.7, feats),
+                    pipe._get_index_scalar_tensor("index_smooth", 0.6, feats),
+                    pipe._get_index_scalar_tensor("top_k", 5, feats),
+                )
+
+            scalar_args = (0, 16, 4, True, "auto")
+            for protect in (0.25, 0.75):
+                eager_out = eager_pipe._index_and_blend_core(
+                    *args(eager_pipe, eager_delta, eager_guide, protect), *scalar_args
+                )
+                runner = graph_pipe._get_index_prep_graph_runner(feats)
+                self.assertIsInstance(runner, StaticCUDAGraphRunner)
+                graph_out = runner.run(
+                    args(graph_pipe, graph_delta, graph_guide, protect), scalar_args=scalar_args
+                )
+                for eager_tensor, graph_tensor in zip(eager_out, graph_out):
+                    self.assertTrue(torch.allclose(eager_tensor, graph_tensor, atol=2e-5, rtol=1e-5))
+                eager_delta.copy_(eager_out[4])
+                graph_delta.copy_(graph_out[4])
+                eager_guide.copy_(eager_out[5])
+                graph_guide.copy_(graph_out[5])
+            self.assertEqual(graph_pipe._index_prep_graph_runner.stats["captures"], 1)
+            self.assertEqual(graph_pipe._index_prep_graph_runner.stats["replays"], 2)
+        finally:
+            dm.set_use_cuda_graph(old_graph_setting)
+            dm.device = old_device
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for IndexPrep graph replay")
+    def test_index_prep_graph_is_reset_when_search_device_changes(self):
+        dm = DeviceManager.get_instance()
+        old_graph_setting = dm.use_cuda_graph()
+        old_device = dm.device
+        dm.device = torch.device("cuda")
+        dm.set_use_cuda_graph(True)
+        try:
+            device = torch.device("cuda")
+            bank = torch.randn(32, 8, device=device)
+            pipe = Pipeline.__new__(Pipeline)
+            pipe.device = device
+            pipe.device_manager = dm
+            pipe.use_index = True
+            pipe.use_gpu_index = False
+            pipe.use_torch_gpu_index = True
+            pipe.index = None
+            pipe._index_path = None
+            pipe.index_reconstruct = bank
+            pipe._gpu_index_norms = torch.sum(bank ** 2, dim=1)
+            pipe._gpu_index_norms_match = pipe._gpu_index_norms.unsqueeze(0).contiguous()
+            pipe._gpu_index_unit = F.normalize(bank, p=2, dim=1).contiguous()
+            pipe._gpu_index_fp16_disabled = True
+            pipe._index_search_device = "auto"
+            runner = StaticCUDAGraphRunner(lambda x: x + 1, name="IndexPrepResetTest", max_graphs=4)
+            pipe._index_prep_graph_runner = runner
+            sample = torch.ones(4, device=device)
+            self.assertTrue(torch.equal(runner.run((sample,)), sample + 1))
+            self.assertEqual(runner.stats["captures"], 1)
+            self.assertEqual(len(runner._entries), 1)
+
+            pipe.set_index_search_device("cpu")
+            self.assertEqual(len(runner._entries), 0)
+            pipe.set_index_search_device("auto")
+            self.assertEqual(len(runner._entries), 0)
+            current_runner = pipe._get_index_prep_graph_runner(sample)
+            self.assertIs(current_runner, runner)
+            self.assertTrue(torch.equal(current_runner.run((sample,)), sample + 1))
+            self.assertEqual(runner.stats["captures"], 2)
+            self.assertEqual(len(runner._entries), 1)
+        finally:
+            dm.set_use_cuda_graph(old_graph_setting)
+            dm.device = old_device
 
     def test_faiss_ivf_nprobe_minimum_enforced(self):
         import faiss

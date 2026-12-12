@@ -29,6 +29,7 @@ _AUTO_TUNE_MIDI_MAP = {
     "C5": 72, "C#5": 73, "D5": 74, "D#5": 75, "E5": 76,
     "F5": 77, "F#5": 78, "G5": 79, "A5": 81, "C6": 84,
 }
+_MAX_INDEX_TOP_K = 16
 
 
 _AUTOTUNE_ZERO_CONSTS: dict[torch.device, torch.Tensor] = {}
@@ -118,6 +119,8 @@ class Pipeline:
         self._prev_index_delta_raw: Optional[torch.Tensor] = None
         self._prev_index_gate: Optional[torch.Tensor] = None
         self._prev_index_guide: Optional[torch.Tensor] = None
+        self._index_prep_graph_runner: Optional[StaticCUDAGraphRunner] = None
+        self._index_scalar_tensors: dict[str, tuple[torch.Tensor, float]] = {}
         if self.use_index:
             self._ensure_ivf_nprobe(self.index)
             self.set_index_search_device(index_search_device)
@@ -626,6 +629,8 @@ class Pipeline:
         mode = str(search_device).strip().lower()
         if mode not in ("auto", "gpu", "cpu"):
             mode = "auto"
+        if mode != getattr(self, "_index_search_device", None):
+            self.reset_index_prep_graph()
         self._index_search_device = mode
         if not self.use_index or self.index_reconstruct is None:
             return
@@ -730,6 +735,138 @@ class Pipeline:
         self._prev_index_gate = None
         self._prev_index_guide = None
 
+    def _get_index_prep_graph_runner(self, like: torch.Tensor):
+        if like.device.type != "cuda" or not DeviceManager.get_instance().use_cuda_graph():
+            return None
+        runner = getattr(self, "_index_prep_graph_runner", None)
+        if runner is None:
+            runner = StaticCUDAGraphRunner(
+                self._index_and_blend_core,
+                warmup_steps=3,
+                name="IndexPrep",
+                max_graphs=4,
+            )
+            self._index_prep_graph_runner = runner
+        return runner
+
+    def reset_index_prep_graph(self) -> None:
+        runner = getattr(self, "_index_prep_graph_runner", None)
+        if runner is not None:
+            runner.reset()
+
+    def _copy_index_history(self, name: str, value: torch.Tensor) -> torch.Tensor:
+        current = getattr(self, name, None)
+        if (
+            current is None
+            or current.shape != value.shape
+            or current.device != value.device
+            or current.dtype != value.dtype
+        ):
+            current = torch.empty_like(value)
+            setattr(self, name, current)
+        current.copy_(value)
+        return current
+
+    def _index_and_blend_core(
+        self,
+        feats_in: torch.Tensor,
+        audio_16k: torch.Tensor,
+        pitch_in: torch.Tensor,
+        pitchf_in: torch.Tensor,
+        voicing_conf_in: torch.Tensor,
+        prev_delta: torch.Tensor,
+        prev_guide: torch.Tensor,
+        index_rate_t: torch.Tensor,
+        protect_t: torch.Tensor,
+        gate_strength_t: torch.Tensor,
+        index_smooth_t: torch.Tensor,
+        top_k_t: torch.Tensor,
+        skip_offset: int,
+        audio_feats_len: int,
+        pitch_hop_frames: int,
+        use_f0: bool,
+        search_device: str,
+    ):
+        """Tensor-only index retrieval, temporal smoothing, protection and feature fusion."""
+        feats_orig_slice = feats_in[0, skip_offset:]
+        index_audio, index_gate = self._search_index_with_gate(
+            feats_orig_slice.float(), top_k=top_k_t, gate_strength=gate_strength_t, search_device=search_device
+        )
+        delta_raw_unsmoothed = (index_audio.to(dtype=feats_in.dtype) - feats_orig_slice) * index_gate.to(
+            dtype=feats_in.dtype
+        )
+        guide_seq = feats_orig_slice
+        hop_10ms = pitch_hop_frames if pitch_hop_frames >= 1 else None
+        hop_20ms = hop_10ms // 2 if (hop_10ms is not None and hop_10ms >= 2) else None
+        delta_raw = self._smooth_index_temporal(
+            delta_raw_unsmoothed,
+            index_smooth_t,
+            prev_seq=prev_delta,
+            hop_20ms=hop_20ms,
+            hop_10ms=hop_10ms,
+            guide_seq=guide_seq,
+            prev_guide_seq=prev_guide,
+        )
+
+        up_start = skip_offset * 2
+        rem = audio_feats_len - up_start
+        out_feats = self._upscale(feats_in)[:, :audio_feats_len, :]
+        out_pitch = pitch_in[:, -audio_feats_len:] if use_f0 else pitch_in
+        out_pitchf = pitchf_in[:, -audio_feats_len:] if use_f0 else pitchf_in
+        out_conf = voicing_conf_in[:, -audio_feats_len:] if use_f0 else voicing_conf_in
+
+        if rem > 0:
+            delta_up = self._upscale(delta_raw.unsqueeze(0))[:, :rem, :]
+            # Always compute the fricative envelope. On short audio, use unity, matching the old None path.
+            fric_scale = torch.ones((1, rem, 1), device=feats_in.device, dtype=torch.float32)
+            if audio_16k.numel() >= audio_feats_len * WINDOW_SIZE:
+                seg = audio_16k[up_start * WINDOW_SIZE : audio_feats_len * WINDOW_SIZE].float().view(
+                    rem, WINDOW_SIZE
+                )
+                e_tot = torch.mean(seg * seg, dim=1)
+                diff = seg[:, 1:] - seg[:, :-1]
+                e_diff = torch.mean(diff * diff, dim=1)
+                hf_ratio = torch.sqrt(e_diff / (e_tot + 1e-8))
+                consonant_keep = torch.where(
+                    e_tot > 1e-7,
+                    torch.clamp((hf_ratio - 0.85) / 0.55, 0.0, 1.0),
+                    torch.zeros_like(hf_ratio),
+                )
+                fric_scale = (1.0 - 0.85 * consonant_keep).view(1, rem, 1)
+
+            if use_f0:
+                conf_slice = out_conf[:, up_start:audio_feats_len].clamp(0.0, 1.0)
+                protect_blend = protect_t.to(dtype=out_feats.dtype) + (
+                    1.0 - protect_t.to(dtype=out_feats.dtype)
+                ) * conf_slice
+                # protect >= .5 previously bypassed pitch confidence, while still applying fricative scaling.
+                protect_blend = torch.where(protect_t < 0.5, protect_blend, torch.ones_like(protect_blend)).unsqueeze(-1)
+                scale = protect_blend * fric_scale.to(dtype=out_feats.dtype)
+            else:
+                scale = fric_scale.to(dtype=out_feats.dtype)
+            updated = out_feats[:, up_start:audio_feats_len, :] + delta_up * (
+                index_rate_t.to(dtype=out_feats.dtype) * scale
+            )
+            out_feats[:, up_start:audio_feats_len, :] = updated
+        return out_feats, out_pitch, out_pitchf, out_conf, delta_raw_unsmoothed, guide_seq, index_gate
+
+    def _get_index_scalar_tensor(self, name: str, value: float, like: torch.Tensor) -> torch.Tensor:
+        """Return a persistent scalar input buffer, refreshed without changing its address."""
+        entry = self._index_scalar_tensors.get(name)
+        if entry is None:
+            tensor = torch.tensor(float(value), device=like.device, dtype=torch.float32)
+            self._index_scalar_tensors[name] = (tensor, float(value))
+            return tensor
+        tensor, old_value = entry
+        if tensor.device != like.device:
+            tensor = torch.tensor(float(value), device=like.device, dtype=torch.float32)
+            old_value = float(value)
+        elif old_value != float(value):
+            tensor.fill_(float(value))
+            old_value = float(value)
+        self._index_scalar_tensors[name] = (tensor, old_value)
+        return tensor
+
     @staticmethod
     def _ensure_ivf_nprobe(index, min_nprobe: int = 32) -> None:
         if (
@@ -788,7 +925,7 @@ class Pipeline:
     @staticmethod
     def _smooth_index_temporal(
         seq: torch.Tensor,
-        smooth: float,
+        smooth: float | torch.Tensor,
         prev_seq: Optional[torch.Tensor] = None,
         hop_20ms: Optional[int] = None,
         hop_10ms: Optional[int] = None,
@@ -797,8 +934,15 @@ class Pipeline:
         sim_low: float = 0.72,
         sim_high: float = 0.92,
     ) -> torch.Tensor:
-        s = max(0.0, min(1.0, float(smooth)))
-        if s <= 1e-6 or seq.shape[0] < 2:
+        if seq.shape[0] < 2:
+            return seq
+        smooth_is_tensor = isinstance(smooth, torch.Tensor)
+        s = (
+            smooth.to(device=seq.device, dtype=seq.dtype).clamp(0.0, 1.0)
+            if smooth_is_tensor
+            else max(0.0, min(1.0, float(smooth)))
+        )
+        if not smooth_is_tensor and s <= 1e-6:
             return seq
         eff_hop_10ms = (
             int(hop_10ms)
@@ -821,22 +965,29 @@ class Pipeline:
             w_l = (0.25 * s) * e_l.to(dtype=seq.dtype)
             w_r = (0.25 * s) * e_r.to(dtype=seq.dtype)
             w_c = 1.0 - w_l - w_r
-            return w_l * left + w_c * center + w_r * right
+            smoothed = w_l * left + w_c * center + w_r * right
+            return torch.where(s <= 1e-6, seq, smoothed) if smooth_is_tensor else smoothed
 
         w = 0.25 * s
-        return w * (left + right) + (1.0 - 2.0 * w) * center
+        smoothed = w * (left + right) + (1.0 - 2.0 * w) * center
+        return torch.where(s <= 1e-6, seq, smoothed) if smooth_is_tensor else smoothed
 
     @staticmethod
     def _compute_index_gate(
         score: torch.Tensor,
         q_norms: torch.Tensor,
-        gate_s: float,
+        gate_s: float | torch.Tensor,
         device: torch.device,
     ) -> torch.Tensor:
-        if gate_s <= 1e-6:
-            return torch.ones((q_norms.shape[0], 1), dtype=torch.float32, device=device)
         rel_dist = score[:, 0] / (q_norms.squeeze(1) + 1e-6)
         raw_gate = torch.clamp((1.2 - rel_dist) / 0.6, 0.0, 1.0)
+        if isinstance(gate_s, torch.Tensor):
+            gate_s_t = gate_s.to(device=device, dtype=torch.float32).clamp(0.0, 1.0)
+            gate = 1.0 - gate_s_t * (1.0 - raw_gate)
+            return torch.where(gate_s_t <= 1e-6, torch.ones_like(gate), gate).unsqueeze(-1)
+        gate_s = max(0.0, min(1.0, float(gate_s)))
+        if gate_s <= 1e-6:
+            return torch.ones((q_norms.shape[0], 1), dtype=torch.float32, device=device)
         return (1.0 - gate_s * (1.0 - raw_gate)).unsqueeze(-1)
 
     @staticmethod
@@ -855,12 +1006,18 @@ class Pipeline:
     def _search_index_with_gate(
         self,
         audio: torch.Tensor,
-        top_k: int = 5,
-        gate_strength: float = 1.0,
+        top_k: int | torch.Tensor = 5,
+        gate_strength: float | torch.Tensor = 1.0,
         search_device: str = "auto",
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        top_k = max(1, int(top_k))
-        gate_s = max(0.0, min(1.0, float(gate_strength)))
+        if isinstance(top_k, torch.Tensor):
+            return self._search_index_with_gate_dynamic_gpu(audio, top_k, gate_strength)
+        top_k = max(1, min(_MAX_INDEX_TOP_K, int(top_k)))
+        gate_s = (
+            gate_strength.to(device=self.device, dtype=torch.float32).clamp(0.0, 1.0)
+            if isinstance(gate_strength, torch.Tensor)
+            else max(0.0, min(1.0, float(gate_strength)))
+        )
         mode = str(search_device).strip().lower()
         if mode not in ("auto", "gpu", "cpu"):
             mode = "auto"
@@ -990,6 +1147,90 @@ class Pipeline:
         weight /= weight.sum(dim=1, keepdim=True)
         cand = self.index_reconstruct[ix_gather].to(device=self.device, dtype=torch.float32)
         return torch.sum(cand * weight.unsqueeze(2), dim=1), gate
+
+    def _search_index_with_gate_dynamic_gpu(
+        self, audio: torch.Tensor, top_k_t: torch.Tensor, gate_strength: float | torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """GPU search with a fixed output width; top_k changes through a device scalar."""
+        bank = self.index_reconstruct
+        ntotal = bank.shape[0]
+        max_k = min(_MAX_INDEX_TOP_K, ntotal)
+        if max_k <= 0:
+            empty = audio.new_zeros(audio.shape)
+            return empty, audio.new_ones((audio.shape[0], 1), dtype=torch.float32)
+        k_t = top_k_t.reshape(()).to(device=audio.device, dtype=torch.int64).clamp(1, max_k)
+        q = audio.float()
+        q_norms = torch.sum(q * q, dim=1, keepdim=True)
+        q_l2 = torch.sqrt(q_norms.clamp_min(1e-12))
+        q_unit = F.normalize(q, p=2, dim=1, eps=1e-6)
+        unit_bank = self._gpu_index_unit
+        rank = torch.arange(max_k, device=audio.device, dtype=torch.int64).view(1, -1)
+        keep_rank = rank < k_t
+        norms_match = self._gpu_index_norms_match
+
+        if norms_match is not None:
+            pre_k = min(_MAX_INDEX_TOP_K * 4, ntotal)
+            candidate_count = torch.maximum(k_t * 4, torch.full_like(k_t, 16)).clamp(max=ntotal)
+            if ntotal <= 131072:
+                sims = torch.matmul(q_unit.to(dtype=unit_bank.dtype), unit_bank.t())
+                _, ix = torch.topk(sims, k=pre_k, dim=1, largest=True)
+                cand_rank = torch.arange(pre_k, device=audio.device).view(1, -1)
+                cand_valid = cand_rank < candidate_count
+            else:
+                cand_ixs = []
+                cand_sims = []
+                chunk_sz = 65536
+                for start in range(0, ntotal, chunk_sz):
+                    end = min(start + chunk_sz, ntotal)
+                    local_k = min(pre_k, end - start)
+                    sims = torch.matmul(q_unit.to(dtype=unit_bank.dtype), unit_bank[start:end].t())
+                    local_scores, local_ix = torch.topk(sims, k=local_k, dim=1, largest=True)
+                    cand_ixs.append(local_ix + start)
+                    cand_sims.append(local_scores)
+                ix = torch.cat(cand_ixs, dim=1)
+                all_sims = torch.cat(cand_sims, dim=1)
+                _, global_pos = torch.topk(all_sims, k=pre_k, dim=1, largest=True)
+                ix = torch.gather(ix, 1, global_pos)
+                global_rank = torch.arange(pre_k, device=audio.device).view(1, -1)
+                cand_valid = global_rank < candidate_count
+            cand_unit = unit_bank[ix].float()
+            cos = torch.sum(q_unit.unsqueeze(1) * cand_unit, dim=2).clamp(-1.0, 1.0)
+            log_q = torch.log(q_l2)
+            log_bank = 0.5 * torch.log(self._gpu_index_norms.clamp_min(1e-12))
+            log_diff = log_q - log_bank[ix]
+            candidate_score = (2.0 * (1.0 - cos) + 0.20 * (log_diff ** 2)).clamp_min(1e-8)
+            candidate_score = candidate_score.masked_fill(~cand_valid, float("inf"))
+            score, pos = torch.topk(candidate_score, k=max_k, dim=1, largest=False)
+            ix = torch.gather(ix, 1, pos)
+        else:
+            if ntotal <= 131072:
+                sims = torch.matmul(q_unit.to(dtype=bank.dtype), unit_bank.t()).float().clamp(-1.0, 1.0)
+                log_diff = torch.log(q_l2) - 0.5 * torch.log(self._gpu_index_norms.clamp_min(1e-12)).unsqueeze(0)
+                dist = (2.0 * (1.0 - sims) + 0.20 * (log_diff ** 2)).clamp_min(1e-8)
+                score, ix = torch.topk(dist, k=max_k, dim=1, largest=False)
+            else:
+                cand_scores = []
+                cand_indices = []
+                chunk_sz = 65536
+                for start in range(0, ntotal, chunk_sz):
+                    end = min(start + chunk_sz, ntotal)
+                    sims = torch.matmul(q_unit.to(dtype=bank.dtype), unit_bank[start:end].t()).float().clamp(-1.0, 1.0)
+                    log_diff = torch.log(q_l2) - 0.5 * torch.log(self._gpu_index_norms[start:end].clamp_min(1e-12)).unsqueeze(0)
+                    dist = (2.0 * (1.0 - sims) + 0.20 * (log_diff ** 2)).clamp_min(1e-8)
+                    sc, local_ix = torch.topk(dist, k=min(max_k, end - start), dim=1, largest=False)
+                    cand_scores.append(sc)
+                    cand_indices.append(local_ix + start)
+                score_all = torch.cat(cand_scores, dim=1)
+                ix_all = torch.cat(cand_indices, dim=1)
+                score, pos = torch.topk(score_all, k=max_k, dim=1, largest=False)
+                ix = torch.gather(ix_all, 1, pos)
+
+        gate = self._compute_index_gate(score, torch.ones_like(q_norms), gate_strength, audio.device)
+        cand = bank[ix].float()
+        weight = torch.square(1.0 / (score + 1e-6)) * keep_rank.to(dtype=score.dtype)
+        weight = weight / weight.sum(dim=1, keepdim=True).clamp_min(1e-20)
+        out = torch.sum(cand * weight.unsqueeze(2), dim=1)
+        return self._align_index_norm(out, q_l2).to(dtype=bank.dtype), gate
 
     def _search_index(self, audio: torch.Tensor, top_k: int = 1) -> torch.Tensor:
         retrieved, _ = self._search_index_with_gate(audio, top_k=top_k)
@@ -1186,79 +1427,146 @@ class Pipeline:
             ) -> torch.Tensor:
                 # Index feature retrieval & protect blending (single upscale)
                 is_active_index = self.use_index and index_rate > 0
-                use_protect = protect < 0.5
 
                 if is_active_index:
                     flow_head = max(skip_head - 24, 0)
                     skip_offset = flow_head // 2
-                    feats_orig_slice = feats_in[0, skip_offset:]
-                    index_audio, index_gate = self._search_index_with_gate(
-                        feats_orig_slice.float(),
-                        top_k=index_top_k,
-                        gate_strength=index_gate_strength,
-                        search_device=index_search_device,
-                    )
-                    hop_10ms = (
-                        int(pitch_hop_frames)
-                        if (pitch_hop_frames is not None and int(pitch_hop_frames) >= 1)
-                        else None
-                    )
-                    hop_20ms = hop_10ms // 2 if (hop_10ms is not None and hop_10ms >= 2) else None
-                    self._prev_index_gate = index_gate.detach()
+                    # Normalize the search mode before choosing/capturing the graph path.
+                    requested_mode = str(index_search_device).strip().lower()
+                    if requested_mode not in ("auto", "gpu", "cpu"):
+                        requested_mode = "auto"
+                    if requested_mode != self._index_search_device:
+                        self.set_index_search_device(requested_mode)
 
-                    delta_raw = (index_audio.to(dtype=feats_in.dtype) - feats_orig_slice) * index_gate.to(dtype=feats_in.dtype)
-                    delta_raw_unsmoothed = delta_raw.detach()
-                    guide_unsmoothed = feats_orig_slice.detach()
-                    delta_raw = self._smooth_index_temporal(
-                        delta_raw,
-                        index_smooth,
-                        prev_seq=getattr(self, "_prev_index_delta_raw", None),
-                        hop_20ms=hop_20ms,
-                        hop_10ms=hop_10ms,
-                        guide_seq=feats_orig_slice,
-                        prev_guide_seq=getattr(self, "_prev_index_guide", None),
-                    )
-                    self._prev_index_delta_raw = delta_raw_unsmoothed
-                    self._prev_index_guide = guide_unsmoothed
+                    if (
+                        self.use_torch_gpu_index
+                        and self.device.type == "cuda"
+                        and self._index_search_device != "cpu"
+                    ):
 
-                    up_start = skip_offset * 2
-                    rem = audio_feats_len - up_start
-                    fric_scale = self._compute_fricative_index_scale(audio, up_start, audio_feats_len)
-
-                    if self.use_f0 and use_protect:
-                        delta = delta_raw.unsqueeze(0)
-                        feats_in = self._upscale(feats_in)[:, :audio_feats_len, :]
-                        pitch_in = pitch_in[:, -audio_feats_len:]
-                        pitchf_in = pitchf_in[:, -audio_feats_len:]
-                        voicing_conf_in = voicing_conf_in[:, -audio_feats_len:]
-
-                        if rem > 0:
-                            delta_up = self._upscale(delta)[:, :rem, :]
-                            conf_slice = voicing_conf_in[:, up_start:audio_feats_len].clamp(0.0, 1.0)
-                            pitchff = (protect + (1.0 - protect) * conf_slice).to(dtype=feats_in.dtype).unsqueeze(-1)
-                            if fric_scale is not None:
-                                pitchff = pitchff * fric_scale.to(dtype=feats_in.dtype)
-                            feats_in[:, up_start:audio_feats_len, :] = (
-                                feats_in[:, up_start:audio_feats_len, :]
-                                + delta_up * (index_rate * pitchff)
-                            )
-                    elif fric_scale is not None and rem > 0:
-                        delta = delta_raw.unsqueeze(0)
-                        feats_in = self._upscale(feats_in)[:, :audio_feats_len, :]
-                        delta_up = self._upscale(delta)[:, :rem, :]
-                        feats_in[:, up_start:audio_feats_len, :] = (
-                            feats_in[:, up_start:audio_feats_len, :]
-                            + delta_up * (index_rate * fric_scale.to(dtype=feats_in.dtype))
+                        feats_orig_slice = feats_in[0, skip_offset:]
+                        if self._prev_index_delta_raw is None:
+                            self._prev_index_delta_raw = torch.empty_like(feats_orig_slice)
+                            self._prev_index_delta_raw.copy_(feats_orig_slice[:1].expand_as(feats_orig_slice))
+                        if self._prev_index_guide is None:
+                            self._prev_index_guide = torch.empty_like(feats_orig_slice)
+                            self._prev_index_guide.copy_(feats_orig_slice[:1].expand_as(feats_orig_slice))
+                        index_rate_t = self._get_index_scalar_tensor("index_rate", index_rate, feats_in)
+                        protect_t = self._get_index_scalar_tensor("protect", protect, feats_in)
+                        gate_strength_t = self._get_index_scalar_tensor("index_gate_strength", index_gate_strength, feats_in)
+                        index_smooth_t = self._get_index_scalar_tensor("index_smooth", index_smooth, feats_in)
+                        top_k_t = self._get_index_scalar_tensor("top_k", index_top_k, feats_in)
+                        pitch_arg = pitch_in if pitch_in is not None else feats_in.new_empty((0,))
+                        pitchf_arg = pitchf_in if pitchf_in is not None else feats_in.new_empty((0,))
+                        conf_arg = voicing_conf_in if voicing_conf_in is not None else feats_in.new_empty((0,))
+                        runner = self._get_index_prep_graph_runner(feats_in)
+                        core_args = (
+                            feats_in,
+                            audio,
+                            pitch_arg,
+                            pitchf_arg,
+                            conf_arg,
+                            self._prev_index_delta_raw,
+                            self._prev_index_guide,
+                            index_rate_t,
+                            protect_t,
+                            gate_strength_t,
+                            index_smooth_t,
+                            top_k_t,
+                        )
+                        core_scalars = (
+                            skip_offset,
+                            audio_feats_len,
+                            int(pitch_hop_frames or 0),
+                            bool(self.use_f0),
+                            self._index_search_device,
+                        )
+                        if runner is not None and self._index_search_device != "cpu":
+                            (
+                                feats_in,
+                                pitch_out,
+                                pitchf_out,
+                                conf_out,
+                                delta_unsmoothed,
+                                guide_unsmoothed,
+                                index_gate,
+                            ) = runner.run(core_args, scalar_args=core_scalars)
+                        else:
+                            (
+                                feats_in,
+                                pitch_out,
+                                pitchf_out,
+                                conf_out,
+                                delta_unsmoothed,
+                                guide_unsmoothed,
+                                index_gate,
+                            ) = self._index_and_blend_core(*core_args, *core_scalars)
+                        self._prev_index_gate = index_gate.detach()
+                        self._prev_index_delta_raw = self._copy_index_history(
+                            "_prev_index_delta_raw", delta_unsmoothed
+                        )
+                        self._prev_index_guide = self._copy_index_history(
+                            "_prev_index_guide", guide_unsmoothed
                         )
                         if self.use_f0:
-                            pitch_in = pitch_in[:, -audio_feats_len:]
-                            pitchf_in = pitchf_in[:, -audio_feats_len:]
+                            pitch_in, pitchf_in, voicing_conf_in = pitch_out, pitchf_out, conf_out
                     else:
-                        feats_in[0, skip_offset:] = feats_orig_slice + delta_raw * index_rate
-                        feats_in = self._upscale(feats_in)[:, :audio_feats_len, :]
-                        if self.use_f0:
+                        # Preserve the existing FAISS / non-CUDA behavior.
+                        feats_orig_slice = feats_in[0, skip_offset:]
+                        index_audio, index_gate = self._search_index_with_gate(
+                            feats_orig_slice.float(),
+                            top_k=index_top_k,
+                            gate_strength=index_gate_strength,
+                            search_device=index_search_device,
+                        )
+                        hop_10ms = int(pitch_hop_frames) if (pitch_hop_frames is not None and int(pitch_hop_frames) >= 1) else None
+                        hop_20ms = hop_10ms // 2 if (hop_10ms is not None and hop_10ms >= 2) else None
+                        self._prev_index_gate = index_gate.detach()
+                        delta_raw = (index_audio.to(dtype=feats_in.dtype) - feats_orig_slice) * index_gate.to(dtype=feats_in.dtype)
+                        delta_raw_unsmoothed = delta_raw.detach()
+                        guide_unsmoothed = feats_orig_slice.detach()
+                        delta_raw = self._smooth_index_temporal(
+                            delta_raw,
+                            index_smooth,
+                            prev_seq=getattr(self, "_prev_index_delta_raw", None),
+                            hop_20ms=hop_20ms,
+                            hop_10ms=hop_10ms,
+                            guide_seq=feats_orig_slice,
+                            prev_guide_seq=getattr(self, "_prev_index_guide", None),
+                        )
+                        self._prev_index_delta_raw = self._copy_index_history(
+                            "_prev_index_delta_raw", delta_raw_unsmoothed
+                        )
+                        self._prev_index_guide = self._copy_index_history("_prev_index_guide", guide_unsmoothed)
+                        up_start = skip_offset * 2
+                        rem = audio_feats_len - up_start
+                        fric_scale = self._compute_fricative_index_scale(audio, up_start, audio_feats_len)
+                        if self.use_f0 and protect < 0.5:
+                            delta = delta_raw.unsqueeze(0)
+                            feats_in = self._upscale(feats_in)[:, :audio_feats_len, :]
                             pitch_in = pitch_in[:, -audio_feats_len:]
                             pitchf_in = pitchf_in[:, -audio_feats_len:]
+                            voicing_conf_in = voicing_conf_in[:, -audio_feats_len:]
+                            if rem > 0:
+                                delta_up = self._upscale(delta)[:, :rem, :]
+                                conf_slice = voicing_conf_in[:, up_start:audio_feats_len].clamp(0.0, 1.0)
+                                pitchff = (protect + (1.0 - protect) * conf_slice).to(dtype=feats_in.dtype).unsqueeze(-1)
+                                if fric_scale is not None:
+                                    pitchff = pitchff * fric_scale.to(dtype=feats_in.dtype)
+                                feats_in[:, up_start:audio_feats_len, :] += delta_up * (index_rate * pitchff)
+                        elif fric_scale is not None and rem > 0:
+                            feats_in = self._upscale(feats_in)[:, :audio_feats_len, :]
+                            delta_up = self._upscale(delta_raw.unsqueeze(0))[:, :rem, :]
+                            feats_in[:, up_start:audio_feats_len, :] += delta_up * (index_rate * fric_scale.to(dtype=feats_in.dtype))
+                            if self.use_f0:
+                                pitch_in = pitch_in[:, -audio_feats_len:]
+                                pitchf_in = pitchf_in[:, -audio_feats_len:]
+                        else:
+                            feats_in[0, skip_offset:] = feats_orig_slice + delta_raw * index_rate
+                            feats_in = self._upscale(feats_in)[:, :audio_feats_len, :]
+                            if self.use_f0:
+                                pitch_in = pitch_in[:, -audio_feats_len:]
+                                pitchf_in = pitchf_in[:, -audio_feats_len:]
                 else:
                     self.reset_index_state()
                     feats_in = self._upscale(feats_in)[:, :audio_feats_len, :]
