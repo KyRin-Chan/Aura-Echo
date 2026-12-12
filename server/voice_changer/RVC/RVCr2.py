@@ -27,7 +27,7 @@ from voice_changer.common.AudioDSP import (
     _to_mono_float32,
     apply_speech_rms_envelope,
 )
-from voice_changer.common.TorchUtils import circular_write
+from voice_changer.common.TorchUtils import StaticCUDAGraphRunner, circular_write
 from voice_changer.common.deviceManager.DeviceManager import DeviceManager
 from voice_changer.embedder.EmbedderManager import EmbedderManager
 from voice_changer.pitch_extractor.PitchExtractorManager import PitchExtractorManager
@@ -231,6 +231,11 @@ class RVCr2(VoiceChangerModel):
         elif key == 'useONNX':
             self.initialize()
         elif key == 'useCudaGraph' and self.pipeline is not None:
+            self.reset_rms_graph()
+            if hasattr(self.pipeline, 'reset_post_graph'):
+                self.pipeline.reset_post_graph()
+            if hasattr(self.pipeline.embedder, 'sync_cuda_graph'):
+                self.pipeline.embedder.sync_cuda_graph()
             if hasattr(self.pipeline.inferencer, "reset_cuda_graph"):
                 self.pipeline.inferencer.reset_cuda_graph()
             rm = getattr(self.pipeline.pitchExtractor, "rmvpe", None)
@@ -778,6 +783,16 @@ class RVCr2(VoiceChangerModel):
         ref_slice = ref[s0:s1]
         rms_model_sr = int(self.output_sample_rate or self.slotInfo.samplingRate or 40000)
         rms_mix_rate = float(getattr(self.settings, "rmsMixRate", 0.40))
+        runner = self._get_rms_graph_runner(mixed)
+        prev_gain = self._rms_gain_ema_t
+        if runner is not None and prev_gain is not None and prev_gain.device == mixed.device:
+            # Static-shape CUDA Graph: collapses ~180 tiny elementwise launches into one replay.
+            has_vc = voicing_conf is not None and voicing_conf.numel() > 0
+            tensors = (ref_slice, mixed, prev_gain)
+            if has_vc:
+                tensors = tensors + (voicing_conf,)
+            scaled, self._rms_gain_ema_t = runner.run(tensors, (int(rms_model_sr), float(rms_mix_rate), has_vc))
+            return scaled
         scaled, self._rms_gain_ema_t = apply_speech_rms_envelope(
             ref_slice,
             mixed,
@@ -788,6 +803,33 @@ class RVCr2(VoiceChangerModel):
             voicing_conf=voicing_conf,
         )
         return scaled
+
+    def _get_rms_graph_runner(self, like: torch.Tensor):
+        if like.device.type != "cuda" or not DeviceManager.get_instance().use_cuda_graph():
+            return None
+        runner = getattr(self, "_rms_graph_runner", None)
+        if runner is None:
+            runner = StaticCUDAGraphRunner(self._rms_graph_fn, warmup_steps=3, name="PostRMS", max_graphs=6)
+            self._rms_graph_runner = runner
+        return runner
+
+    def _rms_graph_fn(self, *args):
+        # args = (ref_slice, mixed, prev_gain[, voicing_conf], model_sr, mix_rate, has_vc)
+        *tensors, model_sr, mix_rate, has_vc = args
+        return apply_speech_rms_envelope(
+            tensors[0],
+            tensors[1],
+            model_sr=model_sr,
+            rms_mix_rate=mix_rate,
+            prev_gain=tensors[2],
+            hop_samples=None,
+            voicing_conf=tensors[3] if has_vc else None,
+        )
+
+    def reset_rms_graph(self) -> None:
+        runner = getattr(self, "_rms_graph_runner", None)
+        if runner is not None:
+            runner.reset()
 
     def inference(
         self,

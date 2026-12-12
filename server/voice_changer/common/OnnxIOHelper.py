@@ -53,6 +53,7 @@ class OnnxCudaIOBufferCache:
         input_sig: Any,
         device: torch.device,
         clone_outputs: bool = True,
+        run_options: Optional[onnxruntime.RunOptions] = None,
     ) -> List[torch.Tensor]:
         out_tuple = tuple(output_names)
         key = (input_sig, out_tuple)
@@ -70,7 +71,7 @@ class OnnxCudaIOBufferCache:
                         shape=tuple(buf.shape),
                         buffer_ptr=buf.data_ptr(),
                     )
-                session.run_with_iobinding(binding)
+                session.run_with_iobinding(binding, run_options)
                 if clone_outputs:
                     return [cached[name][0].clone() for name in out_tuple]
                 return [cached[name][0] for name in out_tuple]
@@ -82,7 +83,7 @@ class OnnxCudaIOBufferCache:
         for name in out_tuple:
             binding.bind_output(name, device_type="cuda", device_id=device.index)
 
-        session.run_with_iobinding(binding)
+        session.run_with_iobinding(binding, run_options)
         ort_outputs = binding.get_outputs()
         tensors = [ort_value_to_torch(v, device) for v in ort_outputs]
 
@@ -114,6 +115,7 @@ def create_ort_session_with_stream(
     sess_options: onnxruntime.SessionOptions,
     device_manager: Any,
     cuda_stream: Optional[torch.cuda.Stream] = None,
+    cuda_graph: bool = False,
 ) -> Tuple[onnxruntime.InferenceSession, bool]:
     """
     Create an ONNX Runtime InferenceSession, attaching `cuda_stream` to CUDAExecutionProvider
@@ -124,7 +126,7 @@ def create_ort_session_with_stream(
     """
     model_data = model_or_path if isinstance(model_or_path, str) else model_or_path.SerializeToString()
 
-    providers, provider_options = device_manager.get_onnx_execution_provider(cuda_stream=cuda_stream)
+    providers, provider_options = device_manager.get_onnx_execution_provider(cuda_stream=cuda_stream, cuda_graph=cuda_graph)
     has_user_stream = any(
         isinstance(opt, dict) and "user_compute_stream" in opt for opt in provider_options
     )
@@ -152,7 +154,7 @@ def create_ort_session_with_stream(
             logger.warning(
                 f"ORT failed with user_compute_stream ({e}); retrying without custom stream binding."
             )
-            providers, provider_options = device_manager.get_onnx_execution_provider(cuda_stream=None)
+            providers, provider_options = device_manager.get_onnx_execution_provider(cuda_stream=None, cuda_graph=cuda_graph)
             sess = onnxruntime.InferenceSession(
                 model_data,
                 sess_options=sess_options,

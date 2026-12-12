@@ -357,7 +357,7 @@ class DeviceManager(object):
                 return True
         return False
 
-    def get_onnx_execution_provider(self, cuda_stream: Optional[torch.cuda.Stream] = None):
+    def get_onnx_execution_provider(self, cuda_stream: Optional[torch.cuda.Stream] = None, cuda_graph: bool = False):
         cpu_settings = {
             "intra_op_num_threads": 8,
             "execution_mode": onnxruntime.ExecutionMode.ORT_PARALLEL,
@@ -392,6 +392,8 @@ class DeviceManager(object):
                     "cudnn_conv_algo_search": "HEURISTIC",
                     "do_copy_in_default_stream": cuda_stream is None,
                 }
+                if cuda_graph:
+                    cuda_opts["enable_cuda_graph"] = "1"
                 if cuda_stream is not None:
                     cuda_opts["user_compute_stream"] = str(cuda_stream.cuda_stream)
                 options.append(cuda_opts)
