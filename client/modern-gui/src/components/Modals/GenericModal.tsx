@@ -16,12 +16,13 @@ type ModalSize = 'small' | 'medium' | 'large';
 interface GenericModalProps {
   isOpen: boolean;
   onClose: () => void;
-  title: string;
+  title?: string;
   children: ReactNode;
   primaryButton?: ModalButton;
   secondaryButton?: ModalButton;
   transparent?: boolean;
   closeOnOutsideClick?: boolean;
+  showHeader?: boolean;
   showCloseButton?: boolean;
   closeOnEscape?: boolean;
   size?: ModalSize;
@@ -31,12 +32,13 @@ interface GenericModalProps {
 function GenericModal({
   isOpen,
   onClose,
-  title,
+  title = '',
   children,
   primaryButton,
   secondaryButton,
   transparent = false,
   closeOnOutsideClick = true,
+  showHeader = true,
   showCloseButton = true,
   closeOnEscape = true,
   size = 'medium',
@@ -92,21 +94,23 @@ function GenericModal({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Header */}
-        <div className="flex justify-between items-center mb-4 pb-3 border-b border-outline-variant">
-          <h3 className="text-xl font-semibold text-on-surface">{title}</h3>
-          {showCloseButton && (
-            <button
-              onClick={onClose}
-              className="p-1 rounded-full focus:outline-none focus:ring-2 focus:ring-primary transition-all text-on-surface-variant hover:bg-surface-variant/20"
-              aria-label="Close modal"
-            >
-              <FontAwesomeIcon icon={faTimes} className="h-5 w-5" />
-            </button>
-          )}
-        </div>
+        {showHeader && (
+          <div className="flex justify-between items-center mb-4 pb-3 border-b border-outline-variant">
+            <h3 className="text-xl font-semibold text-on-surface">{title}</h3>
+            {showCloseButton && (
+              <button
+                onClick={onClose}
+                className="p-1 rounded-full focus:outline-none focus:ring-2 focus:ring-primary transition-all text-on-surface-variant hover:bg-surface-variant/20"
+                aria-label="Close modal"
+              >
+                <FontAwesomeIcon icon={faTimes} className="h-5 w-5" />
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Modal Body */}
-        <div className="overflow-y-auto mb-6 flex-grow text-on-surface">
+        <div className={`overflow-y-auto ${(primaryButton || secondaryButton) ? 'mb-6 ' : ''}flex-grow text-on-surface`}>
           {children}
         </div>
 

@@ -61,8 +61,8 @@ const StartupOverlay: React.FC<StartupOverlayProps> = ({ fadeOut, onComplete }) 
         onClose={triggerComplete}
         closeOnOutsideClick={!isModelLoading}
         closeOnEscape={!isModelLoading}
+        showHeader={false}
         showCloseButton={!isModelLoading}
-        title="AuraEcho"
         className={fadeClass}
         primaryButton={
           isModelLoading
