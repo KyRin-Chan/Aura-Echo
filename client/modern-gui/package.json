@@ -1,6 +1,6 @@
 {
   "name": "modern-gui",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "dependencies": {
     "@dannadori/voice-changer-client-js": "1.0.180",

@@ -60,6 +60,11 @@ datas += collect_data_files('onnxscript', include_py_files=True)
 hiddenimports += collect_submodules('scipy') # Fix "ModuleNotFoundError: No module named 'scipy._lib.*'"
 
 try:
+    hiddenimports += collect_submodules('rich._unicode_data')
+except Exception as e:
+    print(f"Warning: Could not collect Rich unicode data: {e}")
+
+try:
     tmp_ret = collect_all('onnxruntime') # Fix "ModuleNotFoundError: No module named 'onnxruntime.transformers.*'"
     datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 except Exception as e:

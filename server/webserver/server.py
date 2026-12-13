@@ -18,6 +18,7 @@ import uvicorn
 # Now we can use absolute imports
 from settings import get_settings
 from utils.strtobool import strtobool
+from utils.cli_ui import render_server_ready
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -50,23 +51,24 @@ class WebServer:
                 pass
             await asyncio.sleep(0.05)
         
-        logger.info('-' * 8)
         proto = 'https' if settings.ssl_enabled else 'http'
         logger.info(f"The server is listening on {proto}://{self.host}:{self.port}/")
+        lan_ip = None
         if self.host == '0.0.0.0':
             try:
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                     s.connect(("8.8.8.8", 80))
                     lan_ip = s.getsockname()[0]
-                logger.info(f"LAN devices can access at: {proto}://{lan_ip}:{self.port}/")
             except Exception:
-                pass
-        if settings.ssl_enabled:
-            if settings.ssl_keyfile and settings.ssl_certfile:
-                logger.info(f"Using SSL with certificate: {settings.ssl_certfile}")
-            else:
-                logger.info("Using self-signed SSL certificate")
-        logger.info('-' * 8)
+                lan_ip = None
+        render_server_ready(
+            proto,
+            self.host,
+            self.port,
+            lan_ip=lan_ip,
+            ssl_certfile=settings.ssl_certfile,
+            ssl_enabled=settings.ssl_enabled,
+        )
         if launch_browser:
             open_new_tab(f'{proto}://127.0.0.1:{self.port}' if self.host == '0.0.0.0' else f'{proto}://{self.host}:{self.port}')
 

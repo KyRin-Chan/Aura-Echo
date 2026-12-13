@@ -2,6 +2,9 @@ import gc
 import weakref
 from unittest.mock import Mock
 
+import pytest
+import torch
+
 from voice_changer.common.TorchUtils import StaticCUDAGraphRunner
 from voice_changer.utils.RealtimeGC import RealtimeGCScheduler
 from voice_changer.RVC.pipeline.Pipeline import Pipeline
@@ -111,6 +114,37 @@ def test_static_cuda_graph_runner_does_not_keep_bound_owner_alive():
         assert finalized == [True]
     finally:
         gc.enable()
+
+
+def test_static_cuda_graph_runner_reuses_capture_stream_without_cublas_growth():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required for CUDA Graph capture")
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    capture_stream = None
+    memory_after_first = None
+    a = torch.randn((256, 256), device=dev, dtype=torch.float16)
+    b = torch.randn((256, 256), device=dev, dtype=torch.float16)
+
+    for round_idx in range(6):
+        runner = StaticCUDAGraphRunner(lambda x, y: x @ y)
+        stream = runner._get_capture_stream(dev)
+        if capture_stream is None:
+            capture_stream = stream
+        else:
+            assert stream is capture_stream
+        runner.run((a, b))
+        runner.reset()
+        del runner
+
+        if round_idx in (0, 5):
+            gc.collect()
+            torch.cuda.empty_cache()
+            allocated = torch.cuda.memory_allocated(dev)
+            if round_idx == 0:
+                memory_after_first = allocated
+            else:
+                assert allocated - memory_after_first < 1 * 1024 * 1024
 
 
 def test_pipeline_close_is_idempotent_and_clears_resources():

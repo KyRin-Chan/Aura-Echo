@@ -1,5 +1,7 @@
 @echo off
 setlocal
+chcp 65001 >nul
+set PYTHONUTF8=1
 
 echo ===============================================
 echo AuraEcho Server Startup Script

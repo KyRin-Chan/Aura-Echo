@@ -93,6 +93,7 @@ class StaticCUDAGraphRunner:
 
     # Capture is process-wide serialized: only one thread captures at a time.
     _capture_lock = threading.RLock()
+    _capture_streams: Dict[int, Any] = {}
 
     def __init__(
         self,
@@ -143,6 +144,13 @@ class StaticCUDAGraphRunner:
             tuple(scalar_args),
         )
 
+    @classmethod
+    def _get_capture_stream(cls, dev: torch.device) -> torch.cuda.Stream:
+        dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        if dev_idx not in cls._capture_streams:
+            cls._capture_streams[dev_idx] = torch.cuda.Stream(device=dev)
+        return cls._capture_streams[dev_idx]
+
     def reset(self) -> None:
         """Drop all captured graphs and their memory pool."""
         with self._lock:
@@ -169,7 +177,7 @@ class StaticCUDAGraphRunner:
 
         with StaticCUDAGraphRunner._capture_lock, torch.cuda.device(dev), torch.no_grad():
             cur = torch.cuda.current_stream(dev)
-            side = torch.cuda.Stream(device=dev)
+            side = self._get_capture_stream(dev)
             side.wait_stream(cur)
             with torch.cuda.stream(side):
                 # Warm-up on a side stream: lazy init, cuDNN autotune, TorchScript profiling executor.
@@ -181,7 +189,7 @@ class StaticCUDAGraphRunner:
             if self._pool is None:
                 self._pool = torch.cuda.graph_pool_handle()
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=self._pool, capture_error_mode="thread_local"):
+            with torch.cuda.graph(graph, pool=self._pool, stream=side, capture_error_mode="thread_local"):
                 static_output = fn(*static_inputs, *scalar_args)
             torch.cuda.synchronize(dev)
         return _GraphEntry(graph, static_inputs, static_output)

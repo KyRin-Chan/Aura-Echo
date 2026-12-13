@@ -180,6 +180,7 @@ class VoiceChangerV2:
         if self.sola_buffer is not None:
             self.sola_buffer.zero_()
         self.warmup(step=5, total=5)
+        self._gc_scheduler.collect_maintenance(generation=2, clear_cuda_cache=True)
 
     def set_slot_info(self, slot_info: ModelSlots):
         dispose = getattr(self.vcmodel, "dispose_pipeline", None)
@@ -198,6 +199,7 @@ class VoiceChangerV2:
         if self.sola_buffer is not None:
             self.sola_buffer.zero_()
         self.warmup(step=5, total=5)
+        self._gc_scheduler.collect_maintenance(generation=2, clear_cuda_cache=True)
 
     def get_type(self) -> VoiceChangerType:
         if self.vcmodel is None:

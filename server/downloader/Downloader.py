@@ -6,7 +6,7 @@ import threading
 
 import aiohttp
 from downloader.HttpClient import HttpClient
-from tqdm import tqdm
+from utils.cli_ui import download_progress
 from threading import Lock
 from xxhash import xxh128
 from const import ASSETS_FILE
@@ -120,14 +120,7 @@ async def download(params: dict):
                     lambda: s.get(url, allow_redirects=True, timeout=DOWNLOAD_TIMEOUT)
                 )
             body_length = response.content_length
-            progress_bar = tqdm(
-                total=body_length,
-                leave=False,
-                unit="B",
-                unit_scale=True,
-                unit_divisor=1024,
-                desc=os.path.basename(saveTo),
-            )
+            progress_bar = download_progress(os.path.basename(saveTo), body_length)
             with progress_bar, open(part_path, "ab" if append else "wb") as f:
                 async for chunk in response.content.iter_chunked(1024 * 1024):
                     progress_bar.update(len(chunk))

@@ -7,6 +7,17 @@ warnings.filterwarnings("ignore", category=FutureWarning, message=".*weight_norm
 import multiprocessing as mp
 
 from const import ROOT_PATH, UPLOAD_DIR, TMP_DIR, LOG_FILE, get_version, get_edition
+from utils.cli_ui import (
+    configure_logging,
+    ensure_utf8_stdio,
+    render_boot_summary,
+    render_pre_boot_step1,
+    render_pre_boot_step2,
+    render_startup_banner,
+    run_live_countdown,
+)
+
+ensure_utf8_stdio()
 
 import asyncio
 import logging
@@ -36,15 +47,7 @@ logger = logging.getLogger(__name__)
 
 def setup_logging(log_level: str = 'info'):
     """Configure logging for the application."""
-    stream_handler = logging.StreamHandler()
-    stream_handler.setLevel(log_level.upper())
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)-15s %(levelname)-8s [%(module)s] %(message)s",
-        handlers=[logging.FileHandler(LOG_FILE), stream_handler]
-    )
-    return logging.getLogger(__name__)
+    return configure_logging(log_level, LOG_FILE)
 
 def setup_arg_parser():
     """Set up and return the argument parser."""
@@ -124,21 +127,7 @@ def _read_key(timeout_remaining: float) -> str | None:
 
 def _run_countdown(prompt: str, valid: set, timeout: int) -> str | None:
     """Show a countdown prompt and return the first valid key pressed, or None on timeout."""
-    import time
-    start = time.time()
-    choice = None
-    while time.time() - start < timeout:
-        remaining = int(timeout - (time.time() - start))
-        sys.stdout.write(f"\r  {prompt} ({remaining}s)  ")
-        sys.stdout.flush()
-        ch = _read_key(timeout - (time.time() - start))
-        if ch and ch in valid:
-            choice = ch
-            print(f"\n\n  Selected: [{choice}]")
-            break
-        import time as _t
-        _t.sleep(0.05)
-    return choice
+    return run_live_countdown(prompt, valid, timeout, _read_key)
 
 
 def show_pre_boot_menu(timeout: int = 8) -> tuple[str, str]:
@@ -151,50 +140,18 @@ def show_pre_boot_menu(timeout: int = 8) -> tuple[str, str]:
     Returns (protocol, host) where protocol is 'http' or 'https'
     and host is the chosen bind address string.
     """
-    import time
-
     lan_ip = _get_lan_ip()
-
-    # ── Step 1: Protocol ──────────────────────────────────────────────
-    print("\n" + "=" * 60)
-    print("              AURA-ECHO  PRE-BOOT  BIOS  MENU              ")
-    print("=" * 60)
-    print("  STEP 1 of 2  —  Select network protocol")
-    print()
-    print("  [1]  HTTP   — standard, unencrypted  (localhost only)")
-    print("  [2]  HTTPS  — self-signed TLS         (required for LAN)")
-    print("-" * 60)
-    print("  Auto-boot: HTTP + localhost")
-    print("=" * 60)
+    render_pre_boot_step1(get_version(), get_edition())
 
     ch = _run_countdown("Auto-booting HTTP", {'1', '2'}, timeout)
     if ch is None:
-        print("\n\n  Timeout — defaulting to HTTP + localhost.")
-        print("=" * 60 + "\n")
+        render_boot_summary('http', '127.0.0.1', settings.port)
         return 'http', '127.0.0.1'
 
     protocol = 'https' if ch == '2' else 'http'
 
-    # ── Step 2: Bind address ──────────────────────────────────────────
-    print()
-    print("=" * 60)
-    print("  STEP 2 of 2  —  Select bind address")
-    print()
-    print("  [1]  127.0.0.1     — localhost only   (this machine)")
-    if lan_ip:
-        print(f"  [2]  {lan_ip:<15}— LAN / local network")
-        print("  [3]  0.0.0.0        — all interfaces   (LAN + external)")
-        valid_addr = {'1', '2', '3'}
-    else:
-        print("  [2]  0.0.0.0        — all interfaces   (LAN + external)")
-        valid_addr = {'1', '2'}
-    print("-" * 60)
-    if protocol == 'https':
-        print("  NOTE: HTTPS is required for microphone access over LAN.")
-    else:
-        print("  NOTE: HTTP + non-localhost will trigger a browser warning.")
-    print("  Auto-select: 127.0.0.1")
-    print("=" * 60)
+    render_pre_boot_step2(protocol, lan_ip)
+    valid_addr = {'1', '2', '3'} if lan_ip else {'1', '2'}
 
     ch2 = _run_countdown("Auto-selecting localhost", valid_addr, timeout)
 
@@ -206,13 +163,12 @@ def show_pre_boot_menu(timeout: int = 8) -> tuple[str, str]:
         host = '0.0.0.0'
 
     # Enforce HTTPS when binding to a non-localhost address
+    upgraded_https = False
     if host not in ('127.0.0.1', 'localhost') and protocol == 'http':
-        print("\n  [AUTO] Non-localhost address selected — upgrading to HTTPS")
-        print("         (browsers require a secure context for microphone access)")
         protocol = 'https'
+        upgraded_https = True
 
-    print(f"\n  Boot configuration: {protocol.upper()} on {host}:{settings.port}")
-    print("=" * 60 + "\n")
+    render_boot_summary(protocol, host, settings.port, upgraded_https=upgraded_https)
     return protocol, host
 
 
@@ -261,6 +217,10 @@ async def main():
     else:
         settings.ssl_enabled = False
         logger.info(f"Selected Boot Mode: HTTP (Unencrypted) on {boot_host}")
+
+    render_startup_banner(
+        get_version(), get_edition(), sys.version.split()[0], boot_mode, settings.host, settings.port
+    )
     
     logger.info(f"Python: {sys.version}")
     logger.info(f"AuraEcho version: {get_version()} {get_edition()}")
