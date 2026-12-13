@@ -13,6 +13,12 @@ export type AppContextValue = ClientState & {
     initializedRef: React.MutableRefObject<boolean>;
 };
 
+export type AudioDiagnosticsValue = {
+    bufferingTime: number;
+    popLogs: { type: string; timestamp: string; count: number }[];
+    clearPopLogs: () => void;
+};
+
 const PERFORMANCE_THROTTLE_MS = 100;
 
 const DEFAULT_PERFORMANCE: PerformanceStats = {
@@ -22,10 +28,17 @@ const DEFAULT_PERFORMANCE: PerformanceStats = {
     mainprocessTime: 0,
     postprocessTime: 0,
 };
+const EMPTY_POP_LOGS: AudioDiagnosticsValue["popLogs"] = [];
+const NOOP = () => {};
 
 // Create context
 const AppStateContext = React.createContext<AppContextValue | null>(null);
 const PerformanceContext = React.createContext<PerformanceStats>(DEFAULT_PERFORMANCE);
+const AudioDiagnosticsContext = React.createContext<AudioDiagnosticsValue>({
+    bufferingTime: 0,
+    popLogs: EMPTY_POP_LOGS,
+    clearPopLogs: NOOP,
+});
 
 // Create hook
 export const useAppState = (): AppContextValue => {
@@ -38,6 +51,10 @@ export const useAppState = (): AppContextValue => {
 
 export const usePerformance = (): PerformanceStats => {
     return useContext(PerformanceContext);
+};
+
+export const useAudioDiagnostics = (): AudioDiagnosticsValue => {
+    return useContext(AudioDiagnosticsContext);
 };
 
 // Create provider
@@ -114,6 +131,9 @@ export const AppContextProvider = ({ children }: Props) => {
         () => ({
             audioContext: appRoot.audioContextState.audioContext!,
             ...cs,
+            bufferingTime: 0,
+            popLogs: EMPTY_POP_LOGS,
+            clearPopLogs: NOOP,
             performance: DEFAULT_PERFORMANCE,
             initializedRef,
         }),
@@ -133,23 +153,31 @@ export const AppContextProvider = ({ children }: Props) => {
             cs.setWorkletSetting,
             cs.serverSetting,
             cs.indexedDBState,
-            cs.bufferingTime,
             cs.getInfo,
             cs.clearSetting,
             cs.setAudioOutputElementId,
             cs.setAudioMonitorElementId,
             cs.errorMessage,
             cs.resetErrorMessage,
-            cs.popLogs,
-            cs.clearPopLogs,
         ]
+    );
+
+    const diagnosticsValue = useMemo<AudioDiagnosticsValue>(
+        () => ({
+            bufferingTime: cs.bufferingTime,
+            popLogs: cs.popLogs,
+            clearPopLogs: cs.clearPopLogs,
+        }),
+        [cs.bufferingTime, cs.popLogs, cs.clearPopLogs]
     );
 
     return (
         <AppStateContext.Provider value={providerValue}>
-            <PerformanceContext.Provider value={throttledPerformance}>
-                {children}
-            </PerformanceContext.Provider>
+            <AudioDiagnosticsContext.Provider value={diagnosticsValue}>
+                <PerformanceContext.Provider value={throttledPerformance}>
+                    {children}
+                </PerformanceContext.Provider>
+            </AudioDiagnosticsContext.Provider>
         </AppStateContext.Provider>
     );
 };

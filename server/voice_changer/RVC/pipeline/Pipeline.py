@@ -158,12 +158,50 @@ class Pipeline:
         self._formant_resamplers: dict[tuple[int, int], ReflectKaiserResampler] = {}
 
     def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        self.reset_post_graph()
+        self._post_graph_runner = None
+        self.reset_index_prep_graph()
+        self._index_prep_graph_runner = None
+        inferencer = getattr(self, "inferencer", None)
+        if inferencer is not None:
+            close = getattr(inferencer, "close", None)
+            if callable(close):
+                close()
+            else:
+                reset = getattr(inferencer, "reset_cuda_graph", None)
+                if callable(reset):
+                    reset()
+            self.inferencer = None
         executor = getattr(self, "_executor", None)
         if executor is not None:
-            try:
-                executor.shutdown(wait=False)
-            except Exception:
-                pass
+            executor.shutdown(wait=False)
+            self._executor = None
+        self._cached_plen_tensor = None
+        self._cached_sid_tensor = None
+        self._cached_plen_val = None
+        self._cached_sid_val = None
+        self._f0_gain_cache = None
+        self._nsf_phase = None
+        self._formant_resamplers.clear()
+        self.index = None
+        self.index_reconstruct = None
+        self.big_npy = None
+        self.embedder = None
+        self.pitchExtractor = None
+        self.audio_effects_manager = None
+        self._gpu_index_norms = None
+        self._gpu_index_norms_match = None
+        self._gpu_index_unit = None
+        self._prev_index_delta_raw = None
+        self._prev_index_gate = None
+        self._prev_index_guide = None
+        self._index_scalar_tensors.clear()
 
     def reset_online_pitch_state(self) -> None:
         """Reset online speaker F0 center EMA state."""

@@ -159,6 +159,14 @@ class VoiceChangerV2:
                 self.sola_buffer.zero_()
 
     def initialize(self, vcmodel: VoiceChangerModel):
+        if self.vcmodel is not None and self.vcmodel is not vcmodel:
+            old = self.vcmodel
+            self.vcmodel = None
+            close = getattr(old, "close", None)
+            if callable(close):
+                close()
+            del old
+            self._gc_scheduler.collect_maintenance(generation=2, clear_cuda_cache=True)
         self.vcmodel = vcmodel
         if self.audio_effects_manager is not None and hasattr(self.vcmodel, "set_audio_effects_manager"):
             self.vcmodel.set_audio_effects_manager(self.audio_effects_manager)
@@ -174,6 +182,9 @@ class VoiceChangerV2:
         self.warmup(step=5, total=5)
 
     def set_slot_info(self, slot_info: ModelSlots):
+        dispose = getattr(self.vcmodel, "dispose_pipeline", None)
+        if callable(dispose) and dispose():
+            self._gc_scheduler.collect_maintenance(generation=2, clear_cuda_cache=True)
         self.vcmodel.set_slot_info(slot_info)
         if self.audio_effects_manager is not None and hasattr(self.vcmodel, "set_audio_effects_manager"):
             self.vcmodel.set_audio_effects_manager(self.audio_effects_manager)
@@ -258,6 +269,7 @@ class VoiceChangerV2:
             self._pt_was_gated_open = False
             self._agc.reset()
             self._peak_limiter.reset()
+
             if self._pt_resampler is not None:
                 self._pt_resampler.reset()
         elif key == 'agcEnabled':
@@ -283,6 +295,12 @@ class VoiceChangerV2:
                 self.warmup(step=2, total=2)
             elif key in {'serverReadChunkSize', 'extraConvertSize', 'crossFadeOverlapSize', 'silenceFront', 'inputSampleRate', 'outputSampleRate', 'formantShift', 'lookaheadSize'}:
                 self.warmup(step=1, total=1)
+
+    def collect_gc(self, *, clear_cuda_cache: bool = True) -> int:
+        return self._gc_scheduler.collect_maintenance(generation=2, clear_cuda_cache=clear_cuda_cache)
+
+    def on_stream_stop(self) -> int:
+        return self._gc_scheduler.on_stream_stop(clear_cuda_cache=True)
 
     def _generate_strength(self):
         linspace = torch.linspace(
@@ -517,6 +535,13 @@ class VoiceChangerV2:
         return mixed_np, vol
 
     def process_audio(self, audio_in: AudioInOutFloat) -> tuple[AudioInOutFloat, float]:
+        try:
+            return self._process_audio_impl(audio_in)
+        except Exception:
+            self._gc_scheduler.on_stream_stop(clear_cuda_cache=False)
+            raise
+
+    def _process_audio_impl(self, audio_in: AudioInOutFloat) -> tuple[AudioInOutFloat, float]:
         self._vc_dirty = True
         block_size = int(audio_in.shape[0])
 
@@ -546,6 +571,7 @@ class VoiceChangerV2:
         if audio is None:
             mixed_np = self._flush_silence_sola_np(out_block_size)
             mixed_np = self._apply_post_cpu_chain(mixed_np, out_block_size)
+            self._gc_scheduler.end_voiced()
             self._gc_scheduler.on_idle_frame()
             return mixed_np, vol
 

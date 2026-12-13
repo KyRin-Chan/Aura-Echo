@@ -1,4 +1,4 @@
-from typing import TypeAlias, Union
+from typing import Any, TypeAlias, Union
 from const import EnumInferenceTypes, EmbedderType, VoiceChangerType
 
 from dataclasses import dataclass, asdict, field
@@ -7,11 +7,34 @@ import os
 import json
 import logging
 import uuid
+import tempfile
 logger = logging.getLogger(__name__)
 
 from voice_changer.utils.ZipUtils import sanitize_filename
 
 MODEL_ORDER_FILENAME = "model_order.json"
+
+
+def _atomic_write_json(path: str, payload: Any) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=parent, delete=False, suffix=".tmp"
+        ) as f:
+            tmp_path = f.name
+            json.dump(payload, f, indent=4, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                logger.warning("Failed to remove temporary JSON file %s", tmp_path)
+        raise
 
 
 def _validate_model_id(model_id: str) -> str:
@@ -313,8 +336,7 @@ def saveModelLayout(model_dir: str, items: list[dict]) -> None:
         "version": 2,
         "items": cleaned_items,
     }
-    with open(order_file, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=4, ensure_ascii=False)
+    _atomic_write_json(order_file, payload)
 
 
 def loadModelOrder(model_dir: str) -> list[str]:
@@ -392,5 +414,4 @@ def saveSlotInfo(model_dir: str, model_id: str, slotInfo: ModelSlots):
     os.makedirs(slotDir, exist_ok=True)
     logger.info(f"SlotInfo::: {slotInfo}")
     slotInfoDict = asdict(slotInfo)
-    with open(os.path.join(slotDir, "params.json"), "w", encoding="utf-8") as f:
-        json.dump(slotInfoDict, f, indent=4, ensure_ascii=False)
+    _atomic_write_json(os.path.join(slotDir, "params.json"), slotInfoDict)

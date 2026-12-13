@@ -112,6 +112,11 @@ class RVCInferencerv2(Inferencer):
         if runner is not None:
             runner.reset()
 
+    def close(self) -> None:
+        self.reset_cuda_graph()
+        self._cuda_graph_runner = None
+        self.model = None
+
     def _run_model(
         self,
         feats_t: torch.Tensor,

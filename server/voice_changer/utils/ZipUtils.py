@@ -9,6 +9,11 @@ import urllib.parse
 
 logger = logging.getLogger(__name__)
 
+MAX_ZIP_FILES = 2000
+MAX_TOTAL_UNCOMPRESSED_BYTES = 4 * 1024 * 1024 * 1024
+MAX_COMPRESSION_RATIO = 100
+RATIO_CHECK_THRESHOLD = 1024 * 1024
+
 def sanitize_filename(filename: str) -> str:
     """
     Sanitizes a filename to ensure it only contains ASCII alphanumeric characters,
@@ -77,24 +82,36 @@ class FileUtils:
             'error': None
         }
         
-        temp_dir = None
-        
         try:
             if not os.path.exists(zip_path) or not zipfile.is_zipfile(zip_path):
                 result['error'] = "Invalid or missing ZIP file"
                 return result
                 
-            temp_dir = os.path.join(os.path.dirname(extract_to), f"temp_{os.urandom(8).hex()}")
-            os.makedirs(temp_dir, exist_ok=True)
-            
+            written_paths = []
             with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-                zip_contents = zip_ref.namelist()
+                infos = zip_ref.infolist()
+                if len(infos) > MAX_ZIP_FILES:
+                    result['error'] = f"ZIP contains too many files ({len(infos)} > {MAX_ZIP_FILES})"
+                    return result
+                claimed_total = sum(info.file_size for info in infos)
+                if claimed_total > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                    result['error'] = "ZIP exceeds maximum uncompressed size"
+                    return result
+                for info in infos:
+                    if info.file_size > RATIO_CHECK_THRESHOLD and (
+                        info.compress_size == 0 or info.file_size > info.compress_size * MAX_COMPRESSION_RATIO
+                    ):
+                        result['error'] = f"ZIP member has excessive compression ratio: {info.filename}"
+                        return result
                 
                 # Find all model and index files recursively
                 model_files = []
                 index_files = []
                 
-                for file in zip_contents:
+                info_by_name = {}
+                for info in infos:
+                    file = info.filename
+                    info_by_name.setdefault(file, info)
                     # Skip directories
                     if file.endswith('/') or file.endswith('\\'):
                         continue
@@ -124,24 +141,37 @@ class FileUtils:
                 
                 # Extract files
                 extracted_files = []
+                extracted_total = 0
+                real_extract_to = os.path.realpath(extract_to)
                 for file in files_to_extract:
+                    dest_path = None
                     try:
-                        # Split by slash to sanitize each path component
+                        member_info = info_by_name[file]
                         parts = re.split(r'[/\\]', file)
+                        if os.path.isabs(file) or os.path.splitdrive(file)[0] or any(p == '..' for p in parts):
+                            raise ValueError(f"Unsafe ZIP member path: {file}")
                         sanitized_parts = [sanitize_filename(p) if p else '' for p in parts]
                         sanitized_file = '/'.join(p for p in sanitized_parts if p)
-
-                        zip_ref.extract(file, temp_dir)
-                        src_path = os.path.join(temp_dir, file)
                         dest_path = os.path.join(extract_to, sanitized_file)
+                        real_dest = os.path.realpath(dest_path)
+                        if os.path.commonpath([real_extract_to, real_dest]) != real_extract_to or real_dest == real_extract_to:
+                            raise ValueError(f"ZIP member escapes extraction directory: {file}")
                         
                         # Create subdirectories if needed
                         os.makedirs(os.path.dirname(dest_path), exist_ok=True)
                         
-                        # Move file to final destination
                         if os.path.exists(dest_path):
                             os.remove(dest_path)
-                        shutil.move(src_path, dest_path)
+                        with zip_ref.open(member_info, 'r') as source, open(dest_path, 'wb') as target:
+                            while True:
+                                chunk = source.read(1024 * 1024)
+                                if not chunk:
+                                    break
+                                extracted_total += len(chunk)
+                                if extracted_total > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                                    raise ValueError("ZIP exceeds maximum uncompressed size while extracting")
+                                target.write(chunk)
+                        written_paths.append(dest_path)
                         
                         # Update result with file info
                         file_lower = sanitized_file.lower()
@@ -171,6 +201,20 @@ class FileUtils:
                             logger.info(f"Moved model file to root: {sanitized_base_name}")
                     except Exception as e:
                         logger.warning(f"Failed to extract {file}: {str(e)}")
+                        if dest_path and os.path.isfile(dest_path):
+                            try:
+                                os.remove(dest_path)
+                            except OSError:
+                                pass
+                        if isinstance(e, ValueError) and ("Unsafe ZIP" in str(e) or "escapes extraction" in str(e) or "maximum uncompressed" in str(e)):
+                            for written_path in written_paths:
+                                try:
+                                    if os.path.isfile(written_path):
+                                        os.remove(written_path)
+                                except OSError:
+                                    pass
+                            result['error'] = str(e)
+                            return result
                 
                 if not result['model_file']:
                     result['error'] = "No valid model file found in ZIP archive"
@@ -184,11 +228,6 @@ class FileUtils:
         except Exception as e:
             result['error'] = f"Failed to extract ZIP file: {str(e)}"
             logger.exception("Error extracting ZIP file")
-        finally:
-            # Clean up temporary directory
-            if temp_dir and os.path.exists(temp_dir):
-                shutil.rmtree(temp_dir, ignore_errors=True)
-        
         return result
     
     @staticmethod

@@ -1,0 +1,153 @@
+import json
+import os
+import sys
+import threading
+import zipfile
+import shutil
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
+if SERVER_DIR not in sys.path:
+    sys.path.insert(0, SERVER_DIR)
+
+
+@pytest.fixture
+def tmp_path():
+    path = Path(SERVER_DIR) / f".model-storage-test-{uuid.uuid4().hex}"
+    path.mkdir()
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+from data import ModelSlot as model_slot_module
+from data.ModelSlot import RVCModelSlot, _atomic_write_json, saveSlotInfo
+from voice_changer import VoiceChangerManager as voice_manager_module
+from voice_changer.ModelSlotManager import ModelSlotManager
+from voice_changer.VoiceChangerManager import VoiceChangerManager
+from voice_changer.utils import ZipUtils
+from voice_changer.utils.ZipUtils import FileUtils
+
+
+def test_atomic_json_write_and_failure_preserves_existing_file(tmp_path, monkeypatch):
+    path = tmp_path / "state.json"
+    _atomic_write_json(str(path), {"ok": "初期"})
+    assert json.loads(path.read_text(encoding="utf-8")) == {"ok": "初期"}
+
+    def fail_dump(payload, file, **kwargs):
+        file.write('{"partial":')
+        raise RuntimeError("dump failed")
+
+    monkeypatch.setattr(model_slot_module.json, "dump", fail_dump)
+    with pytest.raises(RuntimeError):
+        _atomic_write_json(str(path), {"new": True})
+    assert json.loads(path.read_text(encoding="utf-8")) == {"ok": "初期"}
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_slot_manager_serializes_concurrent_updates_and_rejects_upload_traversal(tmp_path, monkeypatch):
+    model_dir = tmp_path / "models"
+    saveSlotInfo(str(model_dir), "m1", RVCModelSlot(modelId="m1", name="initial"))
+    manager = ModelSlotManager(str(model_dir))
+
+    def update(index):
+        manager.update_model_info("m1", "name", f"name-{index}")
+        manager.append_to_order("m1")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(update, range(50)))
+    params_path = model_dir / "m1" / "params.json"
+    assert json.loads(params_path.read_text(encoding="utf-8"))["modelId"] == "m1"
+    assert manager.get_model_layout() == [{"type": "model", "id": "m1"}]
+
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir()
+    monkeypatch.setattr("voice_changer.ModelSlotManager.UPLOAD_DIR", str(upload_dir))
+    with pytest.raises(ValueError):
+        manager.store_model_assets({"file": "../../secret.pth", "modelId": "m1"})
+
+
+def _make_zip(path, entries):
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, content in entries:
+            archive.writestr(name, content)
+
+
+def test_zip_extraction_rejects_traversal_and_bombs_and_accepts_model(tmp_path, monkeypatch):
+    extract_to = tmp_path / "extract"
+    malicious = tmp_path / "malicious.zip"
+    _make_zip(malicious, [("../evil.pth", b"evil")])
+    result = FileUtils.extract_zip(str(malicious), str(extract_to))
+    assert not result["success"]
+    assert result["error"]
+    assert not (tmp_path / "evil.pth").exists()
+
+    bomb = tmp_path / "ratio.zip"
+    _make_zip(bomb, [("model.pth", b"0" * (ZipUtils.RATIO_CHECK_THRESHOLD + 20))])
+    result = FileUtils.extract_zip(str(bomb), str(extract_to))
+    assert not result["success"]
+    assert "compression ratio" in result["error"]
+
+    monkeypatch.setattr(ZipUtils, "MAX_TOTAL_UNCOMPRESSED_BYTES", 16)
+    oversized = tmp_path / "size.zip"
+    _make_zip(oversized, [("model.pth", b"0123456789abcdefg")])
+    result = FileUtils.extract_zip(str(oversized), str(extract_to))
+    assert not result["success"]
+    assert "uncompressed size" in result["error"]
+
+    monkeypatch.setattr(ZipUtils, "MAX_TOTAL_UNCOMPRESSED_BYTES", 4 * 1024 * 1024 * 1024)
+    normal = tmp_path / "normal.zip"
+    _make_zip(normal, [("folder/model.pth", b"model-data"), ("folder/model.index", b"index-data")])
+    result = FileUtils.extract_zip(str(normal), str(extract_to))
+    assert result["success"]
+    assert result["model_file"] == "model.pth"
+    assert result["index_file"] == "folder/model.index"
+    assert (extract_to / "model.pth").read_bytes() == b"model-data"
+    assert (extract_to / "folder" / "model.index").read_bytes() == b"index-data"
+
+
+def _delete_manager(tmp_path):
+    manager = VoiceChangerManager.__new__(VoiceChangerManager)
+    manager.params = SimpleNamespace(model_dir=str(tmp_path / "models"))
+    os.makedirs(manager.params.model_dir, exist_ok=True)
+    manager.device_manager = SimpleNamespace(lock=threading.RLock())
+    manager.settings = SimpleNamespace(activeModelId="m1")
+    manager.vc = SimpleNamespace(vcmodel=SimpleNamespace(dispose=Mock()))
+    manager.modelSlotManager = SimpleNamespace(remove_from_order=Mock())
+    manager.store_setting = Mock()
+    manager.get_info = Mock(return_value={"status": "OK"})
+    return manager
+
+
+def test_delete_active_model_disposes_before_removing_and_reports_failure(tmp_path, monkeypatch):
+    manager = _delete_manager(tmp_path)
+    slot_dir = os.path.join(manager.params.model_dir, "m1")
+    os.makedirs(slot_dir)
+    order = []
+    manager.vc.vcmodel.dispose.side_effect = lambda: order.append(("dispose", manager.settings.activeModelId))
+    original_rmtree = voice_manager_module.shutil.rmtree
+
+    def record_rmtree(path, *args, **kwargs):
+        order.append(("rmtree", manager.settings.activeModelId))
+        return original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(voice_manager_module.shutil, "rmtree", record_rmtree)
+    manager.get_info.side_effect = lambda: {"active": manager.settings.activeModelId}
+    result = manager.delete_model("m1")
+    assert order[:2] == [("dispose", "m1"), ("rmtree", "")]
+    assert manager.vc.vcmodel is None
+    assert manager.settings.activeModelId == ""
+    assert not os.path.exists(slot_dir)
+    assert "error" not in result
+
+    failed = _delete_manager(tmp_path)
+    os.makedirs(os.path.join(failed.params.model_dir, "m1"), exist_ok=True)
+    monkeypatch.setattr(voice_manager_module.shutil, "rmtree", Mock(side_effect=OSError("busy")))
+    failure_result = failed.delete_model("m1")
+    assert "error" in failure_result and "busy" in failure_result["error"]

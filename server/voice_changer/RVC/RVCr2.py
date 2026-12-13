@@ -2,6 +2,7 @@
 VoiceChangerV2向け
 """
 import json
+import gc
 import logging
 import math
 import os
@@ -154,6 +155,11 @@ class RVCr2(VoiceChangerModel):
         _cb = progress_callback if progress_callback is not None else self._progress_callback
 
         try:
+            disposed = self.dispose_pipeline()
+            if disposed:
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
             self.pipeline = createPipeline(
                 self.slotInfo,
                 self.settings.f0Detector,
@@ -201,6 +207,42 @@ class RVCr2(VoiceChangerModel):
 
         self._init_succeeded = True
         logger.info("Initialized.")
+
+    def dispose_pipeline(self) -> bool:
+        runner = getattr(self, "_rms_graph_runner", None)
+        old_pipeline = getattr(self, "pipeline", None)
+        disposed = runner is not None or old_pipeline is not None
+        if runner is not None:
+            try:
+                runner.reset()
+            finally:
+                self._rms_graph_runner = None
+        self.pipeline = None
+        if old_pipeline is not None:
+            close = getattr(old_pipeline, "close", None)
+            if callable(close):
+                close()
+            del old_pipeline
+        return disposed
+
+    def close(self) -> None:
+        self.dispose_pipeline()
+        self.resampler_in = None
+        self.resampler_out = None
+        self.audio_buffer = None
+        self.convert_buffer = None
+        self.pitch_buffer = None
+        self.pitchf_buffer = None
+        self.voicing_conf_buffer = None
+        self._audio_scratch = None
+        self._convert_scratch = None
+        self._pitch_scratch = None
+        self._pitchf_scratch = None
+        self._voicing_conf_scratch = None
+        self._last_voicing_conf = None
+        self._rms_gain_ema_t = None
+        self._last_rms_ref_16k = None
+        self.formant_filter = None
 
     def set_sampling_rate(self, input_sample_rate: int, output_sample_rate: int):
         if self.input_sample_rate != input_sample_rate:
@@ -1075,7 +1117,10 @@ class RVCr2(VoiceChangerModel):
                     logger.debug("Failed to emit pipeline warmup completion", exc_info=True)
 
     def __del__(self):
-        del self.pipeline
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def export2onnx(self):
         from voice_changer.RVC.onnx_exporter.export2onnx import export2onnx

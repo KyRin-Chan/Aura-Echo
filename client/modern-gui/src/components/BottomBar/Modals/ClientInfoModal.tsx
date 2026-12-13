@@ -1,5 +1,5 @@
 import { JSX } from 'react';
-import { useAppState } from '../../../context/AppContext';
+import { useAppState, useAudioDiagnostics } from '../../../context/AppContext';
 import GenericModal from '../../Modals/GenericModal';
 import { CSS_CLASSES } from '../../../styles/constants';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
@@ -16,6 +16,7 @@ interface ClientInfoModalProps {
 function ClientInfoModal({ showClientInfo, setShowClientInfo }: ClientInfoModalProps): JSX.Element {
   // ---------------- States ----------------
   const appState = useAppState();
+  const { popLogs, clearPopLogs } = useAudioDiagnostics();
   const { appGuiSettingState } = useAppRoot();
   const clientJson = JSON.stringify(appState.setting, null, 2);
 
@@ -86,9 +87,9 @@ function ClientInfoModal({ showClientInfo, setShowClientInfo }: ClientInfoModalP
         <div className="border border-outline-variant rounded-xl p-4 bg-surface-container-low">
           <div className="flex items-center justify-between mb-3">
             <h4 className="text-sm font-semibold text-on-surface">{t('audioDiagnosticsTitle')}</h4>
-            {appState.popLogs && appState.popLogs.length > 0 && (
+            {popLogs.length > 0 && (
               <button
-                onClick={appState.clearPopLogs}
+                onClick={clearPopLogs}
                 className="px-2 py-1 text-xs font-semibold text-primary hover:text-primary/80 transition-colors"
               >
                 {t('clearLogsLabel')}
@@ -96,13 +97,13 @@ function ClientInfoModal({ showClientInfo, setShowClientInfo }: ClientInfoModalP
             )}
           </div>
 
-          {(!appState.popLogs || appState.popLogs.length === 0) ? (
+          {popLogs.length === 0 ? (
             <div className="text-xs text-on-surface-variant italic p-2 bg-surface-container-highest/20 rounded border border-dashed border-outline-variant text-center">
               {t('noAudioGlitchesDesc')}
             </div>
           ) : (
             <div className="space-y-1.5 max-h-[150px] overflow-y-auto custom-scrollbar text-xs">
-              {appState.popLogs.slice().reverse().map((log, idx) => {
+              {popLogs.slice().reverse().map((log, idx) => {
                 let badgeColor = "bg-tertiary-container text-on-tertiary-container";
                 if (log.type === "clipping") badgeColor = "bg-error-container text-on-error-container";
                 if (log.type === "underflow") badgeColor = "bg-secondary-container text-on-secondary-container";

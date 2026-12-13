@@ -33,6 +33,8 @@ export type VoiceChangerWorkletProcessorResponse = {
 };
 
 const RENDER_QUANTUM_FRAMES = 128;
+const MAX_INPUT_CHUNK_NUM = 2048;
+const UNDERFLOW_REPORT_INTERVAL_SEC = 0.25;
 const RING_BUFFER_SIZE = 96000;
 const CROSSFADE_SAMPLES = 512;
 const MAX_ADAPTIVE_CUSHION = 8;
@@ -61,10 +63,32 @@ class VoiceChangerWorkletProcessor extends AudioWorkletProcessor {
     // Playback cushion & continuity state
     private cushion = 2;
     private adaptiveCushion = 0;
+    private pendingUnderflowCount = 0;
+    private lastUnderflowReportTime = -Infinity;
+    private quantumCount = 0;
     private wasPlaying = false;
     private isCatchingUp = false;
     private needsFadeIn = true;
     private lastPlaySample = 0;
+
+    private getMonotonicTime(): number {
+        const workletTime = (globalThis as typeof globalThis & { currentTime?: number }).currentTime;
+        return typeof workletTime === "number" ? workletTime : this.quantumCount * (RENDER_QUANTUM_FRAMES / 48000);
+    }
+
+    private flushUnderflowReport(now: number): void {
+        if (this.pendingUnderflowCount === 0 || now - this.lastUnderflowReportTime < UNDERFLOW_REPORT_INTERVAL_SEC) {
+            return;
+        }
+        const res: VoiceChangerWorkletProcessorResponse = {
+            responseType: ResponseType.pop_detected,
+            type: "underflow",
+            count: this.pendingUnderflowCount,
+        };
+        this.port.postMessage(res);
+        this.pendingUnderflowCount = 0;
+        this.lastUnderflowReportTime = now;
+    }
 
     constructor() {
         super();
@@ -93,6 +117,8 @@ class VoiceChangerWorkletProcessor extends AudioWorkletProcessor {
         this.needsFadeIn = true;
         this.lastPlaySample = 0;
         this.adaptiveCushion = 0;
+        this.pendingUnderflowCount = 0;
+        this.lastUnderflowReportTime = -Infinity;
     }
 
     private pushVoice(voice: Float32Array): void {
@@ -166,7 +192,7 @@ class VoiceChangerWorkletProcessor extends AudioWorkletProcessor {
     }
 
     private applyInputChunkNum(chunkNum: number): void {
-        const normalized = Math.max(1, Math.floor(chunkNum));
+        const normalized = Math.min(MAX_INPUT_CHUNK_NUM, Math.max(1, Math.floor(chunkNum)));
         this.hasExplicitChunkNum = true;
         if (normalized !== this.inputChunkNum || this.inputAccum.length !== normalized * RENDER_QUANTUM_FRAMES) {
             this.inputChunkNum = normalized;
@@ -261,6 +287,8 @@ class VoiceChangerWorkletProcessor extends AudioWorkletProcessor {
         const outputChannels = outputs[0];
         const primaryOut = outputChannels[0];
         const blockFrames = primaryOut.length;
+        const now = this.getMonotonicTime();
+        this.flushUnderflowReport(now);
         const targetSamples = this.getTargetSamples();
 
         if (!this.wasPlaying) {
@@ -297,12 +325,8 @@ class VoiceChangerWorkletProcessor extends AudioWorkletProcessor {
                 this.adaptiveCushion++;
             }
 
-            const res: VoiceChangerWorkletProcessorResponse = {
-                responseType: ResponseType.pop_detected,
-                type: "underflow",
-                count: 1,
-            };
-            this.port.postMessage(res);
+            this.pendingUnderflowCount++;
+            this.flushUnderflowReport(now);
 
             for (let ch = 1; ch < outputChannels.length; ch++) {
                 outputChannels[ch].set(primaryOut);
@@ -382,6 +406,7 @@ class VoiceChangerWorkletProcessor extends AudioWorkletProcessor {
         outputs: Float32Array[][],
         _parameters: Record<string, Float32Array>
     ): boolean {
+        this.quantumCount++;
         this.captureInput(inputs);
         this.renderOutput(outputs);
         return true;

@@ -13,6 +13,22 @@ from voice_changer.RVC.inferencer.Inferencer import Inferencer
 import numpy as np
 
 class OnnxRVCInferencer(Inferencer):
+    def close(self) -> None:
+        io_cache = getattr(self, "_io_cache", None)
+        if io_cache is not None:
+            for name in ("clear", "reset"):
+                clear = getattr(io_cache, name, None)
+                if callable(clear):
+                    try:
+                        clear()
+                    except Exception:
+                        pass
+                    break
+        self._io_cache = None
+        self._bound_to_stream = None
+        self._cuda_stream = None
+        self.model = None
+
     def load_model(self, file: str):
         device_manager = DeviceManager.get_instance()
         self.is_half = device_manager.use_onnx_fp16()

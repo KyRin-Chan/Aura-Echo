@@ -1,4 +1,5 @@
 import gc
+import sys
 import threading
 import time
 
@@ -13,8 +14,8 @@ class RealtimeGCScheduler:
         min_idle_frames: int = 8,
         min_idle_duration_sec: float = 1.2,
         deep_idle_duration_sec: float = 5.0,
-        full_gc_interval_sec: float = 180.0,
-        min_voiced_for_full_gc: int = 300,
+        full_gc_interval_sec: float = 60.0,
+        min_voiced_for_full_gc: int = 150,
         safety_gen0_chunks: int = 1200,
         safety_gen1_chunks: int = 3600,
         safety_max_interval_sec: float = 300.0,
@@ -39,6 +40,18 @@ class RealtimeGCScheduler:
         now = time.monotonic()
         self._last_gc_time = now
         self._last_full_gc_time = now
+        self.stats = {"gen0": 0, "gen1": 0, "gen2": 0, "maintenance": 0, "last_collected": 0}
+
+    @staticmethod
+    def _clear_cuda_cache() -> None:
+        if "torch" not in sys.modules:
+            return
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
     def begin_voiced(self) -> None:
         with self._lock:
@@ -58,6 +71,8 @@ class RealtimeGCScheduler:
                 and (now - self._last_gc_time) >= self._safety_max_interval_sec
             ):
                 collected = gc.collect(1)
+                self.stats["gen1"] += 1
+                self.stats["last_collected"] = collected
                 self._voiced_chunks_since_gc = 0
                 self._last_gc_time = now
                 return collected
@@ -65,7 +80,10 @@ class RealtimeGCScheduler:
                 self._voiced_chunks_since_gc >= self._safety_gen0_chunks
                 and self._voiced_chunks_since_gc % self._safety_gen0_chunks == 0
             ):
-                return gc.collect(0)
+                collected = gc.collect(0)
+                self.stats["gen0"] += 1
+                self.stats["last_collected"] = collected
+                return collected
             return 0
 
     def on_idle_frame(self) -> int:
@@ -86,6 +104,8 @@ class RealtimeGCScheduler:
                 and (now - self._last_full_gc_time) >= self._full_gc_interval_sec
             ):
                 collected = gc.collect(2)
+                self.stats["gen2"] += 1
+                self.stats["last_collected"] = collected
                 self._voiced_chunks_since_gc = 0
                 self._voiced_chunks_since_full_gc = 0
                 self._last_gc_time = now
@@ -98,6 +118,8 @@ class RealtimeGCScheduler:
                 and (now - self._last_gc_time) >= self._min_idle_interval_sec
             ):
                 collected = gc.collect(1)
+                self.stats["gen1"] += 1
+                self.stats["last_collected"] = collected
                 self._voiced_chunks_since_gc = 0
                 self._last_gc_time = now
                 return collected
@@ -109,3 +131,25 @@ class RealtimeGCScheduler:
             if self._gc_disabled_by_us:
                 gc.enable()
                 self._gc_disabled_by_us = False
+
+    def collect_maintenance(self, *, generation: int = 2, clear_cuda_cache: bool = True) -> int:
+        now = time.monotonic()
+        with self._lock:
+            collected = gc.collect(generation)
+            self._voiced_chunks_since_gc = 0
+            self._last_gc_time = now
+            if generation >= 2:
+                self._voiced_chunks_since_full_gc = 0
+                self._last_full_gc_time = now
+            self.stats["maintenance"] += 1
+            self.stats["last_collected"] = collected
+        if clear_cuda_cache:
+            self._clear_cuda_cache()
+        return collected
+
+    def on_stream_stop(self, *, clear_cuda_cache: bool = True) -> int:
+        self.restore()
+        with self._lock:
+            self._consecutive_idle_frames = 0
+            self._idle_since = None
+        return self.collect_maintenance(generation=2, clear_cuda_cache=clear_cuda_cache)

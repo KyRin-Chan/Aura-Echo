@@ -6,6 +6,7 @@ import threading
 import uuid
 import numpy as np
 import logging
+import gc
 from data.ModelSlot import _validate_model_id
 from voice_changer.Local.ServerAudio import ServerAudio, ServerAudioCallbacks
 from voice_changer.ModelSlotManager import ModelSlotManager
@@ -225,6 +226,8 @@ class VoiceChangerManager(ServerAudioCallbacks):
         if os.path.isdir(slotDir):
             shutil.rmtree(slotDir)
 
+        real_upload = os.path.realpath(UPLOAD_DIR)
+        real_slot = os.path.realpath(slotDir)
         for file in params.files:
             logger.info(f"FILE: {file}")
             sanitized_name = sanitize_filename(file.name)
@@ -235,6 +238,17 @@ class VoiceChangerManager(ServerAudioCallbacks):
                 file.dir,
             )
             dstPath = os.path.join(dstDir, sanitized_name)
+            real_src = os.path.realpath(srcPath)
+            real_dst = os.path.realpath(dstPath)
+            try:
+                src_inside = os.path.commonpath([real_upload, real_src]) == real_upload and real_src != real_upload
+                dst_inside = os.path.commonpath([real_slot, real_dst]) == real_slot and real_dst != real_slot
+            except ValueError:
+                src_inside = dst_inside = False
+            if not src_inside:
+                raise ValueError(f"Uploaded model path escapes upload directory: {file.dir!r}/{file.name!r}")
+            if not dst_inside:
+                raise ValueError(f"Model destination escapes slot directory: {file.dir!r}/{sanitized_name!r}")
             os.makedirs(dstDir, exist_ok=True)
             logger.info(f"Moving {srcPath} -> {dstPath}")
             shutil.move(srcPath, dstPath)
@@ -535,6 +549,10 @@ class VoiceChangerManager(ServerAudioCallbacks):
             self.vc.update_settings(key, val, old_value)
 
         self.server_audio.update_settings(key, val, old_value)
+        if (key == "serverAudioStated" and not bool(val)) or (key == "enableServerAudio" and not bool(val)):
+            on_stream_stop = getattr(self.vc, "on_stream_stop", None)
+            if callable(on_stream_stop):
+                on_stream_stop()
 
         return self.get_info()
 
@@ -671,21 +689,37 @@ class VoiceChangerManager(ServerAudioCallbacks):
         try:
             clean_id = _validate_model_id(model_id)
             slot_dir = os.path.join(self.params.model_dir, clean_id)
-            if os.path.exists(slot_dir):
-                logger.info(f"Deleting model {clean_id} from {slot_dir}")
-                shutil.rmtree(slot_dir)
-                logger.info(f"Successfully deleted model {clean_id}")
-            else:
-                logger.warning(f"Attempted to delete non-existent model {clean_id}")
-            self.modelSlotManager.remove_from_order(clean_id)
-            if self.settings.activeModelId == clean_id:
-                self.settings.activeModelId = ""
-                self.store_setting()
+            with self.device_manager.lock:
+                vcmodel = getattr(self.vc, "vcmodel", None)
+                active_by_reference = False
+                if vcmodel is not None:
+                    for attr in ("modelId", "model_id", "current_model_id"):
+                        if getattr(vcmodel, attr, None) == clean_id:
+                            active_by_reference = True
+                            break
+                if self.settings.activeModelId == clean_id or active_by_reference:
+                    if vcmodel is not None:
+                        dispose = getattr(vcmodel, "dispose", None)
+                        if callable(dispose):
+                            dispose()
+                        self.vc.vcmodel = None
+                    self.settings.activeModelId = ""
+                    gc.collect()
+                    self.store_setting()
+                if os.path.exists(slot_dir):
+                    logger.info(f"Deleting model {clean_id} from {slot_dir}")
+                    shutil.rmtree(slot_dir)
+                    logger.info(f"Successfully deleted model {clean_id}")
+                else:
+                    logger.warning(f"Attempted to delete non-existent model {clean_id}")
+                self.modelSlotManager.remove_from_order(clean_id)
             return self.get_info()
         except Exception as e:
             error_msg = f"Error deleting model {model_id}: {str(e)}"
             logger.error(error_msg)
-            return self.get_info()
+            info = self.get_info()
+            info["error"] = error_msg
+            return info
 
     def reorder_models(self, order: list[str]) -> dict:
         self.modelSlotManager.reorder_models(order)

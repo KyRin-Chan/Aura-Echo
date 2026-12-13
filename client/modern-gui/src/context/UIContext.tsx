@@ -22,7 +22,6 @@ export interface UIContextType {
   isConverting: boolean;
   isLoading: boolean;
 
-  loadingPanel: LoadingPanelData | null;
   assetVersion: number;
   bumpAssetVersion: () => void;
 
@@ -41,6 +40,7 @@ export interface UIContextType {
 
 // Create context
 const UIContext = createContext<UIContextType | undefined>(undefined);
+const LoadingPanelContext = createContext<LoadingPanelData | null>(null);
 
 // Create hook
 export const useUIContext = (): UIContextType => {
@@ -50,6 +50,8 @@ export const useUIContext = (): UIContextType => {
   }
   return context;
 };
+
+export const useLoadingPanel = (): LoadingPanelData | null => useContext(LoadingPanelContext);
 
 // Create provider
 export const UIContextProvider: React.FC<{ children: ReactNode; suppressLoadingModal?: boolean }> = ({
@@ -170,11 +172,11 @@ export const UIContextProvider: React.FC<{ children: ReactNode; suppressLoadingM
   };
 
   // Reload device list and update state
-  const reloadDeviceInfo = async () => {
+  const reloadDeviceInfo = useCallback(async () => {
     const audioInfo = await _reloadDeviceInfo();
     setInputAudioDeviceInfo(audioInfo[0]);
     setOutputAudioDeviceInfo(audioInfo[1]);
-  };
+  }, []);
 
   // ---------------- Hooks ----------------
 
@@ -269,15 +271,55 @@ export const UIContextProvider: React.FC<{ children: ReactNode; suppressLoadingM
 
   // ---------------- Render ----------------
 
+  const value = React.useMemo<UIContextType>(() => ({
+    startLoading,
+    stopLoading,
+    showError,
+    setIsConverting,
+    isConverting,
+    isLoading,
+    assetVersion,
+    bumpAssetVersion,
+    reloadDeviceInfo,
+    inputAudioDeviceInfo,
+    outputAudioDeviceInfo,
+    audioInputForGUI,
+    audioOutputForGUI,
+    audioMonitorForGUI,
+    audioOutputForAnalyzer,
+    setAudioInputForGUI,
+    setAudioOutputForGUI,
+    setAudioMonitorForGUI,
+    setAudioOutputForAnalyzer,
+  }), [
+    startLoading,
+    stopLoading,
+    showError,
+    setIsConverting,
+    isConverting,
+    isLoading,
+    assetVersion,
+    bumpAssetVersion,
+    reloadDeviceInfo,
+    inputAudioDeviceInfo,
+    outputAudioDeviceInfo,
+    audioInputForGUI,
+    audioOutputForGUI,
+    audioMonitorForGUI,
+    audioOutputForAnalyzer,
+    setAudioInputForGUI,
+    setAudioOutputForGUI,
+    setAudioMonitorForGUI,
+    setAudioOutputForAnalyzer,
+  ]);
+
   return (
-    <UIContext.Provider value={{
-      startLoading, stopLoading, showError, setIsConverting, reloadDeviceInfo,
-      isConverting, isLoading, loadingPanel, assetVersion, bumpAssetVersion, setAudioInputForGUI, setAudioOutputForGUI, setAudioMonitorForGUI,
-      inputAudioDeviceInfo, outputAudioDeviceInfo, audioInputForGUI, audioOutputForGUI, audioMonitorForGUI, audioOutputForAnalyzer, setAudioOutputForAnalyzer
-    }}>
-      {children}
-      {!suppressLoadingModal && isLoading && loadingPanel && <LoadingScreen state={loadingPanel} />}
-      <ErrorNotifications errors={errors} removeError={removeError} />
-    </UIContext.Provider>
+    <LoadingPanelContext.Provider value={loadingPanel}>
+      <UIContext.Provider value={value}>
+        {children}
+        {!suppressLoadingModal && isLoading && loadingPanel && <LoadingScreen state={loadingPanel} />}
+        <ErrorNotifications errors={errors} removeError={removeError} />
+      </UIContext.Provider>
+    </LoadingPanelContext.Provider>
   );
 };

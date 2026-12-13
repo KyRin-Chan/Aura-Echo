@@ -383,6 +383,7 @@ class ServerAudio:
         self._worker_in_buf = np.zeros(2048, dtype=np.float32)
         self._worker_skip_buf = np.zeros(2048, dtype=np.float32)
         self._aec_lock = threading.Lock()
+        self._proc_exec_lock = threading.Lock()
         self._comm_capture: Optional[WasapiCommCapture] = None
         self._ns_processor: Optional[ServerAEC] = None
         self._dfn3: Optional[ServerDFN3] = None
@@ -459,7 +460,8 @@ class ServerAudio:
             if cur_dfn3 is None or cur_dfn3.sample_rate != self._out_sr:
                 new_dfn3 = ServerDFN3(sample_rate=self._out_sr, strength=ns2_strength)
             else:
-                cur_dfn3.set_strength(ns2_strength)
+                with self._proc_exec_lock:
+                    cur_dfn3.set_strength(ns2_strength)
                 new_dfn3 = cur_dfn3
         else:
             new_dfn3 = None
@@ -516,6 +518,7 @@ class ServerAudio:
         with self._aec_lock:
             ns_proc = self._ns_processor
             dfn3 = self._dfn3
+        with self._proc_exec_lock:
             if ns_proc is not None:
                 mic_buf[:] = ns_proc.process(mic_buf, None)
             if dfn3 is not None and dfn3.available:
@@ -530,7 +533,12 @@ class ServerAudio:
             in_ring.write(mono)
             self._in_event.set()
 
-    def _maybe_log_diagnostics(self, now: float) -> None:
+    def _maybe_log_diagnostics(
+        self,
+        now: float,
+        in_ring: Optional[Float32RingBuffer] = None,
+        out_ring: Optional[Float32RingBuffer] = None,
+    ) -> None:
         if now - self._last_diag_log_ts < 3.0:
             return
         cur_underruns = self._out_underrun_count
@@ -545,8 +553,12 @@ class ServerAudio:
         if has_event:
             cushion = self._out_target_cushion
             cushion_ms = (cushion / float(max(1, self._out_sr))) * 1000.0
-            in_avail = self.in_ring.available() if self.in_ring is not None else 0
-            out_avail = self.out_ring.available() if self.out_ring is not None else 0
+            if in_ring is None:
+                in_ring = self.in_ring
+            if out_ring is None:
+                out_ring = self.out_ring
+            in_avail = in_ring.available() if in_ring is not None else 0
+            out_avail = out_ring.available() if out_ring is not None else 0
             logger.warning(
                 f"[ServerAudio] Performance fluctuation detected: "
                 f"{new_underruns} output underrun(s), {dropped} stale input chunk(s) skipped; "
@@ -566,22 +578,43 @@ class ServerAudio:
             self._max_worker_gap_ms = 0.0
             self._last_diag_log_ts = now
 
-    def _inference_worker_loop(self) -> None:
+    def _inference_worker_loop(
+        self,
+        stop_event: Optional[threading.Event] = None,
+        in_event: Optional[threading.Event] = None,
+        in_ring: Optional[Float32RingBuffer] = None,
+        out_ring: Optional[Float32RingBuffer] = None,
+        mon_ring: Optional[Float32RingBuffer] = None,
+        block_frame: Optional[int] = None,
+        has_monitor: Optional[bool] = None,
+        worker_in_buf: Optional[np.ndarray] = None,
+        worker_skip_buf: Optional[np.ndarray] = None,
+    ) -> None:
+        # Arguments bind this worker to a single start() session. Defaults retain
+        # compatibility with direct legacy calls to this method.
+        if stop_event is None:  # legacy direct call without session arguments
+            stop_event = self._stop_event
+            in_event = self._in_event
+            in_ring = self.in_ring
+            out_ring = self.out_ring
+            mon_ring = self.mon_ring
+            block_frame = self._block_frame
+            has_monitor = self._has_monitor
+            worker_in_buf = self._worker_in_buf
+            worker_skip_buf = self._worker_skip_buf
         try:
             register_current_thread_mmcss("high")
         except Exception:
             pass
 
-        block_frame = self._block_frame
         last_emit_ts = 0.0
 
         try:
-            while not self._stop_event.is_set():
-                self._in_event.wait(timeout=0.05)
-                self._in_event.clear()
+            while not stop_event.is_set():
+                in_event.wait(timeout=0.05)
+                in_event.clear()
 
-                while not self._stop_event.is_set():
-                    in_ring = self.in_ring
+                while not stop_event.is_set():
                     if in_ring is None:
                         break
 
@@ -601,45 +634,45 @@ class ServerAudio:
                         drop_chunks = (avail - block_frame) // block_frame
                         skip_cb = getattr(self.callbacks, "on_skip_audio", None)
                         for _ in range(drop_chunks):
-                            if self._stop_event.is_set():
+                            if stop_event.is_set():
                                 break
-                            if not in_ring.read_exact_into(self._worker_skip_buf):
+                            if not in_ring.read_exact_into(worker_skip_buf):
                                 break
-                            self._apply_input_processing(self._worker_skip_buf)
+                            self._apply_input_processing(worker_skip_buf)
                             if skip_cb is not None:
                                 try:
-                                    skip_cb(self._worker_skip_buf)
+                                    skip_cb(worker_skip_buf)
                                 except Exception as skip_err:
                                     logger.debug(f"on_skip_audio error: {skip_err}")
                             self._dropped_input_chunks += 1
-                        if self._stop_event.is_set():
+                        if stop_event.is_set():
                             break
 
-                    if not in_ring.read_exact_into(self._worker_in_buf):
+                    if not in_ring.read_exact_into(worker_in_buf):
                         break
 
-                    self._apply_input_processing(self._worker_in_buf)
+                    self._apply_input_processing(worker_in_buf)
 
                     try:
-                        out_wav, vol, perf, err = self.callbacks.on_audio(self._worker_in_buf)
-                        if self._stop_event.is_set():
+                        out_wav, vol, perf, err = self.callbacks.on_audio(worker_in_buf)
+                        if stop_event.is_set():
                             break
                         self.performance = perf
                         infer_ms = float(perf[1]) * 1000.0 if (perf and len(perf) > 1) else 0.0
                         self._max_infer_ms = max(self._max_infer_ms, infer_ms)
 
                         if out_wav is not None and out_wav.size > 0:
-                            if self.out_ring is not None:
-                                self.out_ring.write(out_wav)
-                            if self._has_monitor and self.mon_ring is not None:
-                                self.mon_ring.write(out_wav)
+                            if out_ring is not None:
+                                out_ring.write(out_wav)
+                            if has_monitor and mon_ring is not None:
+                                mon_ring.write(out_wav)
 
                         now = monotonic()
                         if err is not None or (now - last_emit_ts >= 0.05):
                             self.callbacks.emit_to(vol, self.performance, err)
                             last_emit_ts = now
                     except Exception as e:
-                        if self._stop_event.is_set():
+                        if stop_event.is_set():
                             break
                         logger.exception(e)
                         self.callbacks.emit_to(
@@ -647,7 +680,7 @@ class ServerAudio:
                             self.performance,
                             ('ERR_GENERIC_SERVER_AUDIO_ERROR', ERR_GENERIC_SERVER_AUDIO_ERROR),
                         )
-                    self._maybe_log_diagnostics(monotonic())
+                    self._maybe_log_diagnostics(monotonic(), in_ring, out_ring)
         finally:
             try:
                 revert_current_thread_mmcss()
@@ -898,14 +931,20 @@ class ServerAudio:
         )
         self._test_feeder.set_sample_rate(self._out_sr)
 
-        if self._worker_in_buf.shape[0] != block_frame:
-            self._worker_in_buf = np.zeros(block_frame, dtype=np.float32)
-        if self._worker_skip_buf.shape[0] != block_frame:
-            self._worker_skip_buf = np.zeros(block_frame, dtype=np.float32)
-
-        self.in_ring = Float32RingBuffer(max(block_frame * 8, 32768))
-        self.out_ring = Float32RingBuffer(max(block_frame * 8, 32768))
-        self.mon_ring = Float32RingBuffer(max(block_frame * 12, int(self._mon_sr * 0.6))) if has_monitor else None
+        stop_event = threading.Event()
+        in_event = threading.Event()
+        in_ring = Float32RingBuffer(max(block_frame * 8, 32768))
+        out_ring = Float32RingBuffer(max(block_frame * 8, 32768))
+        mon_ring = Float32RingBuffer(max(block_frame * 12, int(self._mon_sr * 0.6))) if has_monitor else None
+        worker_in_buf = np.zeros(block_frame, dtype=np.float32)
+        worker_skip_buf = np.zeros(block_frame, dtype=np.float32)
+        self._stop_event = stop_event
+        self._in_event = in_event
+        self.in_ring = in_ring
+        self.out_ring = out_ring
+        self.mon_ring = mon_ring
+        self._worker_in_buf = worker_in_buf
+        self._worker_skip_buf = worker_skip_buf
 
         comm_active = False
         if use_win_comm_aec:
@@ -955,10 +994,10 @@ class ServerAudio:
         self._test_feeder = TestAudioFeeder()
         self._test_cb_buf = np.zeros(16384, dtype=np.float32)
 
-        self._stop_event.clear()
-        self._in_event.clear()
         self._worker_thread = threading.Thread(
             target=self._inference_worker_loop,
+            args=(stop_event, in_event, in_ring, out_ring, mon_ring, block_frame, has_monitor,
+                  worker_in_buf, worker_skip_buf),
             name="ServerAudioWorker",
             daemon=True,
         )
@@ -1228,11 +1267,17 @@ class ServerAudio:
 
     def stop(self):
         with self._state_lock:
+            stop_event = self._stop_event
+            in_event = self._in_event
+            in_ring = self.in_ring
+            out_ring = self.out_ring
+            mon_ring = self.mon_ring
+            worker_thread = self._worker_thread
             self._test_feeder.stop()
             self.running = False
             self.settings.serverAudioStated = 0
-            self._stop_event.set()
-            self._in_event.set()
+            stop_event.set()
+            in_event.set()
 
             with self._aec_lock:
                 old_comm = self._comm_capture
@@ -1261,18 +1306,19 @@ class ServerAudio:
                         finally:
                             self.monitor = None
 
-            if self._worker_thread is not None and self._worker_thread.is_alive():
-                self._worker_thread.join(timeout=2.0)
-            self._worker_thread = None
+            if worker_thread is not None and worker_thread.is_alive():
+                worker_thread.join(timeout=2.0)
+            if self._worker_thread is worker_thread:
+                self._worker_thread = None
 
             self._sync_audio_processing_state(active=False)
 
-            if self.in_ring is not None:
-                self.in_ring.clear()
-            if self.out_ring is not None:
-                self.out_ring.clear()
-            if self.mon_ring is not None:
-                self.mon_ring.clear()
+            if in_ring is not None:
+                in_ring.clear()
+            if out_ring is not None:
+                out_ring.clear()
+            if mon_ring is not None:
+                mon_ring.clear()
 
     ###########################################
     # Start Section

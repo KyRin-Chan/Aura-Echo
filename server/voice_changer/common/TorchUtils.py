@@ -1,5 +1,7 @@
 import logging
+import inspect
 import threading
+import weakref
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import torch
@@ -99,7 +101,12 @@ class StaticCUDAGraphRunner:
         name: str = "CUDAGraph",
         max_graphs: int = 4,
     ):
-        self.fn = fn
+        if inspect.ismethod(fn):
+            self._fn_weak = weakref.WeakMethod(fn)
+            self._fn_strong = None
+        else:
+            self._fn_weak = None
+            self._fn_strong = fn
         self.warmup_steps = max(1, int(warmup_steps))
         self.name = name
         self.max_graphs = max(1, int(max_graphs))
@@ -109,6 +116,18 @@ class StaticCUDAGraphRunner:
         self._lock = threading.RLock()
         self._warned_full = False
         self.stats = {"captures": 0, "replays": 0, "eager": 0, "failures": 0, "capture_ms": 0.0}
+
+    @property
+    def fn(self) -> Callable[..., Any]:
+        return self._resolve_fn()
+
+    def _resolve_fn(self) -> Callable[..., Any]:
+        if self._fn_weak is not None:
+            target = self._fn_weak()
+            if target is None:
+                raise RuntimeError(f"[{self.name}] Bound target method was garbage-collected")
+            return target
+        return self._fn_strong
 
     # ------------------------------------------------------------------ utils
     @staticmethod
@@ -140,6 +159,7 @@ class StaticCUDAGraphRunner:
 
     # ---------------------------------------------------------------- capture
     def _capture(self, tensor_args: Tuple[torch.Tensor, ...], scalar_args: Tuple[Any, ...]) -> _GraphEntry:
+        fn = self._resolve_fn()
         dev = tensor_args[0].device
         static_inputs = tuple(
             torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, device=t.device) for t in tensor_args
@@ -154,7 +174,7 @@ class StaticCUDAGraphRunner:
             with torch.cuda.stream(side):
                 # Warm-up on a side stream: lazy init, cuDNN autotune, TorchScript profiling executor.
                 for _ in range(self.warmup_steps):
-                    self.fn(*static_inputs, *scalar_args)
+                    fn(*static_inputs, *scalar_args)
             cur.wait_stream(side)
             torch.cuda.synchronize(dev)
 
@@ -162,7 +182,7 @@ class StaticCUDAGraphRunner:
                 self._pool = torch.cuda.graph_pool_handle()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=self._pool, capture_error_mode="thread_local"):
-                static_output = self.fn(*static_inputs, *scalar_args)
+                static_output = fn(*static_inputs, *scalar_args)
             torch.cuda.synchronize(dev)
         return _GraphEntry(graph, static_inputs, static_output)
 
@@ -173,19 +193,20 @@ class StaticCUDAGraphRunner:
         tensor_args: Tuple[torch.Tensor, ...],
         scalar_args: Tuple[Any, ...] = (),
     ) -> Any:
+        fn = self._resolve_fn()
         if (
             len(tensor_args) == 0
             or any((not isinstance(t, torch.Tensor)) or t.device.type != "cuda" for t in tensor_args)
             or torch.cuda.is_current_stream_capturing()
         ):
             self.stats["eager"] += 1
-            return self.fn(*tensor_args, *scalar_args)
+            return fn(*tensor_args, *scalar_args)
 
         key = self._signature(tensor_args, scalar_args)
         with self._lock:
             if key in self._failed:
                 self.stats["eager"] += 1
-                return self.fn(*tensor_args, *scalar_args)
+                return fn(*tensor_args, *scalar_args)
 
             entry = self._entries.get(key)
             if entry is None:
@@ -197,7 +218,7 @@ class StaticCUDAGraphRunner:
                             f"unseen signature {key[0]} runs eagerly (shape is not static)."
                         )
                     self.stats["eager"] += 1
-                    return self.fn(*tensor_args, *scalar_args)
+                    return fn(*tensor_args, *scalar_args)
                 try:
                     import time
 
@@ -216,7 +237,7 @@ class StaticCUDAGraphRunner:
                         torch.cuda.synchronize()
                     except Exception:
                         pass
-                    return self.fn(*tensor_args, *scalar_args)
+                    return fn(*tensor_args, *scalar_args)
 
             try:
                 for s, t in zip(entry.static_inputs, tensor_args):
@@ -230,4 +251,4 @@ class StaticCUDAGraphRunner:
                 self._entries.pop(key, None)
                 self._failed.add(key)
                 self.stats["failures"] += 1
-                return self.fn(*tensor_args, *scalar_args)
+                return fn(*tensor_args, *scalar_args)

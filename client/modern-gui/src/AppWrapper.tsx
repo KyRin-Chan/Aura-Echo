@@ -4,7 +4,7 @@ import { AppContextProvider } from './context/AppContext';
 import App from './App';
 import GenericModal from './components/Modals/GenericModal';
 import WelcomeModal from './components/Modals/WelcomeModal';
-import { UIContextProvider, useUIContext } from './context/UIContext';
+import { UIContextProvider, useLoadingPanel, useUIContext } from './context/UIContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { AppRootProvider, useAppRoot } from './context/AppRootProvider';
 
@@ -16,7 +16,8 @@ interface StartupOverlayProps {
 }
 
 const StartupOverlay: React.FC<StartupOverlayProps> = ({ fadeOut, onComplete }) => {
-  const { isLoading, loadingPanel } = useUIContext();
+  const { isLoading } = useUIContext();
+  const loadingPanel = useLoadingPanel();
   const { audioContextState } = useAppRoot();
   const isModelLoading = isLoading && Boolean(loadingPanel);
 

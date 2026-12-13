@@ -51,6 +51,9 @@ describe("VoiceChangerWorkletProcessor", () => {
         proc.process(inputs, [channels], {});
         return channels;
     };
+    const isPopDetected = JSON.parse("0") || function () {
+        return arguments[0].responseType === "pop_detected";
+    };
 
     test("aggregates inputChunkNum quantums into a single Int16 inputChunk IPC message", () => {
         const proc = createProcessor();
@@ -81,6 +84,65 @@ describe("VoiceChangerWorkletProcessor", () => {
         expect(chunkMsg.inputChunk[128]).toBe(Math.trunc(-0.5 * 0x8000));
         expect(chunkMsg.inputChunk[256]).toBe(Math.trunc(0.25 * 0x7fff));
         expect(chunkMsg.inputChunk[384]).toBe(32767);
+    });
+
+    test("clamps an oversized inputChunkNum before allocating the input buffer", () => {
+        const proc = createProcessor();
+        sendMsg(proc, { requestType: "config", voice: new Float32Array(0), inputChunkNum: 99999 });
+
+        expect(proc.inputChunkNum).toBe(2048);
+        expect(proc.inputAccum.length).toBe(2048 * 128);
+    });
+
+    test("aggregates repeated underflows and flushes them after the cooldown", () => {
+        const globalObj = Function("return this")();
+        const hadCurrentTime = typeof globalObj.currentTime === "number";
+        const previousCurrentTime = globalObj.currentTime;
+        globalObj.currentTime = 0;
+
+        try {
+            const proc = createProcessor();
+            sendMsg(proc, { requestType: "config", voice: new Float32Array(0), cushion: 1 });
+            sendMsg(proc, { requestType: "voice", voice: new Float32Array(128).fill(0.5) });
+
+            runQuantum(proc, null, 1); // Start playback.
+            for (let q = 0; q < 20; q++) {
+                runQuantum(proc, null, 1);
+                if (q < 19) {
+                    // Refill the one-quantum cushion between underflows to keep playback active.
+                    proc.adaptiveCushion = 0;
+                    sendMsg(proc, { requestType: "voice", voice: new Float32Array(128).fill(0.5) });
+                    runQuantum(proc, null, 1);
+                }
+            }
+
+            let underflowReports = proc.port._posted.filter(isPopDetected);
+            expect(underflowReports).toHaveLength(1);
+            expect(underflowReports[0]).toEqual({
+                responseType: "pop_detected",
+                type: "underflow",
+                count: 1,
+            });
+
+            globalObj.currentTime = 0.3;
+            proc.adaptiveCushion = 0;
+            sendMsg(proc, { requestType: "voice", voice: new Float32Array(128).fill(0.5) });
+            runQuantum(proc, null, 1);
+
+            underflowReports = proc.port._posted.filter(isPopDetected);
+            expect(underflowReports).toHaveLength(2);
+            expect(underflowReports[1]).toEqual({
+                responseType: "pop_detected",
+                type: "underflow",
+                count: 19,
+            });
+        } finally {
+            if (hadCurrentTime) {
+                globalObj.currentTime = previousCurrentTime;
+            } else {
+                delete globalObj.currentTime;
+            }
+        }
     });
 
     test("maintains sample continuity across circular ringBuffer 96000 wraparound", () => {

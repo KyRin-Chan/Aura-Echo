@@ -16,6 +16,7 @@ import json
 import os
 import shutil
 import logging
+import threading
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,7 @@ class ModelSlotManager:
         self.model_dir = model_dir
         self.modelSlots = loadAllSlotInfo(self.model_dir)
         self.file_utils = FileUtils()
+        self._lock = threading.RLock()
 
     @classmethod
     def get_instance(cls, model_dir: str):
@@ -35,8 +37,9 @@ class ModelSlotManager:
         return cls._instance
 
     def _save_model_slot(self, model_id: str, slotInfo: ModelSlots):
-        saveSlotInfo(self.model_dir, model_id, slotInfo)
-        self.modelSlots = loadAllSlotInfo(self.model_dir)
+        with self._lock:
+            saveSlotInfo(self.model_dir, model_id, slotInfo)
+            self.modelSlots = loadAllSlotInfo(self.model_dir)
 
     def _load_model_slot(self, model_id: str) -> Optional[ModelSlots]:
         for slot in self.modelSlots:
@@ -58,54 +61,62 @@ class ModelSlotManager:
         self._save_model_slot(model_id, slotInfo)
 
     def update_model_info(self, model_id: str, key: str, val):
-        logger.info(f"UPDATE MODEL INFO: {model_id} {key}={val}")
-        slotInfo = self.get_slot_info(model_id)
-        if slotInfo is None:
-            logger.warning(f"Cannot update model info; modelId not found: {model_id!r}")
-            return
-        if key == "speakers":
-            setattr(slotInfo, key, json.loads(val))
-        else:
-            setattr(slotInfo, key, val)
-        self._save_model_slot(model_id, slotInfo)
+        with self._lock:
+            logger.info(f"UPDATE MODEL INFO: {model_id} {key}={val}")
+            slotInfo = self.get_slot_info(model_id)
+            if slotInfo is None:
+                logger.warning(f"Cannot update model info; modelId not found: {model_id!r}")
+                return
+            if key == "speakers":
+                setattr(slotInfo, key, json.loads(val))
+            else:
+                setattr(slotInfo, key, val)
+            self._save_model_slot(model_id, slotInfo)
 
     def get_model_layout(self) -> list[dict]:
         existing_ids = [s.modelId for s in self.modelSlots]
         return normalizeModelLayout(loadModelLayout(self.model_dir), existing_ids)
 
     def update_model_layout(self, items: list[dict]) -> list[dict]:
-        current_slots = loadAllSlotInfo(self.model_dir)
-        existing_ids = [s.modelId for s in current_slots]
-        normalized = normalizeModelLayout(items, existing_ids)
-        saveModelLayout(self.model_dir, normalized)
-        self.modelSlots = loadAllSlotInfo(self.model_dir)
-        return normalized
+        with self._lock:
+            current_slots = loadAllSlotInfo(self.model_dir)
+            existing_ids = [s.modelId for s in current_slots]
+            normalized = normalizeModelLayout(items, existing_ids)
+            saveModelLayout(self.model_dir, normalized)
+            self.modelSlots = loadAllSlotInfo(self.model_dir)
+            return normalized
 
     def append_to_order(self, model_id: str):
-        model_id = _validate_model_id(model_id)
-        self.modelSlots = loadAllSlotInfo(self.model_dir)
-        existing_ids = [s.modelId for s in self.modelSlots]
-        layout = loadModelLayout(self.model_dir)
-        if not layout:
-            layout = [{"type": "model", "id": mid} for mid in existing_ids]
-        normalized = normalizeModelLayout(layout, existing_ids)
-        if not any(item.get("type") == "model" and item.get("id") == model_id for item in normalized):
-            normalized.append({"type": "model", "id": model_id})
-        saveModelLayout(self.model_dir, normalized)
-        self.modelSlots = loadAllSlotInfo(self.model_dir)
+        with self._lock:
+            model_id = _validate_model_id(model_id)
+            self.modelSlots = loadAllSlotInfo(self.model_dir)
+            existing_ids = [s.modelId for s in self.modelSlots]
+            layout = loadModelLayout(self.model_dir)
+            if not layout:
+                layout = [{"type": "model", "id": mid} for mid in existing_ids]
+            normalized = normalizeModelLayout(layout, existing_ids)
+            if not any(item.get("type") == "model" and item.get("id") == model_id for item in normalized):
+                normalized.append({"type": "model", "id": model_id})
+            saveModelLayout(self.model_dir, normalized)
+            self.modelSlots = loadAllSlotInfo(self.model_dir)
 
     def remove_from_order(self, model_id: str):
-        model_id = _validate_model_id(model_id)
-        layout = loadModelLayout(self.model_dir)
-        filtered = [
-            item
-            for item in layout
-            if not (item.get("type") == "model" and item.get("id") == model_id)
-        ]
-        saveModelLayout(self.model_dir, filtered)
-        self.modelSlots = loadAllSlotInfo(self.model_dir)
+        with self._lock:
+            model_id = _validate_model_id(model_id)
+            layout = loadModelLayout(self.model_dir)
+            filtered = [
+                item
+                for item in layout
+                if not (item.get("type") == "model" and item.get("id") == model_id)
+            ]
+            saveModelLayout(self.model_dir, filtered)
+            self.modelSlots = loadAllSlotInfo(self.model_dir)
 
     def reorder_models(self, order: list[str]) -> list[ModelSlots]:
+        with self._lock:
+            return self._reorder_models_locked(order)
+
+    def _reorder_models_locked(self, order: list[str]) -> list[ModelSlots]:
         current_slots = loadAllSlotInfo(self.model_dir)
         existing_ids = [s.modelId for s in current_slots]
         existing_set = set(existing_ids)
@@ -162,6 +173,26 @@ class ModelSlotManager:
         return result['model_file'], result['index_file']
 
     @staticmethod
+    def _resolve_safe_path(base_dir: str, rel_or_name: str) -> str:
+        if not isinstance(rel_or_name, str) or not rel_or_name.strip():
+            raise ValueError("Path must be a non-empty relative path")
+        normalized = rel_or_name.strip()
+        if os.path.isabs(normalized) or os.path.splitdrive(normalized)[0]:
+            raise ValueError(f"Absolute paths are not allowed: {rel_or_name!r}")
+        parts = normalized.replace("\\", "/").split("/")
+        if any(part == ".." for part in parts):
+            raise ValueError(f"Path traversal is not allowed: {rel_or_name!r}")
+        real_base = os.path.realpath(base_dir)
+        real_target = os.path.realpath(os.path.join(real_base, normalized))
+        try:
+            inside = os.path.commonpath([real_base, real_target]) == real_base
+        except ValueError:
+            inside = False
+        if not inside:
+            raise ValueError(f"Path escapes base directory: {rel_or_name!r}")
+        return real_target
+
+    @staticmethod
     def _move_to_standard_path(src_path: str, dest_path: str):
         """Move or replace a file at dest_path safely across filesystems and on Windows."""
         if os.path.normcase(os.path.abspath(src_path)) == os.path.normcase(os.path.abspath(dest_path)):
@@ -173,13 +204,17 @@ class ModelSlotManager:
         shutil.move(src_path, dest_path)
 
     def store_model_assets(self, params: Union[str, dict]):
+        with self._lock:
+            return self._store_model_assets_locked(params)
+
+    def _store_model_assets_locked(self, params: Union[str, dict]):
         if isinstance(params, str):
             params_dict = json.loads(params)
         else:
             params_dict = params
-        upload_path = os.path.join(UPLOAD_DIR, params_dict["file"])
+        upload_path = self._resolve_safe_path(UPLOAD_DIR, params_dict["file"])
         model_id = _validate_model_id(str(params_dict["modelId"]))
-        store_dir = os.path.join(self.model_dir, model_id)
+        store_dir = self._resolve_safe_path(self.model_dir, model_id)
         
         # Ensure directory exists
         self.file_utils.ensure_directory(store_dir)
@@ -197,10 +232,7 @@ class ModelSlotManager:
             if model_file:
                 model_ext = os.path.splitext(model_file)[1].lower()
                 std_model_name = f"model{model_ext}" if model_ext else "model"
-                self._move_to_standard_path(
-                    os.path.join(store_dir, model_file),
-                    os.path.join(store_dir, std_model_name),
-                )
+                self._move_to_standard_path(self._resolve_safe_path(store_dir, model_file), self._resolve_safe_path(store_dir, std_model_name))
                 if model_ext == '.onnx':
                     slot_info.modelFileOnnx = std_model_name
                     slot_info.isONNX = True
@@ -211,8 +243,8 @@ class ModelSlotManager:
             if index_file:
                 std_index_name = "model.index"
                 self._move_to_standard_path(
-                    os.path.join(store_dir, index_file),
-                    os.path.join(store_dir, std_index_name),
+                    self._resolve_safe_path(store_dir, index_file),
+                    self._resolve_safe_path(store_dir, std_index_name),
                 )
                 slot_info.indexFile = std_index_name
             
@@ -229,26 +261,26 @@ class ModelSlotManager:
             if params_dict.get("name") == "iconFile":
                 std_name = f"thumbnail{file_extension}" if file_extension else "thumbnail"
                 if slot_info.iconFile and slot_info.iconFile != std_name:
-                    old_icon_path = os.path.join(store_dir, slot_info.iconFile)
+                    old_icon_path = self._resolve_safe_path(store_dir, slot_info.iconFile)
                     if os.path.exists(old_icon_path):
                         try:
                             os.remove(old_icon_path)
                         except Exception as e:
                             logger.warning(f"Failed to remove old icon file {old_icon_path}: {e}")
-                self._move_to_standard_path(upload_path, os.path.join(store_dir, std_name))
+                self._move_to_standard_path(upload_path, self._resolve_safe_path(store_dir, std_name))
                 slot_info.iconFile = std_name
             elif file_extension == '.onnx':
                 std_name = "model.onnx"
-                self._move_to_standard_path(upload_path, os.path.join(store_dir, std_name))
+                self._move_to_standard_path(upload_path, self._resolve_safe_path(store_dir, std_name))
                 slot_info.modelFileOnnx = std_name
                 slot_info.isONNX = True
             elif file_extension == '.index':
                 std_name = "model.index"
-                self._move_to_standard_path(upload_path, os.path.join(store_dir, std_name))
+                self._move_to_standard_path(upload_path, self._resolve_safe_path(store_dir, std_name))
                 slot_info.indexFile = std_name
             else:  # Assume it's a model file if not index or onnx
                 std_name = f"model{file_extension}" if file_extension else "model"
-                self._move_to_standard_path(upload_path, os.path.join(store_dir, std_name))
+                self._move_to_standard_path(upload_path, self._resolve_safe_path(store_dir, std_name))
                 slot_info.modelFile = std_name
                 slot_info.isONNX = False
         
