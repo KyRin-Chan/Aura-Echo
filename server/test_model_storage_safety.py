@@ -4,6 +4,7 @@ import sys
 import threading
 import zipfile
 import shutil
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -151,3 +152,54 @@ def test_delete_active_model_disposes_before_removing_and_reports_failure(tmp_pa
     monkeypatch.setattr(voice_manager_module.shutil, "rmtree", Mock(side_effect=OSError("busy")))
     failure_result = failed.delete_model("m1")
     assert "error" in failure_result and "busy" in failure_result["error"]
+
+
+def test_cleanup_orphan_slot_files_keeps_referenced_and_custom_notes(tmp_path):
+    model_dir = tmp_path / "models"
+    slot = RVCModelSlot(
+        modelId="m1",
+        modelFile="model.pth",
+        indexFile="active.index",
+        iconFile="avatar.png",
+    )
+    saveSlotInfo(str(model_dir), "m1", slot)
+    slot_dir = model_dir / "m1"
+    for filename in (
+        "model.pth", "active.index", "avatar.png", "notes.txt",
+        "old.index", "old.png", "leftover.tmp",
+    ):
+        (slot_dir / filename).write_text("asset", encoding="utf-8")
+
+    manager = ModelSlotManager(str(model_dir))
+    removed = manager.cleanup_orphan_slot_files("m1")
+
+    assert removed == ["leftover.tmp", "old.index", "old.png"]
+    assert (slot_dir / "params.json").exists()
+    for filename in ("model.pth", "active.index", "avatar.png", "notes.txt"):
+        assert (slot_dir / filename).exists()
+    for filename in ("leftover.tmp", "old.index", "old.png"):
+        assert not (slot_dir / filename).exists()
+
+
+def test_cleanup_stale_temp_files_respects_age(tmp_path):
+    model_dir = tmp_path / "models"
+    slot_dir = model_dir / "m1"
+    slot_dir.mkdir(parents=True)
+    manager = ModelSlotManager(str(model_dir))
+    stale_tmp = model_dir / "old.tmp"
+    stale_part = slot_dir / "old.part"
+    fresh_tmp = slot_dir / "fresh.tmp"
+    normal_json = slot_dir / "params.json"
+    normal_model = slot_dir / "model.pth"
+    for path in (stale_tmp, stale_part, fresh_tmp, normal_json, normal_model):
+        path.write_text("data", encoding="utf-8")
+    old_time = time.time() - 120
+    os.utime(stale_tmp, (old_time, old_time))
+    os.utime(stale_part, (old_time, old_time))
+
+    assert manager.cleanup_stale_temp_files(max_age_sec=60) == 2
+    assert not stale_tmp.exists()
+    assert not stale_part.exists()
+    assert fresh_tmp.exists()
+    assert normal_json.exists()
+    assert normal_model.exists()

@@ -1,4 +1,4 @@
-import { JSX, useState, useEffect } from 'react';
+import React, { JSX, Suspense, useState, useEffect } from 'react';
 import { useThemeContext } from '../../context/ThemeContext';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import {
@@ -13,11 +13,11 @@ import {
 import { AppContextValue, useAppState } from '../../context/AppContext';
 import { useUIContext } from '../../context/UIContext';
 import { t } from '../../locales';
-import MergeLabModal from './Modals/Merge/MergeLabModal';
-import VoiceAnalyzerModal from './Modals/VoiceAnalyzer/VoiceAnalyzerModal';
-import AdvancedSettingsModal from './Modals/AdvancedSettings/AdvancedSettingsModal';
-import ClientInfoModal from './Modals/ClientInfoModal';
-import ServerInfoModal from './Modals/ServerInfoModal';
+const MergeLabModal = React.lazy(() => import('./Modals/Merge/MergeLabModal'));
+const VoiceAnalyzerModal = React.lazy(() => import('./Modals/VoiceAnalyzer/VoiceAnalyzerModal'));
+const AdvancedSettingsModal = React.lazy(() => import('./Modals/AdvancedSettings/AdvancedSettingsModal'));
+const ClientInfoModal = React.lazy(() => import('./Modals/ClientInfoModal'));
+const ServerInfoModal = React.lazy(() => import('./Modals/ServerInfoModal'));
 import { AUDIO_KEYS, CSS_CLASSES } from '../../styles/constants';
 import PassthroughConfirmModal from './Modals/PassthroughConfirmModal';
 import { PRESET_SEED_COLORS } from '../../styles/md3ColorEngine';
@@ -191,39 +191,51 @@ function BottomBar(): JSX.Element {
 
   return (
     <>
-      <MergeLabModal
-        appState={appState}
-        guiState={uiContext}
-        showMerge={showMerge}
-        setShowMerge={setShowMerge}
-      />
+      <Suspense fallback={null}>
+        {showMerge && (
+          <MergeLabModal
+            appState={appState}
+            guiState={uiContext}
+            showMerge={showMerge}
+            setShowMerge={setShowMerge}
+          />
+        )}
 
-      <VoiceAnalyzerModal
-        appState={appState}
-        guiState={uiContext}
-        showVoiceAnalyzer={showVoiceAnalyzer}
-        setShowVoiceAnalyzer={setShowVoiceAnalyzer}
-      />
+        {showVoiceAnalyzer && (
+          <VoiceAnalyzerModal
+            appState={appState}
+            guiState={uiContext}
+            showVoiceAnalyzer={showVoiceAnalyzer}
+            setShowVoiceAnalyzer={setShowVoiceAnalyzer}
+          />
+        )}
 
-      <AdvancedSettingsModal
-        showAdvancedSettings={showSettings}
-        setShowAdvancedSettings={setShowSettings}
-      />
+        {showSettings && (
+          <AdvancedSettingsModal
+            showAdvancedSettings={showSettings}
+            setShowAdvancedSettings={setShowSettings}
+          />
+        )}
+
+        {showClientInfo && (
+          <ClientInfoModal
+            showClientInfo={showClientInfo}
+            setShowClientInfo={setShowClientInfo}
+          />
+        )}
+
+        {showServerInfo && (
+          <ServerInfoModal
+            showServerInfo={showServerInfo}
+            setShowServerInfo={setShowServerInfo}
+          />
+        )}
+      </Suspense>
 
       <PassthroughConfirmModal
         appState={appState}
         showPassthrough={showPassthroughConfirm}
         setShowPassthrough={setShowPassthroughConfirm}
-      />
-
-      <ClientInfoModal
-        showClientInfo={showClientInfo}
-        setShowClientInfo={setShowClientInfo}
-      />
-
-      <ServerInfoModal
-        showServerInfo={showServerInfo}
-        setShowServerInfo={setShowServerInfo}
       />
 
       <div className="h-20 min-h-[80px] flex items-center justify-between px-6 py-3 flex-shrink-0 bg-surface-container border-t border-outline-variant transition-colors duration-300">

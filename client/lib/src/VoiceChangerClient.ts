@@ -28,6 +28,7 @@ export class VoiceChangerClient {
     private vcOutNode!: VoiceChangerWorkletNode;
     private currentMediaStreamAudioDestinationNode!: MediaStreamAudioDestinationNode;
     private currentMediaStreamAudioDestinationMonitorNode!: MediaStreamAudioDestinationNode;
+    private workletBlobUrl: string | null = null;
 
     private promiseForInitialize: Promise<void>;
     private _isVoiceChanging = false;
@@ -46,6 +47,7 @@ export class VoiceChangerClient {
         this.vfEnable = vfEnable;
         this.promiseForInitialize = new Promise<void>(async (resolve) => {
             const scriptUrl = URL.createObjectURL(new Blob([workerjs], { type: "text/javascript" }));
+            this.workletBlobUrl = scriptUrl;
 
             // await this.ctx.audioWorklet.addModule(scriptUrl)
             // this.vcInNode = new VoiceChangerWorkletNode(this.ctx, voiceChangerWorkletListener); // vc node
@@ -123,6 +125,11 @@ export class VoiceChangerClient {
             });
             this.currentMediaStream = null;
         }
+        try { this.currentMediaStreamAudioSourceNode?.disconnect(); } catch { }
+        this.currentMediaStreamAudioSourceNode = null;
+        try { this.inputGainNode?.disconnect(); } catch { }
+        this.inputGainNode = null;
+        try { (this.currentDevice as any)?.disconnect?.(); } catch { }
 
         //// Input デバイスがnullの時はmicStreamを止めてリターン
         if (!this.setting.audioInput) {
@@ -235,6 +242,24 @@ export class VoiceChangerClient {
         ++this.opGeneration;
         this._isVoiceChanging = false;
         await Promise.all([this.vcInNode.stop(), this.vcOutNode.stop()]);
+    };
+
+    dispose = async () => {
+        await this.isInitialized();
+        await this.stop();
+        this.currentMediaStream?.getTracks().forEach((track) => track.stop());
+        this.currentMediaStream = null;
+        for (const node of [this.currentMediaStreamAudioSourceNode, this.inputGainNode, this.vcInNode, this.vcOutNode, this.outputGainNode, this.monitorGainNode]) {
+            try { node?.disconnect(); } catch { }
+        }
+        this.currentMediaStreamAudioSourceNode = null;
+        this.inputGainNode = null;
+        await this.vcInNode?.dispose?.();
+        await this.vcOutNode?.dispose?.();
+        if (this.workletBlobUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+            URL.revokeObjectURL(this.workletBlobUrl);
+            this.workletBlobUrl = null;
+        }
     };
 
     get isVoiceChanging(): boolean {

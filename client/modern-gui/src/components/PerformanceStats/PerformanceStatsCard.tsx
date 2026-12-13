@@ -69,7 +69,9 @@ function PerformanceStatsCard({ dndAttributes, dndListeners }: PerformanceStatsC
   const calculatedMetrics = useMemo((): CalculatedMetricValues => {
     const serverSetting = appState.serverSetting.serverSetting;
     const volumeDb = Math.max(Math.round(20 * Math.log10(performance.vol || 0.00001)), -90);
-    const chunkTime = (serverSetting.serverReadChunkSize * 128 * 1000) / 48000; // Assuming 48kHz sample rate, 128 samples per frame for chunk size unit
+    const effectiveSampleRate = serverSetting.enableServerAudio === 1 ? (serverSetting.serverAudioSampleRate || serverSetting.inputSampleRate || 48000) : (appState.audioContext?.sampleRate || 48000);
+    const safeSampleRate = effectiveSampleRate > 0 ? effectiveSampleRate : 48000;
+    const chunkTime = (serverSetting.serverReadChunkSize * 128 * 1000) / safeSampleRate;
     const ping = Math.max(0, performance.responseTime || 0);
     const crossfadeTime = Math.max(0, (serverSetting.crossFadeOverlapSize ?? 0) * 1000);
     const lookaheadTime = Math.max(0, (serverSetting.lookaheadSize ?? 0) * 1000);
@@ -96,6 +98,10 @@ function PerformanceStatsCard({ dndAttributes, dndListeners }: PerformanceStatsC
     appState.serverSetting.serverSetting.serverReadChunkSize,
     appState.serverSetting.serverSetting.crossFadeOverlapSize,
     appState.serverSetting.serverSetting.lookaheadSize,
+    appState.audioContext?.sampleRate,
+    appState.serverSetting.serverSetting.enableServerAudio,
+    appState.serverSetting.serverSetting.serverAudioSampleRate,
+    appState.serverSetting.serverSetting.inputSampleRate,
   ]);
 
   const lastChartUpdateTimeRef = useRef<number>(0);

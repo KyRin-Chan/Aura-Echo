@@ -31,6 +31,14 @@ export class VoiceChangerWorkletNode extends AudioWorkletNode {
   private wsSocket: WebSocket | null = null;
   private wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private socketGeneration: number = 0;
+  private restClient: ServerRestClient | null = null;
+  private restClientUrl: string = "";
+  private restInFlight = 0;
+  private readonly maxRestInFlight = 2;
+  private restSeq = 0;
+  private lastAppliedRestSeq = 0;
+  private restControllers = new Set<AbortController>();
+  private readonly restTimeoutMs = 5000;
   // performance monitor
   private bufferStart = 0;
 
@@ -413,39 +421,64 @@ export class VoiceChangerWorkletNode extends AudioWorkletNode {
       // console.log("emit!")
       this.socket.emit("request_message", [timestamp, newBuffer]);
     } else if (this.setting.protocol === "rest") {
-      const restClient = new ServerRestClient(this.setting.serverUrl);
-      const data = await restClient.postVoice(timestamp, newBuffer);
-      if (!this.isActive) {
-        return;
+      if (this.restInFlight >= this.maxRestInFlight) return;
+      if (!this.restClient || this.restClientUrl !== this.setting.serverUrl) {
+        this.restClientUrl = this.setting.serverUrl;
+        this.restClient = new ServerRestClient(this.restClientUrl);
       }
-      const totalPing = Date.now() - Number(data.sendTimestamp) + data.ping;
-      if (data.error) {
-        const { code, message } = data.details
-        if (code == 'ERR_SAMPLE_RATE_NOT_SUPPORTED') {
-          this.listener.notifyException(code, message)
-        } else {
+      const client = this.restClient;
+      const seq = ++this.restSeq;
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : undefined;
+      if (controller) this.restControllers.add(controller);
+      const timeoutId = setTimeout(() => controller?.abort(), this.restTimeoutMs);
+      this.restInFlight++;
+      try {
+        const data = await client.postVoice(timestamp, newBuffer, controller?.signal);
+        if (!this.isActive || seq < this.lastAppliedRestSeq) return;
+        this.lastAppliedRestSeq = seq;
+        const totalPing = Date.now() - Number(data.sendTimestamp) + data.ping;
+        if (data.error) {
+          const { code, message } = data.details;
+          if (code == 'ERR_SAMPLE_RATE_NOT_SUPPORTED') {
+            this.listener.notifyException(code, message);
+          } else {
+            this.listener.notifyException(
+              "ERR_GENERIC_VOICE_CHANGER_EXCEPTION",
+              "An error occurred during voice conversion. Check command line window for more details."
+            );
+          }
+          return;
+        }
+        const audio = data.audio;
+        if (audio.byteLength < 128 * 2) {
           this.listener.notifyException(
-            "ERR_GENERIC_VOICE_CHANGER_EXCEPTION",
-            "An error occurred during voice conversion. Check command line window for more details."
-          )
-        }
-        return;
-      }
-      const audio = data.audio
-
-      if (audio.byteLength < 128 * 2) {
-        this.listener.notifyException(
-          VOICE_CHANGER_CLIENT_EXCEPTION.ERR_SIO_INVALID_RESPONSE,
-          `[REST] Received data is too short ${audio.byteLength}`
-        );
-      } else {
-        if (this.outputNode != null) {
-          this.outputNode.postReceivedVoice(audio);
+            VOICE_CHANGER_CLIENT_EXCEPTION.ERR_SIO_INVALID_RESPONSE,
+            `[REST] Received data is too short ${audio.byteLength}`
+          );
         } else {
-          this.postReceivedVoice(audio);
+          if (this.outputNode != null) {
+            this.outputNode.postReceivedVoice(audio);
+          } else {
+            this.postReceivedVoice(audio);
+          }
         }
+        this.listener.notifyPerformanceStats(totalPing, data.vol, data.perf);
+      } catch (err: any) {
+        if (err?.name !== "AbortError") {
+          try {
+            this.listener.notifyException(
+              "ERR_GENERIC_VOICE_CHANGER_EXCEPTION",
+              err?.message || "REST voice request failed"
+            );
+          } catch {
+            console.warn("[WorkletNode] REST request failed", err);
+          }
+        }
+      } finally {
+        clearTimeout(timeoutId);
+        if (controller) this.restControllers.delete(controller);
+        this.restInFlight = Math.max(0, this.restInFlight - 1);
       }
-      this.listener.notifyPerformanceStats(totalPing, data.vol, data.perf);
     } else {
       throw "unknown protocol";
     }
@@ -492,6 +525,8 @@ export class VoiceChangerWorkletNode extends AudioWorkletNode {
   };
   stop = async () => {
     this.isActive = false;
+    this.abortRestRequests();
+    this.lastAppliedRestSeq = this.restSeq;
     if (this.startPromiseResolve) {
       this.startPromiseResolve();
       this.startPromiseResolve = null;
@@ -521,6 +556,30 @@ export class VoiceChangerWorkletNode extends AudioWorkletNode {
     };
     this.port.postMessage(req);
     await p;
+  };
+
+  private abortRestRequests = () => {
+    for (const controller of this.restControllers) controller.abort();
+    this.restControllers.clear();
+  };
+
+  dispose = async () => {
+    await this.stop();
+    if (this.wsReconnectTimer) {
+      clearTimeout(this.wsReconnectTimer);
+      this.wsReconnectTimer = null;
+    }
+    if (this.wsSocket) {
+      this.wsSocket.onclose = null;
+      this.wsSocket.onerror = null;
+      this.wsSocket.onmessage = null;
+      this.wsSocket.close();
+      this.wsSocket = null;
+    }
+    this.socket?.close();
+    this.socket = null;
+    this.port.onmessage = null;
+    this.outputNode = null;
   };
   trancateBuffer = () => {
     const req: VoiceChangerWorkletProcessorRequest = {

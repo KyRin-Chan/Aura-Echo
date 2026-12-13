@@ -77,6 +77,8 @@ class VoiceChangerManager(ServerAudioCallbacks):
         self._init_thread: threading.Thread | None = None
         self._init_lock = threading.Lock()
         self._store_lock = threading.Lock()
+        self._model_switch_count = 0
+        self._model_switch_flag_lock = threading.Lock()
         self.params = get_settings()
 
         self.modelSlotManager = ModelSlotManager.get_instance(self.params.model_dir)
@@ -397,57 +399,63 @@ class VoiceChangerManager(ServerAudioCallbacks):
     def initialize(self, model_id: str):
         if not model_id:
             return
+        with self._model_switch_flag_lock:
+            self._model_switch_count += 1
         try:
-            with self.device_manager.lock:
-                slotInfo = self.modelSlotManager.get_slot_info(model_id)
-                if slotInfo is None or slotInfo.voiceChangerType is None:
-                    logger.warning(f"Model is not found {model_id}")
-                    return
-
-                self.settings.set_properties({
-                    'tran': slotInfo.defaultTune,
-                    'formantShift': slotInfo.defaultFormantShift,
-                    'indexRatio': slotInfo.defaultIndexRatio,
-                })
-                self._restore_bound_formant_profile(slotInfo)
-
-                # Build a progress callback that fans out to all registered emitters
-                def _progress_callback(step: int, total: int, label: str):
-                    self.emit_progress(step, total, label)
-
-                def _progress_complete_callback():
-                    self.emit_progress(0, 0, "")
-
-                if slotInfo.voiceChangerType == self.vc.get_type():
-                    if self.vc.vcmodel is not None and hasattr(self.vc.vcmodel, "set_progress_callback"):
-                        self.vc.vcmodel.set_progress_callback(_progress_callback)
-                    if self.vc.vcmodel is not None and hasattr(self.vc.vcmodel, "set_progress_complete_callback"):
-                        self.vc.vcmodel.set_progress_complete_callback(_progress_complete_callback)
-                    self.vc.set_slot_info(slotInfo)
-                elif slotInfo.voiceChangerType == "RVC":
-                    logger.info("Loading RVC...")
-                    rvc = RVCr2(slotInfo, self.settings)
-                    if self.audio_effects_manager is not None:
-                        rvc.set_audio_effects_manager(self.audio_effects_manager)
-                    rvc.set_progress_callback(_progress_callback)
-                    rvc.set_progress_complete_callback(_progress_complete_callback)
-                    self.vc.initialize(rvc)
-                else:
-                    logger.error(f"Unknown voice changer model: {slotInfo.voiceChangerType}")
-
-            # Attach audio mixer to the voice processor
             try:
-                if self.audio_mixer is not None and hasattr(self.vc, 'set_audio_mixer'):
-                    self.vc.set_audio_mixer(self.audio_mixer)
-                    # Apply initial configuration if present
-                    if hasattr(self.settings, 'audioBackgrounds') and self.settings.audioBackgrounds is not None:
-                        self.audio_mixer.set_tracks(self.settings.audioBackgrounds, output_sr=self.settings.outputSampleRate)
-            except Exception as e:
-                logger.warning(f"Failed to attach audio mixer: {e}")
+                with self.device_manager.lock:
+                    slotInfo = self.modelSlotManager.get_slot_info(model_id)
+                    if slotInfo is None or slotInfo.voiceChangerType is None:
+                        logger.warning(f"Model is not found {model_id}")
+                        return
+
+                    self.settings.set_properties({
+                        'tran': slotInfo.defaultTune,
+                        'formantShift': slotInfo.defaultFormantShift,
+                        'indexRatio': slotInfo.defaultIndexRatio,
+                    })
+                    self._restore_bound_formant_profile(slotInfo)
+
+                    # Build a progress callback that fans out to all registered emitters
+                    def _progress_callback(step: int, total: int, label: str):
+                        self.emit_progress(step, total, label)
+
+                    def _progress_complete_callback():
+                        self.emit_progress(0, 0, "")
+
+                    if slotInfo.voiceChangerType == self.vc.get_type():
+                        if self.vc.vcmodel is not None and hasattr(self.vc.vcmodel, "set_progress_callback"):
+                            self.vc.vcmodel.set_progress_callback(_progress_callback)
+                        if self.vc.vcmodel is not None and hasattr(self.vc.vcmodel, "set_progress_complete_callback"):
+                            self.vc.vcmodel.set_progress_complete_callback(_progress_complete_callback)
+                        self.vc.set_slot_info(slotInfo)
+                    elif slotInfo.voiceChangerType == "RVC":
+                        logger.info("Loading RVC...")
+                        rvc = RVCr2(slotInfo, self.settings)
+                        if self.audio_effects_manager is not None:
+                            rvc.set_audio_effects_manager(self.audio_effects_manager)
+                        rvc.set_progress_callback(_progress_callback)
+                        rvc.set_progress_complete_callback(_progress_complete_callback)
+                        self.vc.initialize(rvc)
+                    else:
+                        logger.error(f"Unknown voice changer model: {slotInfo.voiceChangerType}")
+
+                # Attach audio mixer to the voice processor
+                try:
+                    if self.audio_mixer is not None and hasattr(self.vc, 'set_audio_mixer'):
+                        self.vc.set_audio_mixer(self.audio_mixer)
+                        # Apply initial configuration if present
+                        if hasattr(self.settings, 'audioBackgrounds') and self.settings.audioBackgrounds is not None:
+                            self.audio_mixer.set_tracks(self.settings.audioBackgrounds, output_sr=self.settings.outputSampleRate)
+                except Exception as e:
+                    logger.warning(f"Failed to attach audio mixer: {e}")
+            finally:
+                if self._last_progress is not None and self._last_progress[1] > 0:
+                    self.emit_progress(0, 0, "")
+                self._last_progress = None
         finally:
-            if self._last_progress is not None and self._last_progress[1] > 0:
-                self.emit_progress(0, 0, "")
-            self._last_progress = None
+            with self._model_switch_flag_lock:
+                self._model_switch_count = max(0, self._model_switch_count - 1)
 
     def update_settings(self, key: str, val: Any):
         # Only log audio effects changes and large envelopes at debug level to reduce noise
@@ -571,6 +579,14 @@ class VoiceChangerManager(ServerAudioCallbacks):
             except Exception as e:
                 logger.exception(e)
                 return np.zeros(1, dtype=np.float32), 0, [0, 0, 0], ('Exception', format_exc())
+
+        with self._model_switch_flag_lock:
+            is_switching = self._model_switch_count > 0
+        if is_switching:
+            in_sr = max(1, int(getattr(self.settings, "inputSampleRate", 48000) or 48000))
+            out_sr = max(1, int(getattr(self.settings, "outputSampleRate", in_sr) or in_sr))
+            out_len = max(1, int(round(receivedData.shape[0] * out_sr / in_sr)))
+            return np.zeros(out_len, dtype=np.float32), 0.0, [0, 0, 0], None
 
         try:
             with self.device_manager.lock:

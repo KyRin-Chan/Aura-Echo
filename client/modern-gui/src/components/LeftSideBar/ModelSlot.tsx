@@ -25,7 +25,7 @@ function ModelSlot(props: ModelSlotProps) {
   const [showEdit, setShowEdit] = useState<boolean>(false);
   const [showDelete, setShowDelete] = useState<boolean>(false);
 
-  const { assetVersion } = useUIContext();
+  const { assetVersion, modelAssetVersions } = useUIContext();
 
   const {
     attributes,
@@ -46,7 +46,8 @@ function ModelSlot(props: ModelSlotProps) {
   };
 
   // Generate icon URL from model directory and icon file path (or placeholder if not existing)
-  const icon = props.model.iconFile.length > 0 ? withCacheBuster("/model_dir/" + props.model.modelId + "/" + props.model.iconFile.split(/[\/\\]/).pop(), assetVersion) : "";
+  const iconVersion = modelAssetVersions[props.model.modelId] ?? assetVersion;
+  const icon = props.model.iconFile.length > 0 ? withCacheBuster("/model_dir/" + props.model.modelId + "/" + props.model.iconFile.split(/[\/\\]/).pop(), iconVersion) : "";
   const placeholder = useInitialPlaceholder(props.model.name);
 
   // ---------------- Render ----------------

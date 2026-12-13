@@ -27,6 +27,42 @@ PENDING_DELETE_MARKER = ".pending_delete"
 MANIFEST_FILE = ".installed.json"
 
 
+def prune_trt_cache(cache_dir: str, max_bytes: int = 4 * 1024 * 1024 * 1024, max_files: int = 32) -> int:
+    """Keep the newest TensorRT cache files within the configured quota."""
+    if not os.path.isdir(cache_dir):
+        return 0
+
+    entries = []
+    try:
+        for entry in os.scandir(cache_dir):
+            try:
+                if entry.is_file(follow_symlinks=False):
+                    stat = entry.stat(follow_symlinks=False)
+                    entries.append((stat.st_mtime, stat.st_size, entry.path))
+            except OSError:
+                continue
+    except OSError:
+        return 0
+
+    entries.sort(key=lambda item: item[0], reverse=True)
+    total_bytes = 0
+    kept_files = 0
+    removed = 0
+    quota_reached = False
+    for _, size, path in entries:
+        if not quota_reached and kept_files < max_files and total_bytes + size <= max_bytes:
+            kept_files += 1
+            total_bytes += size
+            continue
+        quota_reached = True
+        try:
+            os.remove(path)
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 class _WheelAnchorParser(HTMLParser):
     """Minimal HTML anchor collector for PEP 503 simple package index pages."""
 

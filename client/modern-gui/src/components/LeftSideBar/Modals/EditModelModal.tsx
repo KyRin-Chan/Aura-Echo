@@ -66,10 +66,10 @@ function EditModelModal({ model, showModal, setShowEdit, modelDir, icon }: EditM
     let currentIcon = icon || '';
     if (!currentIcon && model.iconFile && model.iconFile.length > 0) {
       const last = model.iconFile.split(/[\\/\\]/).pop() as string;
-      currentIcon = withCacheBuster(`/model_dir/${model.modelId}/${last}`, guiState.assetVersion);
+      currentIcon = withCacheBuster(`/model_dir/${model.modelId}/${last}`, guiState.modelAssetVersions[model.modelId] ?? guiState.assetVersion);
     }
     setThumbnailPreview(currentIcon || null);
-  }, [showModal, icon, model.iconFile, model.modelId, guiState.assetVersion]);
+  }, [showModal, icon, model.iconFile, model.modelId, guiState.assetVersion, guiState.modelAssetVersions]);
 
   // ---------------- Handlers ----------------
   const resetCropAndFileState = () => {
@@ -181,7 +181,7 @@ function EditModelModal({ model, showModal, setShowEdit, modelDir, icon }: EditM
     }
 
     await appState.serverSetting.reloadServerInfo();
-    guiState.bumpAssetVersion();
+    guiState.bumpAssetVersion(model.modelId);
     guiState.showError(t('modelUpdateSuccess'), 'Confirm');
     setForm((prev) => ({ ...prev, thumbnailFile: null }));
     resetCropAndFileState();

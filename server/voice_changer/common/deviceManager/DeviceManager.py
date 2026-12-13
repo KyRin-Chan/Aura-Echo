@@ -8,6 +8,7 @@ import threading
 from typing import TypedDict, Literal, Optional
 from enum import IntFlag
 from const import TMP_DIR, TENSORRT_LIBS_DIR
+from downloader.TensorRTManager import prune_trt_cache
 
 try:
     import torch_directml
@@ -375,6 +376,10 @@ class DeviceManager(object):
             if self.use_tensorrt and "TensorrtExecutionProvider" in availableProviders:
                 trt_cache_dir = os.path.join(TMP_DIR, "trt_cache")
                 os.makedirs(trt_cache_dir, exist_ok=True)
+                try:
+                    prune_trt_cache(trt_cache_dir)
+                except Exception:
+                    logger.exception("Failed to prune TensorRT cache")
                 providers.append("TensorrtExecutionProvider")
                 options.append({
                     "device_id": self.device.index,

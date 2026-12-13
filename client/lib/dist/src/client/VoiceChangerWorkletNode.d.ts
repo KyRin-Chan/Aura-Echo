@@ -14,6 +14,14 @@ export declare class VoiceChangerWorkletNode extends AudioWorkletNode {
     private wsSocket;
     private wsReconnectTimer;
     private socketGeneration;
+    private restClient;
+    private restClientUrl;
+    private restInFlight;
+    private readonly maxRestInFlight;
+    private restSeq;
+    private lastAppliedRestSeq;
+    private restControllers;
+    private readonly restTimeoutMs;
     private bufferStart;
     private isOutputRecording;
     private recordingOutputChunk;
@@ -35,6 +43,8 @@ export declare class VoiceChangerWorkletNode extends AudioWorkletNode {
     configure: (_: WorkletSetting) => void;
     start: () => Promise<void>;
     stop: () => Promise<void>;
+    private abortRestRequests;
+    dispose: () => Promise<void>;
     trancateBuffer: () => void;
     startOutputRecording: () => void;
     stopOutputRecording: () => Float32Array;

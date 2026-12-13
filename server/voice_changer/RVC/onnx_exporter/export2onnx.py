@@ -14,6 +14,19 @@ from io import BytesIO
 import logging
 logger = logging.getLogger(__name__)
 
+
+def _save_onnx_atomically(onnx_model, output_model_simple: str) -> None:
+    tmp_out = f"{output_model_simple}.tmp"
+    try:
+        onnx.save(onnx_model, tmp_out)
+        os.replace(tmp_out, output_model_simple)
+    except Exception:
+        try:
+            os.remove(tmp_out)
+        except OSError:
+            pass
+        raise
+
 def export2onnx(modelSlot: RVCModelSlot) -> str:
     model_dir = get_settings().model_dir
     model_path = os.path.join(model_dir, str(modelSlot.modelId))
@@ -154,4 +167,4 @@ def _export2onnx(input_model: str, output_model_simple: str, metadata: dict):
         model_info_meta = onnx_model.metadata_props.add()
         model_info_meta.key = "model_info"
         model_info_meta.value = json.dumps({"author": metadata["author"]}, ensure_ascii=False)
-    onnx.save(onnx_model, output_model_simple)
+    _save_onnx_atomically(onnx_model, output_model_simple)

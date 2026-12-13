@@ -23,7 +23,8 @@ export interface UIContextType {
   isLoading: boolean;
 
   assetVersion: number;
-  bumpAssetVersion: () => void;
+  bumpAssetVersion: (modelId?: string) => void;
+  modelAssetVersions: Record<string, number>;
 
   reloadDeviceInfo: () => Promise<void>;
   inputAudioDeviceInfo: MediaDeviceInfo[];
@@ -65,6 +66,7 @@ export const UIContextProvider: React.FC<{ children: ReactNode; suppressLoadingM
   const [isConverting, setIsConverting] = useState<boolean>(false);
   const [loadingPanel, setLoadingPanel] = useState<LoadingPanelData | null>(null);
   const [assetVersion, setAssetVersion] = useState<number>(() => Date.now());
+  const [modelAssetVersions, setModelAssetVersions] = useState<Record<string, number>>({});
   const [inputAudioDeviceInfo, setInputAudioDeviceInfo] = useState<MediaDeviceInfo[]>([]);
   const [outputAudioDeviceInfo, setOutputAudioDeviceInfo] = useState<MediaDeviceInfo[]>([]);
   const [audioOutputForAnalyzer, setAudioOutputForAnalyzer] = useState<string>("none");
@@ -104,7 +106,11 @@ export const UIContextProvider: React.FC<{ children: ReactNode; suppressLoadingM
     setLoadingPanel(null);
   }, []);
 
-  const bumpAssetVersion = useCallback(() => {
+  const bumpAssetVersion = useCallback((modelId?: string) => {
+    if (modelId) {
+      setModelAssetVersions((prev) => ({ ...prev, [modelId]: Date.now() }));
+      return;
+    }
     setAssetVersion(Date.now());
   }, []);
 
@@ -279,6 +285,7 @@ export const UIContextProvider: React.FC<{ children: ReactNode; suppressLoadingM
     isConverting,
     isLoading,
     assetVersion,
+    modelAssetVersions,
     bumpAssetVersion,
     reloadDeviceInfo,
     inputAudioDeviceInfo,
@@ -299,6 +306,7 @@ export const UIContextProvider: React.FC<{ children: ReactNode; suppressLoadingM
     isConverting,
     isLoading,
     assetVersion,
+    modelAssetVersions,
     bumpAssetVersion,
     reloadDeviceInfo,
     inputAudioDeviceInfo,

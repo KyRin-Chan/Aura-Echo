@@ -21,32 +21,24 @@ export class ServerRestClient {
 
     getSettings = async () => {
         const url = this.buildCacheBustedUrl("/info");
-        const info = await new Promise<ServerInfo>((resolve) => {
-            const request = new Request(url, {
-                method: "GET",
-                cache: "no-store",
-            });
-            fetch(request).then(async (response) => {
-                const json = (await response.json()) as ServerInfo;
-                resolve(json);
-            });
+        const request = new Request(url, {
+            method: "GET",
+            cache: "no-store",
         });
-        return info;
+        const response = await fetch(request);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return (await response.json()) as ServerInfo;
     };
 
     getPerformance = async () => {
         const url = this.buildCacheBustedUrl("/performance");
-        const info = await new Promise<number[]>((resolve) => {
-            const request = new Request(url, {
-                method: "GET",
-                cache: "no-store",
-            });
-            fetch(request).then(async (response) => {
-                const json = (await response.json()) as number[];
-                resolve(json);
-            });
+        const request = new Request(url, {
+            method: "GET",
+            cache: "no-store",
         });
-        return info;
+        const response = await fetch(request);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return (await response.json()) as number[];
     };
 
     updateSettings = async (key: ServerSettingKey, val: string) => {
@@ -425,7 +417,7 @@ export class ServerRestClient {
 
     // VoiceChangerWorkletNodeから呼び出される
     //// Restで音声変換
-    postVoice = async (timestamp: number, buffer: ArrayBuffer) => {
+    postVoice = async (timestamp: number, buffer: ArrayBuffer, signal?: AbortSignal) => {
         const url = this.serverUrl + "/test";
 
         const body = pack([timestamp, buffer])
@@ -436,7 +428,9 @@ export class ServerRestClient {
                 "Content-Type": "application/octet-stream",
             },
             body,
+            signal,
         });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = new Uint8Array(await res.arrayBuffer());
 
         return unpack(data)

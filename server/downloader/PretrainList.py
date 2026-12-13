@@ -79,6 +79,7 @@ pitch_extractors = {
         "name": "HPA-RMVPE (Onnx)",
         "url": "https://huggingface.co/AnhP/Vietnamese-RVC-Project/resolve/main/predictors/hpa-v4.onnx",
         "saveTo": "pretrain/pitch_extractor/hpa_rmvpe.onnx",
+        "hash": "c1b309c1fa0e41dd6ef9a46d9bc89dad",
         "type": "onnx",
         "mandatory": False,
     },

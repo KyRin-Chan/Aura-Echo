@@ -15,6 +15,7 @@ export declare class VoiceChangerClient {
     private vcOutNode;
     private currentMediaStreamAudioDestinationNode;
     private currentMediaStreamAudioDestinationMonitorNode;
+    private workletBlobUrl;
     private promiseForInitialize;
     private _isVoiceChanging;
     private opGeneration;
@@ -30,6 +31,7 @@ export declare class VoiceChangerClient {
     get monitorStream(): MediaStream;
     start: () => Promise<void>;
     stop: () => Promise<void>;
+    dispose: () => Promise<void>;
     get isVoiceChanging(): boolean;
     setServerUrl: (serverUrl: string, openTab?: boolean) => void;
     private updateOutputConnections;

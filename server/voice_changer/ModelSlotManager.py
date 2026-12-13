@@ -17,6 +17,7 @@ import os
 import shutil
 import logging
 import threading
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -203,6 +204,90 @@ class ModelSlotManager:
             os.remove(dest_path)
         shutil.move(src_path, dest_path)
 
+    def cleanup_orphan_slot_files(self, model_id: str) -> list[str]:
+        with self._lock:
+            clean_id = _validate_model_id(model_id)
+            slot_dir = self._resolve_safe_path(self.model_dir, clean_id)
+            slot_info = self.get_slot_info(clean_id)
+            if slot_info is None or not os.path.isdir(slot_dir):
+                return []
+
+            def normalized_relative(path: str) -> str:
+                return os.path.normcase(path.replace("\\", "/"))
+
+            retained = {normalized_relative("params.json")}
+            for field in ("modelFile", "modelFileOnnx", "indexFile", "iconFile"):
+                value = getattr(slot_info, field, None)
+                if isinstance(value, str) and value.strip():
+                    retained.add(normalized_relative(value.strip()))
+
+            asset_extensions = {
+                ".pth", ".pt", ".safetensors", ".onnx", ".index",
+                ".png", ".jpg", ".jpeg", ".webp", ".gif",
+            }
+            slot_real = os.path.realpath(slot_dir)
+            removed: list[str] = []
+            for root, _, files in os.walk(slot_dir):
+                for filename in files:
+                    path = os.path.join(root, filename)
+                    relative_path = os.path.relpath(path, slot_dir).replace("\\", "/")
+                    extension = os.path.splitext(filename)[1].lower()
+                    if extension not in {".tmp", ".part"} and not (
+                        extension in asset_extensions
+                        and normalized_relative(relative_path) not in retained
+                    ):
+                        continue
+                    real_path = os.path.realpath(path)
+                    try:
+                        if os.path.commonpath([slot_real, real_path]) != slot_real:
+                            continue
+                    except ValueError:
+                        continue
+                    try:
+                        os.remove(path)
+                        removed.append(relative_path)
+                    except Exception as e:
+                        logger.warning("Failed to remove orphan slot file %s: %s", path, e)
+            return sorted(removed)
+
+    def cleanup_stale_temp_files(self, max_age_sec: float = 3600.0) -> int:
+        with self._lock:
+            now = time.time()
+            removed_count = 0
+            if not os.path.isdir(self.model_dir):
+                return 0
+            roots = [self.model_dir]
+            try:
+                roots.extend(
+                    os.path.join(self.model_dir, entry)
+                    for entry in os.listdir(self.model_dir)
+                    if os.path.isdir(os.path.join(self.model_dir, entry))
+                    and not os.path.islink(os.path.join(self.model_dir, entry))
+                )
+            except OSError as e:
+                logger.warning("Failed to scan model directory %s: %s", self.model_dir, e)
+                return 0
+            for root in roots:
+                try:
+                    entries = os.listdir(root)
+                except OSError as e:
+                    logger.warning("Failed to scan model directory %s: %s", root, e)
+                    continue
+                for filename in entries:
+                    path = os.path.join(root, filename)
+                    if os.path.splitext(filename)[1].lower() not in {".tmp", ".part"}:
+                        continue
+                    try:
+                        if not os.path.isfile(path) or os.path.islink(path):
+                            continue
+                        if now - os.stat(path).st_mtime <= max_age_sec:
+                            continue
+                        os.remove(path)
+                        removed_count += 1
+                    except Exception as e:
+                        logger.warning("Failed to remove stale temporary file %s: %s", path, e)
+            return removed_count
+
     def store_model_assets(self, params: Union[str, dict]):
         with self._lock:
             return self._store_model_assets_locked(params)
@@ -286,4 +371,8 @@ class ModelSlotManager:
         
         # Save the updated slot info
         self._save_model_slot(model_id, slot_info)
+        try:
+            self.cleanup_orphan_slot_files(model_id)
+        except Exception as e:
+            logger.warning("Failed to clean orphan files for model %s: %s", model_id, e)
         return slot_info

@@ -5,12 +5,14 @@ describe("VoiceChangerClient audio gain & settings sync", () => {
     let lib = JSON.parse("null");
     let origAudioWorkletNode = JSON.parse("null");
     let origCreateObjectURL = JSON.parse("null");
+    let origRevokeObjectURL = JSON.parse("null");
 
     beforeAll(() => {
         const globalObj = Function("return this")();
         origAudioWorkletNode = globalObj.AudioWorkletNode;
         if (globalObj.URL) {
             origCreateObjectURL = globalObj.URL.createObjectURL;
+            origRevokeObjectURL = globalObj.URL.revokeObjectURL;
             globalObj.URL.createObjectURL = function () {
                 return "blob:mock-worklet";
             };
@@ -44,6 +46,11 @@ describe("VoiceChangerClient audio gain & settings sync", () => {
                 delete globalObj.URL.createObjectURL;
             } else {
                 globalObj.URL.createObjectURL = origCreateObjectURL;
+            }
+            if (origRevokeObjectURL === undefined) {
+                delete globalObj.URL.revokeObjectURL;
+            } else {
+                globalObj.URL.revokeObjectURL = origRevokeObjectURL;
             }
         }
     });
@@ -305,5 +312,70 @@ describe("VoiceChangerClient audio gain & settings sync", () => {
             }
         );
         expect(keptStoredFalse.voiceChangerClientSetting.agcEnabled).toBe(false);
+    });
+
+    test("dispose stops media tracks, disconnects audio nodes, and revokes the worklet URL", async () => {
+        const { client } = await createClient();
+        const tracks = [{ stopped: false, stop: function () { this.stopped = true; } }];
+        client.currentMediaStream = { getTracks: function () { return tracks; } };
+        let disconnected = 0;
+        const node = { disconnect: function () { disconnected++; } };
+        client.currentMediaStreamAudioSourceNode = node;
+        client.inputGainNode = node;
+        client.outputGainNode = node;
+        client.monitorGainNode = node;
+        client.workletBlobUrl = "blob:mock-worklet";
+        const globalObj = Function("return this")();
+        const oldRevoke = globalObj.URL.revokeObjectURL;
+        const revoked = JSON.parse("[]");
+        globalObj.URL.revokeObjectURL = function () { revoked.push(arguments[0]); };
+        try {
+            await client.dispose();
+        } finally {
+            globalObj.URL.revokeObjectURL = oldRevoke;
+        }
+        expect(tracks[0].stopped).toBe(true);
+        expect(disconnected).toBeGreaterThanOrEqual(4);
+        expect(revoked).toEqual(["blob:mock-worklet"]);
+    });
+
+    test("REST worklet drops overload and ignores out-of-order responses", async () => {
+        const { client } = await createClient();
+        const worklet = client.vcInNode;
+        worklet.setting = { ...worklet.setting, protocol: "rest", serverUrl: "http://mock" };
+        worklet.isActive = true;
+        const pack = require("msgpackr").pack;
+        const pending = JSON.parse("[]");
+        const oldFetch = global.fetch;
+        global.fetch = function () {
+            return new Promise(function (resolve) { pending.push(resolve); });
+        };
+        let responsePayload = JSON.parse("null");
+        let marker = 0;
+        const response = function () {
+            return new Response(pack(responsePayload), { status: 200 });
+        };
+        const data = function () {
+            return { sendTimestamp: Date.now(), ping: marker, vol: marker, perf: [], audio: new Uint8Array(256).buffer };
+        };
+        try {
+            const first = worklet.sendBuffer(new ArrayBuffer(256));
+            const second = worklet.sendBuffer(new ArrayBuffer(256));
+            const third = worklet.sendBuffer(new ArrayBuffer(256));
+            expect(worklet.restInFlight).toBe(2);
+            expect(pending.length).toBe(2);
+            marker = 2;
+            responsePayload = data();
+            pending[1](response());
+            await second;
+            marker = 1;
+            responsePayload = data();
+            pending[0](response());
+            await Promise.all([first, third]);
+            expect(worklet.lastAppliedRestSeq).toBe(2);
+            expect(worklet.restInFlight).toBe(0);
+        } finally {
+            global.fetch = oldFetch;
+        }
     });
 });

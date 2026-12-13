@@ -29,5 +29,5 @@ export declare class ServerRestClient {
     downloadTensorRT: () => Promise<TensorRTStatus>;
     cancelTensorRTDownload: () => Promise<TensorRTStatus>;
     deleteTensorRT: () => Promise<TensorRTStatus>;
-    postVoice: (timestamp: number, buffer: ArrayBuffer) => Promise<any>;
+    postVoice: (timestamp: number, buffer: ArrayBuffer, signal?: AbortSignal) => Promise<any>;
 }
