@@ -58,6 +58,12 @@ class ModelSlot:
     iconFile: str = ""
     speakers: dict = field(default_factory=lambda: {})
 
+    def summary(self) -> str:
+        label = f"{self.modelId} ({self.name})" if self.name else self.modelId
+        if self.voiceChangerType:
+            label += f" [{self.voiceChangerType}]"
+        return label
+
 
 @dataclass
 class RVCModelSlot(ModelSlot):
@@ -90,6 +96,16 @@ class RVCModelSlot(ModelSlot):
     formantProfilePitchOffset: float = 0.0
     formantProfilePitchMode: str = "speech"
     formantProfileFormantShift: float = 0.0
+
+    def summary(self) -> str:
+        label = f"{self.modelId} ({self.name})" if self.name else self.modelId
+        details = [f"RVC {self.version}" if self.version else "RVC"]
+        details.extend(value for value in (self.modelType,) if value)
+        if self.samplingRate > 0:
+            details.append(f"{self.samplingRate}Hz")
+        if self.embedder:
+            details.append(str(self.embedder))
+        return f"{label} [{', '.join(details)}]"
 
 ModelSlots: TypeAlias = Union[
     ModelSlot,
@@ -412,6 +428,6 @@ def saveSlotInfo(model_dir: str, model_id: str, slotInfo: ModelSlots):
     slotInfo.modelId = model_id
     slotDir = os.path.join(model_dir, model_id)
     os.makedirs(slotDir, exist_ok=True)
-    logger.info(f"SlotInfo::: {slotInfo}")
+    logger.debug("Saved slot %s: %s", slotInfo.summary(), slotInfo)
     slotInfoDict = asdict(slotInfo)
     _atomic_write_json(os.path.join(slotDir, "params.json"), slotInfoDict)

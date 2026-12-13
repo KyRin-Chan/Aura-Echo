@@ -90,9 +90,18 @@ class Pipeline:
         self.embedder = embedder
         self.inferencer = inferencer
         self.pitchExtractor = pitchExtractor
-        logger.info("GENERATE INFERENCER" + str(self.inferencer))
-        logger.info("GENERATE EMBEDDER" + str(self.embedder))
-        logger.info("GENERATE PITCH EXTRACTOR" + str(self.pitchExtractor))
+        logger.info(
+            "Pipeline components: inferencer=%s, embedder=%s, pitch=%s",
+            type(self.inferencer).__name__,
+            type(self.embedder).__name__,
+            type(self.pitchExtractor).__name__,
+        )
+        logger.debug(
+            "Pipeline components (full): inferencer=%s, embedder=%s, pitch=%s",
+            self.inferencer,
+            self.embedder,
+            self.pitchExtractor,
+        )
 
         self.device_manager = DeviceManager.get_instance()
         self.device = self.device_manager.device

@@ -6,6 +6,7 @@ from fastapi import Form
 from voice_changer.VoiceChangerManager import VoiceChangerManager
 from voice_changer.utils.LoadModelParams import LoadModelParamFile, LoadModelParams
 import logging
+from utils.cli_ui import format_kv_summary, format_log_value
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +31,12 @@ class MMVC_Rest_Models:
     ):
         try:
             paramDict = json.loads(params)
-            logger.info(f"paramDict: {paramDict}")
+            logger.info("Load model request: %s", format_kv_summary({
+                "voiceChangerType": paramDict.get("voiceChangerType"),
+                "slot": paramDict.get("modelId"),
+                "files": [file.get("name") for file in paramDict.get("files", [])],
+            }))
+            logger.debug("Load model paramDict (full): %s", paramDict)
             loadModelparams = LoadModelParams(**paramDict)
             loadModelparams.files = [LoadModelParamFile(**x) for x in paramDict["files"]]
 
@@ -57,7 +63,8 @@ class MMVC_Rest_Models:
 
     async def post_merge_models(self, request: str = Form(...)):
         try:
-            logger.info(request)
+            logger.info("Merge models request: %s", format_log_value(request, max_len=120))
+            logger.debug("Merge models request (full): %s", request)
             info = await self.voiceChangerManager.merge_models(request)
             json_compatible_item_data = jsonable_encoder(info)
             return JSONResponse(content=json_compatible_item_data)

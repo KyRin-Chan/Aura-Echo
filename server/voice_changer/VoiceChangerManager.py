@@ -15,6 +15,7 @@ from voice_changer.VoiceChangerSettings import STATEFUL_KEYS, VoiceChangerSettin
 from voice_changer.VoiceChangerV2 import VoiceChangerV2
 from voice_changer.utils.LoadModelParams import LoadModelParams
 from voice_changer.utils.LoadSoundParams import LoadSoundParams
+from utils.cli_ui import format_kv_summary, format_log_value
 from voice_changer.utils.ModelMerger import MergeElement, ModelMergerRequest
 from voice_changer.utils.VoiceChangerModel import AudioInOutFloat
 from settings import get_settings
@@ -266,7 +267,12 @@ class VoiceChangerManager(ServerAudioCallbacks):
             self.modelSlotManager.save_model_slot(model_id, slotInfo)
             self.modelSlotManager.append_to_order(model_id)
 
-        logger.info(f"params, {params}")
+        logger.info("Loaded model: %s", format_kv_summary({
+            "model_id": model_id,
+            "voiceChangerType": params.voiceChangerType,
+            "files": [file.name for file in params.files],
+        }))
+        logger.debug("Loaded model params (full): %s", params)
         return model_id
 
     def get_info(self):
@@ -458,21 +464,18 @@ class VoiceChangerManager(ServerAudioCallbacks):
                 self._model_switch_count = max(0, self._model_switch_count - 1)
 
     def update_settings(self, key: str, val: Any):
-        # Only log audio effects changes and large envelopes at debug level to reduce noise
-        if key in ['audioEffects', 'formantProfileInputEnvelope', 'formantProfileTargetEnvelope', 'formantProfilePitchStats']:
-            log_val = val
-            if isinstance(val, str) and len(val) > 80:
-                log_val = val[:77] + "..."
-            logger.debug(f"update configuration {key}: {log_val}")
-        else:
-            logger.info(f"update configuration {key}: {val}")
         error, old_value = self.settings.set_property(key, val)
         if error:
             return self.get_info()
         # TODO: This is required to get type-casted setting. But maybe this should be done prior to setting.
         val = self.settings.get_property(key)
         if old_value == val:
+            logger.debug("Setting %s unchanged: %s", key, format_log_value(val, max_len=80))
             return self.get_info()
+        if key in ['audioEffects', 'formantProfileInputEnvelope', 'formantProfileTargetEnvelope', 'formantProfilePitchStats']:
+            logger.debug("Setting %s: %s -> %s", key, format_log_value(old_value, max_len=80), format_log_value(val, max_len=80))
+        else:
+            logger.info("Setting %s: %s -> %s", key, format_log_value(old_value, max_len=80), format_log_value(val, max_len=80))
         if key == 'useTensorRT' and bool(val) and not self.device_manager.refresh_tensorrt_libs():
             logger.warning("Cannot enable TensorRT: TensorRT runtime libraries are not installed.")
             self.settings._useTensorRT = 0
@@ -597,13 +600,13 @@ class VoiceChangerManager(ServerAudioCallbacks):
             if not hasattr(self, '_last_vc_warn_time') or now - self._last_vc_warn_time > 5:
                 self._last_vc_warn_time = now
                 logger.warning("Voice changer is not selected. Please select a model in the GUI.")
-            return np.zeros(1, dtype=np.float32), 0, [0, 0, 0], ('VoiceChangerIsNotSelectedException', format_exc())
+            return np.zeros(1, dtype=np.float32), 0, [0, 0, 0], ('VoiceChangerIsNotSelectedException', str(e) or "Voice changer is not selected. Please select a model.")
         except PipelineNotInitializedException as e:
             now = time()
             if not hasattr(self, '_last_pipeline_warn_time') or now - self._last_pipeline_warn_time > 5:
                 self._last_pipeline_warn_time = now
                 logger.warning("Pipeline is not initialized. Please upload/select a model in the GUI.")
-            return np.zeros(1, dtype=np.float32), 0, [0, 0, 0], ('PipelineNotInitializedException', format_exc())
+            return np.zeros(1, dtype=np.float32), 0, [0, 0, 0], ('PipelineNotInitializedException', str(e) or "Pipeline is not initialized. Please select a model.")
         except Exception as e:
             logger.exception(e)
             err_str = str(e).lower()
@@ -705,15 +708,36 @@ class VoiceChangerManager(ServerAudioCallbacks):
         try:
             clean_id = _validate_model_id(model_id)
             slot_dir = os.path.join(self.params.model_dir, clean_id)
+
+            def is_active_model() -> bool:
+                if getattr(self.settings, "activeModelId", None) == clean_id:
+                    return True
+                vcmodel = getattr(self.vc, "vcmodel", None)
+                return vcmodel is not None and any(
+                    getattr(vcmodel, attr, None) == clean_id
+                    for attr in ("modelId", "model_id", "current_model_id")
+                )
+
+            stopped_server_audio = False
+            server_audio = getattr(self, "server_audio", None)
+            if (
+                is_active_model()
+                and server_audio is not None
+                and (
+                    getattr(server_audio, "running", False)
+                    or bool(getattr(self.settings, "serverAudioStated", 0))
+                )
+            ):
+                server_audio.stop()
+                stopped_server_audio = True
+
             with self.device_manager.lock:
                 vcmodel = getattr(self.vc, "vcmodel", None)
-                active_by_reference = False
-                if vcmodel is not None:
-                    for attr in ("modelId", "model_id", "current_model_id"):
-                        if getattr(vcmodel, attr, None) == clean_id:
-                            active_by_reference = True
-                            break
-                if self.settings.activeModelId == clean_id or active_by_reference:
+                if is_active_model():
+                    if stopped_server_audio:
+                        on_stream_stop = getattr(self.vc, "on_stream_stop", None)
+                        if callable(on_stream_stop):
+                            on_stream_stop()
                     if vcmodel is not None:
                         dispose = getattr(vcmodel, "dispose", None)
                         if callable(dispose):

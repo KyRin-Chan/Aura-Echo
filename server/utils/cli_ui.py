@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import logging
+import json
 import sys
 import threading
 import time
+from collections.abc import Iterable, Mapping
+from dataclasses import fields as dataclass_fields, is_dataclass
 from datetime import datetime
-from typing import Self
+from typing import Any, Sequence, Self
 
 from rich import box
 from rich.console import Console, Group
@@ -84,6 +87,104 @@ AURAECHO_THEME = Theme(
 )
 
 _console: Console | None = None
+
+
+def _truncate_log_text(value: str, max_len: int) -> str:
+    value = value.replace("\r", " ").replace("\n", " ")
+    if len(value) > max_len:
+        return value[: max_len - 3] + "..."
+    return value
+
+
+def _compact_json_value(value: Any) -> str:
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        default=lambda item: list(item) if isinstance(item, set) else str(item),
+    )
+
+
+def format_log_value(val: Any, max_len: int = 80) -> str:
+    """Format a value as a compact, single-line log field."""
+    if val is None or isinstance(val, (bool, int, float)):
+        return str(val)
+    if isinstance(val, str):
+        if val == "":
+            return "''"
+        return _truncate_log_text(val, max_len)
+    if isinstance(val, dict):
+        compact = _compact_json_value(val)
+        if len(compact) > max_len:
+            keys = list(val.keys())
+            displayed = ", ".join(repr(key) for key in keys[:3])
+            if len(keys) > 3:
+                displayed += (", " if displayed else "") + "..."
+            return f"dict(len={len(val)}, keys=[{displayed}])"
+        return compact
+    if isinstance(val, (list, tuple, set)):
+        compact = _compact_json_value(val)
+        if len(compact) > max_len:
+            return f"{type(val).__name__}(len={len(val)})"
+        return compact
+    return _truncate_log_text(str(val), max_len)
+
+
+def format_kv_summary(
+    items: Mapping[str, Any] | Iterable[tuple[str, Any]],
+    *,
+    omit_empty: bool = True,
+    max_value_len: int = 60,
+    max_items: int = 10,
+) -> str:
+    """Format key/value pairs as a bounded, single-line summary."""
+    pairs = items.items() if isinstance(items, Mapping) else items
+    included = []
+    for key, value in pairs:
+        is_empty = (
+            value is None
+            or (isinstance(value, str) and value == "")
+            or (isinstance(value, (list, dict, tuple)) and len(value) == 0)
+        )
+        if omit_empty and is_empty:
+            continue
+        included.append((key, value))
+    visible = included[:max_items]
+    summary = ", ".join(
+        f"{key}={format_log_value(value, max_len=max_value_len)}"
+        for key, value in visible
+    )
+    remaining = len(included) - len(visible)
+    if remaining > 0:
+        suffix = f" (+{remaining} more)"
+        summary += suffix if summary else suffix.strip()
+    return summary
+
+
+def summarize_object(
+    obj: Any,
+    fields: Sequence[str] | None = None,
+    *,
+    omit_empty: bool = True,
+    max_value_len: int = 60,
+    max_items: int = 10,
+) -> str:
+    """Summarize selected fields from mappings, dataclasses, or objects."""
+    if isinstance(obj, Mapping):
+        items = ((name, obj[name]) for name in fields if name in obj) if fields is not None else obj
+    elif is_dataclass(obj) and not isinstance(obj, type):
+        names = fields if fields is not None else [field.name for field in dataclass_fields(obj)]
+        items = ((name, getattr(obj, name)) for name in names if hasattr(obj, name))
+    elif fields is not None:
+        items = ((name, getattr(obj, name)) for name in fields if hasattr(obj, name))
+    else:
+        items = vars(obj).items()
+    return format_kv_summary(
+        items,
+        omit_empty=omit_empty,
+        max_value_len=max_value_len,
+        max_items=max_items,
+    )
 
 
 class MorandiRichHandler(RichHandler):

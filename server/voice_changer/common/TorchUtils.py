@@ -9,6 +9,35 @@ import torch
 logger = logging.getLogger(__name__)
 
 
+_DTYPE_SHORT = {
+    torch.float32: "f32",
+    torch.float16: "f16",
+    torch.bfloat16: "bf16",
+    torch.float64: "f64",
+    torch.int64: "i64",
+    torch.int32: "i32",
+    torch.int16: "i16",
+    torch.int8: "i8",
+    torch.uint8: "u8",
+    torch.bool: "bool",
+}
+
+
+def _is_c_contiguous(shape: Tuple[int, ...], stride: Tuple[int, ...]) -> bool:
+    if len(shape) != len(stride):
+        return False
+    if not shape or 0 in shape:
+        return True
+
+    expected = 1
+    for dim, st in zip(reversed(shape), reversed(stride)):
+        if dim > 1:
+            if st != expected:
+                return False
+            expected *= dim
+    return True
+
+
 def circular_write(
     new_data: torch.Tensor,
     target: torch.Tensor,
@@ -144,6 +173,50 @@ class StaticCUDAGraphRunner:
             tuple(scalar_args),
         )
 
+    @staticmethod
+    def _format_signature(key: Tuple[Any, ...]) -> Tuple[str, str]:
+        tensor_sig, scalar_args = key
+        unique_devs = []
+        seen_devs = set()
+        for _, _, _, dev_idx in tensor_sig:
+            if dev_idx not in seen_devs:
+                seen_devs.add(dev_idx)
+                unique_devs.append(dev_idx)
+
+        if not unique_devs:
+            dev_summary = ""
+            multi_dev = False
+        elif len(unique_devs) == 1:
+            dev = unique_devs[0]
+            dev_summary = f"cuda:{dev}" if dev is not None else "cuda"
+            multi_dev = False
+        else:
+            dev_summary = "cuda:" + "/".join("?" if dev is None else str(dev) for dev in unique_devs)
+            multi_dev = True
+
+        items = []
+        for shape, stride, dtype, dev_idx in tensor_sig:
+            dt = _DTYPE_SHORT.get(dtype, str(dtype).removeprefix("torch."))
+            shape_str = "x".join(str(dim) for dim in shape)
+            stride_str = "" if _is_c_contiguous(shape, stride) else f"@s({','.join(str(st) for st in stride)})"
+            dev_suffix = f"@cuda:{dev_idx}" if multi_dev else ""
+            items.append(f"{dt}[{shape_str}{stride_str}]{dev_suffix}")
+
+        compact = []
+        index = 0
+        while index < len(items):
+            end = index + 1
+            while end < len(items) and items[end] == items[index]:
+                end += 1
+            count = end - index
+            compact.append(f"{items[index]}×{count}" if count > 1 else items[index])
+            index = end
+
+        sig_str = ", ".join(compact)
+        if scalar_args:
+            sig_str += f" | scalars={scalar_args}"
+        return sig_str, dev_summary
+
     @classmethod
     def _get_capture_stream(cls, dev: torch.device) -> torch.cuda.Stream:
         dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
@@ -221,9 +294,11 @@ class StaticCUDAGraphRunner:
                 if len(self._entries) >= self.max_graphs:
                     if not self._warned_full:
                         self._warned_full = True
+                        sig_str, dev_str = self._format_signature(key)
+                        dev_part = f" ({dev_str})" if dev_str else ""
                         logger.warning(
                             f"[{self.name}] {self.max_graphs} CUDA graphs already captured; "
-                            f"unseen signature {key[0]} runs eagerly (shape is not static)."
+                            f"unseen signature{dev_part} {sig_str} runs eagerly (shape is not static)."
                         )
                     self.stats["eager"] += 1
                     return fn(*tensor_args, *scalar_args)
@@ -236,7 +311,11 @@ class StaticCUDAGraphRunner:
                     self._entries[key] = entry
                     self.stats["captures"] += 1
                     self.stats["capture_ms"] += ms
-                    logger.info(f"[{self.name}] Captured CUDA Graph {key[0]} scalars={key[1]} in {ms:.0f} ms")
+                    sig_str, dev_str = self._format_signature(key)
+                    dev_part = f" ({dev_str})" if dev_str else ""
+                    logger.info(
+                        f"[{self.name}] Captured CUDA Graph #{self.stats['captures']} in {ms:.0f} ms{dev_part} | {sig_str}"
+                    )
                 except Exception as e:
                     logger.warning(f"[{self.name}] CUDA graph capture failed ({e}); using eager for this signature.")
                     self._failed.add(key)

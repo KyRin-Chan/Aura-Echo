@@ -29,6 +29,7 @@ def tmp_path():
 
 from data import ModelSlot as model_slot_module
 from data.ModelSlot import RVCModelSlot, _atomic_write_json, saveSlotInfo
+from Exceptions import PipelineNotInitializedException, VoiceChangerIsNotSelectedException
 from voice_changer import VoiceChangerManager as voice_manager_module
 from voice_changer.ModelSlotManager import ModelSlotManager
 from voice_changer.VoiceChangerManager import VoiceChangerManager
@@ -152,6 +153,73 @@ def test_delete_active_model_disposes_before_removing_and_reports_failure(tmp_pa
     monkeypatch.setattr(voice_manager_module.shutil, "rmtree", Mock(side_effect=OSError("busy")))
     failure_result = failed.delete_model("m1")
     assert "error" in failure_result and "busy" in failure_result["error"]
+
+
+def test_delete_active_model_stops_server_audio_before_lock_and_stream_cleanup(tmp_path, monkeypatch):
+    manager = _delete_manager(tmp_path)
+    slot_dir = os.path.join(manager.params.model_dir, "m1")
+    os.makedirs(slot_dir)
+    order = []
+
+    class RecordingLock:
+        def __enter__(self):
+            order.append("lock")
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    manager.device_manager.lock = RecordingLock()
+    manager.server_audio = SimpleNamespace(running=True, stop=Mock(side_effect=lambda: order.append("stop")))
+    manager.vc.on_stream_stop = Mock(side_effect=lambda: order.append("stream_stop"))
+    manager.vc.vcmodel.dispose.side_effect = lambda: order.append("dispose")
+    original_rmtree = voice_manager_module.shutil.rmtree
+
+    def record_rmtree(path, *args, **kwargs):
+        order.append("rmtree")
+        return original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(voice_manager_module.shutil, "rmtree", record_rmtree)
+    manager.delete_model("m1")
+
+    assert order.index("stop") < order.index("lock")
+    assert order.index("stream_stop") < order.index("dispose") < order.index("rmtree")
+    manager.server_audio.stop.assert_called_once_with()
+    manager.vc.on_stream_stop.assert_called_once_with()
+    assert not os.path.exists(slot_dir)
+
+
+def test_delete_inactive_model_does_not_stop_server_audio(tmp_path):
+    manager = _delete_manager(tmp_path)
+    manager.settings.activeModelId = "other"
+    manager.server_audio = SimpleNamespace(running=True, stop=Mock())
+    os.makedirs(os.path.join(manager.params.model_dir, "m1"), exist_ok=True)
+
+    manager.delete_model("m1")
+
+    manager.server_audio.stop.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("exception", "expected_type"),
+    [
+        (VoiceChangerIsNotSelectedException(), "VoiceChangerIsNotSelectedException"),
+        (PipelineNotInitializedException(), "PipelineNotInitializedException"),
+    ],
+)
+def test_change_voice_returns_concise_model_state_errors(monkeypatch, exception, expected_type):
+    manager = VoiceChangerManager.__new__(VoiceChangerManager)
+    manager.settings = SimpleNamespace(passThrough=False)
+    manager._model_switch_flag_lock = threading.Lock()
+    manager._model_switch_count = 0
+    manager.device_manager = SimpleNamespace(lock=threading.RLock())
+    manager.vc = SimpleNamespace(on_request=Mock(side_effect=exception))
+    monkeypatch.setattr(voice_manager_module, "register_current_thread_mmcss", Mock())
+
+    result = manager.change_voice(__import__("numpy").zeros(1, dtype="float32"))
+
+    assert result[3][0] == expected_type
+    assert "Traceback (most recent call last)" not in result[3][1]
+    assert result[3][1]
 
 
 def test_cleanup_orphan_slot_files_keeps_referenced_and_custom_notes(tmp_path):

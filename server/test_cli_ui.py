@@ -3,14 +3,83 @@ import io
 import os
 import re
 import sys
+import shutil
 import threading
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
+
+import pytest
 
 from rich.console import Console
 from rich.logging import RichHandler
 
 from utils import cli_ui
+
+
+@pytest.fixture
+def tmp_path():
+    path = Path(__file__).parent / f".cli-ui-model-test-{uuid.uuid4().hex}"
+    path.mkdir()
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def test_format_log_value_compacts_and_truncates_values():
+    assert cli_ui.format_log_value(None) == "None"
+    assert cli_ui.format_log_value(True) == "True"
+    assert cli_ui.format_log_value(12) == "12"
+    assert cli_ui.format_log_value("") == "''"
+    assert cli_ui.format_log_value("a\nb\rc", max_len=20) == "a b c"
+    assert cli_ui.format_log_value("abcdefgh", max_len=6) == "abc..."
+    assert cli_ui.format_log_value({"a": 1}, max_len=20) == '{"a":1}'
+    assert cli_ui.format_log_value({"a": 1, "b": 2, "c": 3, "d": 4}, max_len=5) == "dict(len=4, keys=['a', 'b', 'c', ...])"
+    assert cli_ui.format_log_value([1, 2, 3], max_len=4) == "list(len=3)"
+
+
+def test_format_kv_summary_omits_empty_values_and_limits_items():
+    assert cli_ui.format_kv_summary({"empty": None, "name": "", "values": [], "ok": True}) == "ok=True"
+    assert cli_ui.format_kv_summary({"a": 1, "b": 2, "c": 3}, max_items=2) == "a=1, b=2 (+1 more)"
+    assert cli_ui.format_kv_summary([("a", "long value")], max_value_len=6) == "a=lon..."
+
+
+def test_summarize_object_supports_dataclass_and_mapping():
+    @dataclass
+    class Sample:
+        name: str
+        count: int
+
+    assert cli_ui.summarize_object(Sample("demo", 3)) == "name=demo, count=3"
+    assert cli_ui.summarize_object({"host": "localhost", "secret": "hidden"}, ["host"]) == "host=localhost"
+
+
+def test_model_slot_summaries_and_update_logging(tmp_path, caplog):
+    from data.ModelSlot import ModelSlot, RVCModelSlot, saveSlotInfo
+    from voice_changer.ModelSlotManager import ModelSlotManager
+
+    assert ModelSlot(modelId="base").summary() == "base"
+    assert ModelSlot(modelId="base", name="Voice", voiceChangerType="MMVC").summary() == "base (Voice) [MMVC]"
+    rvc_slot = RVCModelSlot(modelId="rvc1", name="Singer", version="v2", modelType="pyTorchRVC", samplingRate=40000, embedder="hubert_base")
+    assert rvc_slot.summary() == "rvc1 (Singer) [RVC v2, pyTorchRVC, 40000Hz, hubert_base]"
+
+    saveSlotInfo(str(tmp_path), "rvc1", rvc_slot)
+    manager = ModelSlotManager(str(tmp_path))
+    caplog.set_level(logging.DEBUG)
+    manager.update_model_info("rvc1", "name", "New Singer")
+    assert "Updated slot rvc1 (New Singer): name Singer -> New Singer" in caplog.text
+    assert all("RVCModelSlot(" not in record.message for record in caplog.records if record.levelno == logging.INFO)
+    assert any("RVCModelSlot(" in record.message for record in caplog.records if record.levelno == logging.DEBUG)
+    caplog.clear()
+    manager.update_model_info("rvc1", "name", "New Singer")
+    assert "unchanged: name=New Singer" in caplog.text
+    assert "Saved slot" in caplog.text
+    assert "RVCModelSlot(" in caplog.text
+    with open(tmp_path / "rvc1" / "params.json", encoding="utf-8") as params_file:
+        saved = __import__("json").load(params_file)
+    assert saved["name"] == "New Singer"
 
 
 def test_configure_logging_reconfigures_levels_and_writes_plain_utf8():

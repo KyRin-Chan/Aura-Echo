@@ -15,6 +15,7 @@ from utils.cli_ui import (
     render_pre_boot_step2,
     render_startup_banner,
     run_live_countdown,
+    summarize_object,
 )
 
 ensure_utf8_stdio()
@@ -235,7 +236,10 @@ async def main():
     from downloader.TensorRTManager import TensorRTManager
     TensorRTManager.apply_pending_delete()
     
-    logger.info(f"Server settings: {settings}")
+    logger.info("Server settings: %s", summarize_object(settings, [
+        "host", "port", "model_dir", "ssl_enabled", "ssl_certfile", "ssl_keyfile", "allowed_origins"
+    ]))
+    logger.debug("Server settings (full): %s", settings)
     
     # Initialize and start the web server
     server = WebServer(

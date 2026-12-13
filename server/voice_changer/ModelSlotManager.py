@@ -18,6 +18,7 @@ import shutil
 import logging
 import threading
 import time
+from utils.cli_ui import format_log_value
 
 logger = logging.getLogger(__name__)
 
@@ -63,16 +64,25 @@ class ModelSlotManager:
 
     def update_model_info(self, model_id: str, key: str, val):
         with self._lock:
-            logger.info(f"UPDATE MODEL INFO: {model_id} {key}={val}")
             slotInfo = self.get_slot_info(model_id)
             if slotInfo is None:
                 logger.warning(f"Cannot update model info; modelId not found: {model_id!r}")
                 return
-            if key == "speakers":
-                setattr(slotInfo, key, json.loads(val))
-            else:
-                setattr(slotInfo, key, val)
+            new_val = json.loads(val) if key == "speakers" else val
+            old_val = getattr(slotInfo, key, None)
+            setattr(slotInfo, key, new_val)
             self._save_model_slot(model_id, slotInfo)
+            label = f"{model_id} ({slotInfo.name})" if slotInfo.name else model_id
+            if old_val == new_val:
+                logger.debug("Slot %s unchanged: %s=%s", label, key, format_log_value(new_val))
+            else:
+                logger.info(
+                    "Updated slot %s: %s %s -> %s",
+                    label,
+                    key,
+                    format_log_value(old_val),
+                    format_log_value(new_val),
+                )
 
     def get_model_layout(self) -> list[dict]:
         existing_ids = [s.modelId for s in self.modelSlots]

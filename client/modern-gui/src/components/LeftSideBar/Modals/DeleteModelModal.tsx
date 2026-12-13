@@ -1,4 +1,4 @@
-import React, { JSX } from 'react';
+import React, { JSX, useState } from 'react';
 import GenericModal from '../../Modals/GenericModal';
 import { RVCModelSlot } from '@dannadori/voice-changer-client-js';
 import { useAppState } from '../../../context/AppContext';
@@ -25,6 +25,12 @@ function DeleteModelModal({ model, showModal, setShowDelete, modelDir }: DeleteM
   // ---------------- State ----------------
   const appState = useAppState();
   const guiState = useUIContext();
+  const [isDeleting, setIsDeleting] = useState(false);
+  const isDeletingActiveModel =
+    appState.serverSetting.serverSetting.activeModelId === model.modelId;
+  const isConvertingActive =
+    guiState.isConverting || appState.serverSetting.serverSetting.serverAudioStated === 1;
+  const willStopConversion = isDeletingActiveModel && isConvertingActive;
 
   const icon =
     model.iconFile.length > 0
@@ -36,10 +42,33 @@ function DeleteModelModal({ model, showModal, setShowDelete, modelDir }: DeleteM
 
   // Handle confirm button click
   const handleConfirm = async () => {
-    await appState.serverSetting.deleteModel(model.modelId);
+    if (isDeleting) return;
+    setIsDeleting(true);
+    try {
+      if (willStopConversion) {
+        guiState.setIsConverting(false);
+        if (appState.serverSetting.serverSetting.enableServerAudio == 0) {
+          await appState.stop();
+        } else {
+          await appState.serverSetting.updateServerSettings({
+            ...appState.serverSetting.serverSetting,
+            serverAudioStated: 0,
+          });
+        }
+        appState.resetErrorMessage();
+      }
 
-    guiState.showError(t('modelDeleteSuccess'), 'Confirm');
-    setShowDelete(false);
+      await appState.serverSetting.deleteModel(model.modelId);
+      if (willStopConversion) appState.resetErrorMessage();
+
+      guiState.showError(t('modelDeleteSuccess'), 'Confirm');
+      setShowDelete(false);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      guiState.showError(`${t('modelDeleteFailed')}: ${msg}`, 'Error');
+    } finally {
+      setIsDeleting(false);
+    }
   };
 
   // Handle cancel button click
@@ -78,6 +107,12 @@ function DeleteModelModal({ model, showModal, setShowDelete, modelDir }: DeleteM
             </p>
           </div>
         </div>
+
+        {willStopConversion && (
+          <div className="bg-warning/10 border border-warning/30 text-warning rounded-xl px-3.5 py-2.5 text-xs">
+            {t('deleteActiveModelConvertingNotice')}
+          </div>
+        )}
 
         <div className="bg-surface-container-low border border-outline-variant rounded-xl p-4">
           <div className="flex items-center space-x-3">
