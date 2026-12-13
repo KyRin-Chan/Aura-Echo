@@ -91,3 +91,12 @@ start_trainer.sh
 venv/
 
 /server/formant_profiles
+
+# pytest / local test temp artifacts
+.pytest_cache/
+.pytest-tmp/
+.pytest-run-*/
+.downloader-cache-test-*/
+.model-storage-test-*/
+.cli-ui-model-test-*/
+.cli-ui-test-*.log

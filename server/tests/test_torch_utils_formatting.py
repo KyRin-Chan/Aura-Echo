@@ -1,8 +1,14 @@
+import sys
 import unittest
+from pathlib import Path
 
 import torch
 
-from server.voice_changer.common.TorchUtils import (
+SERVER_DIR = Path(__file__).resolve().parents[1]
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))
+
+from voice_changer.common.TorchUtils import (
     StaticCUDAGraphRunner,
     _is_c_contiguous,
 )

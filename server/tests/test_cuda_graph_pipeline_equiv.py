@@ -10,7 +10,7 @@ import statistics
 import sys
 import time
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HERE)
 os.environ["CUDA_PATH"] = ""
 os.environ["CUDNN_PATH"] = ""

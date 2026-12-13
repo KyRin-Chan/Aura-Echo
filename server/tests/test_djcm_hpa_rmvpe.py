@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import torch
 
-SERVER_DIR = Path(__file__).resolve().parent
+SERVER_DIR = Path(__file__).resolve().parents[1]
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 

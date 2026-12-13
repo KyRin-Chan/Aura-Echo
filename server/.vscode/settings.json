@@ -7,7 +7,7 @@
     "tab.activeBackground": "#65952acc"
   },
   "black-formatter.args": ["--line-length", "550"],
-  "python.testing.pytestArgs": ["test"],
+  "python.testing.pytestArgs": ["tests"],
   "python.testing.unittestEnabled": false,
   "python.testing.pytestEnabled": true
 }
