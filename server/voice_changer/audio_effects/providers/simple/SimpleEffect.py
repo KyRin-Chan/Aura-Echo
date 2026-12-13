@@ -298,12 +298,18 @@ class SimpleEffect(AudioEffect):
         G = self._exc_G(u)
         G_prev = (self._exc_G(np.array([self._exc_u_prev]))[0]
                   if self._exc_G_prev is None else self._exc_G_prev)
-        u0 = np.concatenate(([self._exc_u_prev], u[:-1]))
-        G0 = np.concatenate(([G_prev], G[:-1]))
-        du = u - u0
-        y = self._exc_g(0.5 * (u + u0))
+        du = np.empty_like(u)
+        du[0] = u[0] - self._exc_u_prev
+        du[1:] = u[1:] - u[:-1]
+        mid = np.empty_like(u)
+        mid[0] = 0.5 * (u[0] + self._exc_u_prev)
+        mid[1:] = 0.5 * (u[1:] + u[:-1])
+        y = self._exc_g(mid)
         safe = np.abs(du) > 1e-5
-        y[safe] = (G[safe] - G0[safe]) / du[safe]
+        dG = np.empty_like(G)
+        dG[0] = G[0] - G_prev
+        dG[1:] = G[1:] - G[:-1]
+        y[safe] = dG[safe] / du[safe]
         self._exc_u_prev, self._exc_G_prev = float(u[-1]), float(G[-1])
 
         harmonics = y * (envelope / drive)
@@ -426,24 +432,23 @@ class SimpleEffect(AudioEffect):
 
         n_subs = len(sib_rms)
         gain_knots = np.empty(n_subs + 1, dtype=np.float64)
-        gain_knots[0] = 10.0 ** (gr_db / 20.0)
+        gain_knots[0] = gr_db
 
         knee_db = 6.0
         half_knee = 3.0
         slope = 1.0 - 1.0 / ratio
 
-        for i in range(n_subs):
-            dt_i = float(seg_lens[i]) / float(sr)
-            ref_r = float(ref_rms[i])
-            tau_ref = 0.005 if ref_r > ref_env else 0.040
-            c_ref = math.exp(-dt_i / tau_ref)
+        sib_db_values = 20.0 * np.log10(sib_rms + 1e-12)
+        dt_values = seg_lens.astype(np.float64) / float(sr)
+        ref_attack = np.exp(-dt_values / 0.005)
+        ref_release = np.exp(-dt_values / 0.040)
+        gr_attack = np.exp(-dt_values / 0.0008)
+        gr_release = np.exp(-dt_values / 0.035)
+        for i, (dt_i, ref_r, sib_db) in enumerate(zip(dt_values.tolist(), ref_rms.tolist(), sib_db_values.tolist())):
+            c_ref = float(ref_attack[i] if ref_r > ref_env else ref_release[i])
             ref_env = c_ref * ref_env + (1.0 - c_ref) * ref_r
-
-            sib_db = 20.0 * math.log10(float(sib_rms[i]) + 1e-12)
             ref_db = 20.0 * math.log10(ref_env + 1e-12)
-            vowel_dominance = max(0.0, ref_db - sib_db - 10.0)
-            eff_sib_db = sib_db - vowel_dominance
-
+            eff_sib_db = sib_db - max(0.0, ref_db - sib_db - 10.0)
             over = eff_sib_db - threshold_db
             if over <= -half_knee:
                 target_gr_db = 0.0
@@ -452,11 +457,11 @@ class SimpleEffect(AudioEffect):
             else:
                 target_gr_db = -slope * over
             target_gr_db = max(target_gr_db, -max_reduction_db)
-
-            tau = 0.0008 if target_gr_db < gr_db else 0.035
-            c = math.exp(-dt_i / tau)
+            c = float(gr_attack[i] if target_gr_db < gr_db else gr_release[i])
             gr_db = c * gr_db + (1.0 - c) * target_gr_db
-            gain_knots[i + 1] = 10.0 ** (gr_db / 20.0)
+            gain_knots[i + 1] = gr_db
+
+        gain_knots[:] = 10.0 ** (gain_knots / 20.0)
 
         self._deesser_gr_db = gr_db
         self._deesser_ref_env = ref_env
@@ -464,18 +469,14 @@ class SimpleEffect(AudioEffect):
         if mode == "bell":
             if np.all(gain_knots >= 1.0 - 1e-7):
                 return audio_np
-            knot_x = np.empty(n_subs + 1, dtype=np.float64)
-            knot_x[0] = 0.0
-            knot_x[1:] = np.cumsum(seg_lens, dtype=np.float64)
+            knot_x = np.arange(n_subs + 1, dtype=np.float64) * sub_len if np.all(seg_lens == sub_len) else np.concatenate(([0.0], np.cumsum(seg_lens, dtype=np.float64)))
             gain_curve = np.interp(np.arange(n, dtype=np.float64), knot_x, gain_knots)
             processed = x64 + (gain_curve - 1.0) * sib_band
         else:
             if np.all(gain_knots >= 1.0 - 1e-7):
                 processed = low_band + high_band
             else:
-                knot_x = np.empty(n_subs + 1, dtype=np.float64)
-                knot_x[0] = 0.0
-                knot_x[1:] = np.cumsum(seg_lens, dtype=np.float64)
+                knot_x = np.arange(n_subs + 1, dtype=np.float64) * sub_len if np.all(seg_lens == sub_len) else np.concatenate(([0.0], np.cumsum(seg_lens, dtype=np.float64)))
                 gain_curve = np.interp(np.arange(n, dtype=np.float64), knot_x, gain_knots)
                 processed = low_band + high_band * gain_curve
 
@@ -500,54 +501,52 @@ class SimpleEffect(AudioEffect):
             self._freqs_cache[freq_key] = freqs
 
         n_freqs = len(freqs)
-        if freq_range == "mid-high":
-            mask = (freqs >= 1000.0) & (freqs <= 8000.0)
-        elif freq_range == "whistle":
-            mask = (freqs >= 2500.0) & (freqs <= 5000.0)
-        elif freq_range == "high":
-            mask = freqs >= 4000.0
-        else:
-            mask = np.ones(n_freqs, dtype=bool)
-
-        ma_kernel = np.ones(25, dtype=np.float32) / 25.0
-        pad_width = 12
-
-        self._res_in_buf = np.concatenate([self._res_in_buf, audio_np])
-        new_out_chunks = []
-
-        while len(self._res_in_buf) >= n_fft:
-            frame = self._res_in_buf[:n_fft] * win
-            self._res_in_buf = self._res_in_buf[hop:]
-
-            fft_coeffs = np.fft.rfft(frame)
-            mag = np.abs(fft_coeffs)
-
-            padded = np.pad(mag, pad_width, mode="edge")
-            smoothed = np.convolve(padded, ma_kernel, mode="valid")
-            smoothed = np.maximum(smoothed, 1e-5)
-
-            ratio = mag / smoothed
-            gains = np.ones(n_freqs, dtype=np.float32)
-            exceeded = (ratio > threshold) & mask
-            if np.any(exceeded):
-                reduction = threshold / ratio[exceeded]
-                gains[exceeded] = 1.0 - amount * (1.0 - reduction)
-
-            if self._res_prev_gains is None or len(self._res_prev_gains) != n_freqs:
-                self._res_prev_gains = gains
+        mask_key = (freq_key, str(freq_range))
+        mask = self._freqs_cache.get(mask_key)
+        if mask is None:
+            if freq_range == "mid-high":
+                mask = (freqs >= 1000.0) & (freqs <= 8000.0)
+            elif freq_range == "whistle":
+                mask = (freqs >= 2500.0) & (freqs <= 5000.0)
+            elif freq_range == "high":
+                mask = freqs >= 4000.0
             else:
-                gains = 0.6 * gains + 0.4 * self._res_prev_gains
-                self._res_prev_gains = gains
-
-            fft_coeffs *= gains
-            synth = np.fft.irfft(fft_coeffs, n=n_fft).astype(np.float32) * win
-
-            hop_out = self._res_ola_tail + synth[:hop]
-            self._res_ola_tail = synth[hop:].copy()
-            new_out_chunks.append(hop_out)
-
-        if new_out_chunks:
-            self._res_out_buf = np.concatenate([self._res_out_buf] + new_out_chunks)
+                mask = np.ones(n_freqs, dtype=bool)
+            self._freqs_cache[mask_key] = mask
+        combined = np.concatenate((self._res_in_buf, audio_np))
+        n_frames = max(0, (len(combined) - n_fft) // hop + 1)
+        if n_frames:
+            frames = np.lib.stride_tricks.sliding_window_view(combined, n_fft)[::hop][:n_frames]
+            coeffs = np.fft.rfft(frames * win, axis=1)
+            mag = np.abs(coeffs)
+            # Edge replication plus cumulative sums reproduces the centered 25-bin mean.
+            padded = np.pad(mag, ((0, 0), (12, 12)), mode="edge")
+            cs = np.pad(np.cumsum(padded, axis=1), ((0, 0), (1, 0)))
+            smoothed = np.maximum((cs[:, 25:] - cs[:, :-25]) / 25.0, 1e-5)
+            ratio = mag / smoothed
+            gains = np.ones((n_frames, n_freqs), dtype=np.float32)
+            exceeded = (ratio > threshold) & mask[None, :]
+            gains[exceeded] = 1.0 - amount * (1.0 - threshold / ratio[exceeded])
+            if self._res_prev_gains is not None and len(self._res_prev_gains) == n_freqs:
+                gains, _ = scipy.signal.lfilter(
+                    [0.6], [1.0, -0.4], gains, axis=0,
+                    zi=(0.4 * self._res_prev_gains)[None, :],
+                )
+            elif n_frames > 1:
+                gains[1:], _ = scipy.signal.lfilter(
+                    [0.6], [1.0, -0.4], gains[1:], axis=0,
+                    zi=(0.4 * gains[0])[None, :],
+                )
+            self._res_prev_gains = gains[-1].copy()
+            coeffs *= gains
+            synth = np.fft.irfft(coeffs, n=n_fft, axis=1).astype(np.float32) * win
+            hop_out = synth[:, :hop].copy()
+            hop_out[0] += self._res_ola_tail
+            if n_frames > 1:
+                hop_out[1:] += synth[:-1, hop:]
+            self._res_ola_tail = synth[-1, hop:].copy()
+            self._res_out_buf = np.concatenate((self._res_out_buf, hop_out.reshape(-1)))
+        self._res_in_buf = combined[n_frames * hop:].copy()
 
         out = self._res_out_buf[:n_in].copy()
         self._res_out_buf = self._res_out_buf[n_in:]
@@ -578,22 +577,20 @@ class SimpleEffect(AudioEffect):
 
         curr_env = float(getattr(self, "_expander_env", 0.0))
         n_subs = len(peaks)
-        env_knots = np.empty(n_subs + 1, dtype=np.float32)
-        env_knots[0] = curr_env
-        for i in range(n_subs):
-            val = float(peaks[i])
+        one_m_att = 1.0 - g_attack
+        one_m_rel = 1.0 - g_release
+        env_list = [curr_env]
+        for val in peaks.tolist():
             if val > curr_env:
-                curr_env = g_attack * curr_env + (1.0 - g_attack) * val
+                curr_env = g_attack * curr_env + one_m_att * val
             else:
-                curr_env = g_release * curr_env + (1.0 - g_release) * val
-            env_knots[i + 1] = curr_env
+                curr_env = g_release * curr_env + one_m_rel * val
+            env_list.append(curr_env)
+        env_knots = np.asarray(env_list, dtype=np.float32)
         self._expander_env = curr_env
 
         # Build sample positions for knot interpolation so sample 0 starts from previous block's tail
-        knot_x = np.empty(n_subs + 1, dtype=np.float32)
-        knot_x[0] = 0.0
-        for i in range(full_subs):
-            knot_x[i + 1] = float((i + 1) * sub_len)
+        knot_x = np.arange(n_subs + 1, dtype=np.float32) * sub_len
         if full_subs * sub_len < n:
             knot_x[-1] = float(n)
 
@@ -659,37 +656,35 @@ class SimpleEffect(AudioEffect):
         gr_db = float(self._dyneq_gr_db)
         n_subs = len(band_rms)
         gain_knots = np.empty(n_subs + 1, dtype=np.float64)
-        gain_knots[0] = 10.0 ** (gr_db / 20.0)
+        gain_knots[0] = gr_db
 
         knee_db = 6.0
         half_knee = 3.0
         slope = 1.0 - 1.0 / ratio
 
-        for i in range(n_subs):
-            dt_i = float(seg_lens[i]) / float(sr)
-            band_db = 20.0 * math.log10(float(band_rms[i]) + 1e-12)
-            over = band_db - threshold_db
-            if over <= -half_knee:
-                target_gr_db = 0.0
-            elif over < half_knee:
-                target_gr_db = -slope * ((over + half_knee) ** 2) / (2.0 * knee_db)
-            else:
-                target_gr_db = -slope * over
-            target_gr_db = max(target_gr_db, -max_reduction_db)
-
-            tau = attack_s if target_gr_db < gr_db else release_s
-            c = math.exp(-dt_i / tau)
+        band_db = 20.0 * np.log10(band_rms + 1e-12)
+        over_values = band_db - threshold_db
+        target_values = np.where(over_values <= -half_knee, 0.0,
+                                 np.where(over_values < half_knee,
+                                          -slope * ((over_values + half_knee) ** 2) / (2.0 * knee_db),
+                                          -slope * over_values))
+        target_values = np.maximum(target_values, -max_reduction_db)
+        dt_values = seg_lens.astype(np.float64) / float(sr)
+        attack_coeff = np.exp(-dt_values / attack_s)
+        release_coeff = np.exp(-dt_values / release_s)
+        for i, (dt_i, target_gr_db) in enumerate(zip(dt_values.tolist(), target_values.tolist())):
+            c = float(attack_coeff[i] if target_gr_db < gr_db else release_coeff[i])
             gr_db = c * gr_db + (1.0 - c) * target_gr_db
-            gain_knots[i + 1] = 10.0 ** (gr_db / 20.0)
+            gain_knots[i + 1] = gr_db
+
+        gain_knots[:] = 10.0 ** (gain_knots / 20.0)
 
         self._dyneq_gr_db = gr_db
 
         if np.all(gain_knots >= 1.0 - 1e-7):
             return audio_np
 
-        knot_x = np.empty(n_subs + 1, dtype=np.float64)
-        knot_x[0] = 0.0
-        knot_x[1:] = np.cumsum(seg_lens, dtype=np.float64)
+        knot_x = np.arange(n_subs + 1, dtype=np.float64) * sub_len if np.all(seg_lens == sub_len) else np.concatenate(([0.0], np.cumsum(seg_lens, dtype=np.float64)))
         gain_curve = np.interp(np.arange(n, dtype=np.float64), knot_x, gain_knots)
         processed = x64 + (gain_curve - 1.0) * band
         processed = np.nan_to_num(processed, nan=0.0, posinf=0.0, neginf=0.0)
@@ -734,24 +729,24 @@ class SimpleEffect(AudioEffect):
 
         n_subs = len(sc_rms)
         gain_knots = np.empty(n_subs + 1, dtype=np.float64)
-        gain_knots[0] = 10.0 ** (gain_db / 20.0)
+        gain_knots[0] = gain_db
 
         floor_val = 1e-3
-        for i in range(n_subs):
-            dt_i = float(seg_lens[i]) / float(sr)
-            r = float(sc_rms[i])
-            full_r = float(full_rms[i])
-
-            tau_fast = 0.001 if r > fast_env else 0.015
-            c_fast = math.exp(-dt_i / tau_fast)
+        dt_values = seg_lens.astype(np.float64) / float(sr)
+        c_fast_att = np.exp(-dt_values / 0.001)
+        c_fast_rel = np.exp(-dt_values / 0.015)
+        c_slow_att = np.exp(-dt_values / 0.025)
+        c_slow_rel = np.exp(-dt_values / 0.080)
+        c_gain_att = np.exp(-dt_values / 0.001)
+        c_gain_rel = np.exp(-dt_values / 0.020)
+        for i, (r, full_r) in enumerate(zip(sc_rms.tolist(), full_rms.tolist())):
+            c_fast = float(c_fast_att[i] if r > fast_env else c_fast_rel[i])
             fast_env = c_fast * fast_env + (1.0 - c_fast) * r
 
-            tau_full = 0.001 if full_r > full_env else 0.015
-            c_full = math.exp(-dt_i / tau_full)
+            c_full = float(c_fast_att[i] if full_r > full_env else c_fast_rel[i])
             full_env = c_full * full_env + (1.0 - c_full) * full_r
 
-            tau_slow = 0.025 if r > slow_env else 0.080
-            c_slow = math.exp(-dt_i / tau_slow)
+            c_slow = float(c_slow_att[i] if r > slow_env else c_slow_rel[i])
             slow_env = c_slow * slow_env + (1.0 - c_slow) * r
 
             fast_db = 20.0 * math.log10(max(fast_env, floor_val))
@@ -771,19 +766,18 @@ class SimpleEffect(AudioEffect):
                 sus_amt = max(0.0, 1.0 - att_amt) * level_gate
 
             target_gain_db = attack_db * att_amt + sustain_db * sus_amt
-            tau_gain = 0.001 if abs(target_gain_db) > abs(gain_db) else 0.020
-            c_gain = math.exp(-dt_i / tau_gain)
+            c_gain = float(c_gain_att[i] if abs(target_gain_db) > abs(gain_db) else c_gain_rel[i])
             gain_db = c_gain * gain_db + (1.0 - c_gain) * target_gain_db
-            gain_knots[i + 1] = 10.0 ** (gain_db / 20.0)
+            gain_knots[i + 1] = gain_db
 
         self._ts_fast_env = fast_env
         self._ts_slow_env = slow_env
         self._ts_full_env = full_env
         self._ts_gain_db = gain_db
 
-        knot_x = np.empty(n_subs + 1, dtype=np.float64)
-        knot_x[0] = 0.0
-        knot_x[1:] = np.cumsum(seg_lens, dtype=np.float64)
+        gain_knots[:] = 10.0 ** (gain_knots / 20.0)
+
+        knot_x = np.arange(n_subs + 1, dtype=np.float64) * sub_len if np.all(seg_lens == sub_len) else np.concatenate(([0.0], np.cumsum(seg_lens, dtype=np.float64)))
         gain_curve = np.interp(np.arange(n, dtype=np.float64), knot_x, gain_knots)
         processed = x64 * gain_curve
         processed = np.nan_to_num(processed, nan=0.0, posinf=0.0, neginf=0.0)

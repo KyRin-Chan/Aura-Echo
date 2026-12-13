@@ -431,6 +431,8 @@ class VoiceChangerManager(ServerAudioCallbacks):
             except Exception as e:
                 logger.warning(f"Failed to attach audio mixer: {e}")
         finally:
+            if self._last_progress is not None and self._last_progress[1] > 0:
+                self.emit_progress(0, 0, "")
             self._last_progress = None
 
     def update_settings(self, key: str, val: Any):

@@ -22,6 +22,8 @@ interface GenericModalProps {
   secondaryButton?: ModalButton;
   transparent?: boolean;
   closeOnOutsideClick?: boolean;
+  showCloseButton?: boolean;
+  closeOnEscape?: boolean;
   size?: ModalSize;
   className?: string;
 }
@@ -35,11 +37,13 @@ function GenericModal({
   secondaryButton,
   transparent = false,
   closeOnOutsideClick = true,
+  showCloseButton = true,
+  closeOnEscape = true,
   size = 'medium',
   className = ''
 }: GenericModalProps): JSX.Element | null {
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || !closeOnEscape) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         onClose();
@@ -49,7 +53,7 @@ function GenericModal({
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [isOpen, onClose]);
+  }, [isOpen, onClose, closeOnEscape]);
 
   if (!isOpen) {
     return null;
@@ -90,13 +94,15 @@ function GenericModal({
         {/* Modal Header */}
         <div className="flex justify-between items-center mb-4 pb-3 border-b border-outline-variant">
           <h3 className="text-xl font-semibold text-on-surface">{title}</h3>
-          <button
-            onClick={onClose}
-            className="p-1 rounded-full focus:outline-none focus:ring-2 focus:ring-primary transition-all text-on-surface-variant hover:bg-surface-variant/20"
-            aria-label="Close modal"
-          >
-            <FontAwesomeIcon icon={faTimes} className="h-5 w-5" />
-          </button>
+          {showCloseButton && (
+            <button
+              onClick={onClose}
+              className="p-1 rounded-full focus:outline-none focus:ring-2 focus:ring-primary transition-all text-on-surface-variant hover:bg-surface-variant/20"
+              aria-label="Close modal"
+            >
+              <FontAwesomeIcon icon={faTimes} className="h-5 w-5" />
+            </button>
+          )}
         </div>
 
         {/* Modal Body */}

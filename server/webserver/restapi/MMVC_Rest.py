@@ -310,6 +310,12 @@ class MMVC_Rest:
                         await websocket.send_text(_json.dumps({"step": step, "total": total, "label": label}))
                     except Exception:
                         pass
+                else:
+                    try:
+                        import json as _json
+                        await websocket.send_text(_json.dumps({"step": 0, "total": 0, "label": ""}))
+                    except Exception:
+                        pass
                 logger.debug("WebSocket client connected to /ws/progress")
                 try:
                     # Keep the connection alive; this endpoint is receive-only from server side

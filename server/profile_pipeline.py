@@ -22,6 +22,38 @@ os.chdir(ROOT_PATH)
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 from voice_changer.VoiceChangerManager import VoiceChangerManager  # noqa: E402
+from voice_changer.audio_effects.AudioEffectsConfig import AudioEffectsConfig  # noqa: E402
+from voice_changer.audio_effects.AudioEffectsManager import AudioEffectsManager  # noqa: E402
+
+EFFECT_PRESETS = {
+    "pedalboard": [
+        {"type": "highpass", "channel": "input", "enabled": True, "parameters": {"cutoff": 100}},
+        {"type": "noiseGate", "channel": "input", "enabled": True, "parameters": {"threshold": -35, "ratio": 10, "attack": 5, "release": 100}},
+        {"type": "compressor", "channel": "input", "enabled": True, "parameters": {"threshold": -20, "ratio": 4, "attack": 10, "release": 100}},
+        {"type": "equalizer", "channel": "output", "enabled": True, "parameters": {"low": 0, "lowMid": 0, "mid": 1.5, "highMid": 1.0, "high": 0.5}},
+        {"type": "reverb", "channel": "output", "enabled": True, "parameters": {"roomSize": 0.5, "damping": 0.3, "wetDryMix": 0.3, "preDelay": 20}},
+        {"type": "limiter", "channel": "output", "enabled": True, "parameters": {"threshold": -3, "release": 50}},
+    ],
+    "simple": [
+        {"type": "noiseExpander", "channel": "input", "enabled": True, "parameters": {"threshold": -35, "ratio": 2.0, "attack": 5, "release": 150}},
+        {"type": "deesser", "channel": "output", "enabled": True, "parameters": {"cutoff": 5000, "threshold": -30, "ratio": 4.0, "maxReduction": 12.0, "mode": "bell", "q": 1.0}},
+        {"type": "dynamicEq", "channel": "output", "enabled": True, "parameters": {"frequency": 3500, "q": 2.0, "threshold": -24, "ratio": 3.0, "maxReduction": 4.5, "attack": 2.0, "release": 75.0}},
+        {"type": "resonanceSuppressor", "channel": "output", "enabled": True, "parameters": {"threshold": 6.0, "amount": 0.6, "frequencyRange": "mid-high"}},
+        {"type": "exciter", "channel": "output", "enabled": True, "parameters": {"frequency": 3000, "drive": 2.0, "mix": 0.3, "character": 0.4}},
+        {"type": "transientShaper", "channel": "output", "enabled": True, "parameters": {"attack": 2.5, "sustain": 0.0, "sensitivity": 1.5, "sidechainHpf": 1200}},
+    ],
+    "typical": [
+        {"type": "noiseExpander", "channel": "input", "enabled": True, "parameters": {"threshold": -35, "ratio": 2.0, "attack": 5, "release": 150}},
+        {"type": "compressor", "channel": "input", "enabled": True, "parameters": {"threshold": -20, "ratio": 4, "attack": 10, "release": 100}},
+        {"type": "deesser", "channel": "output", "enabled": True, "parameters": {"cutoff": 5000, "threshold": -30, "ratio": 4.0, "maxReduction": 12.0, "mode": "bell", "q": 1.0}},
+        {"type": "dynamicEq", "channel": "output", "enabled": True, "parameters": {"frequency": 3500, "q": 2.0, "threshold": -24, "ratio": 3.0, "maxReduction": 4.5, "attack": 2.0, "release": 75.0}},
+        {"type": "resonanceSuppressor", "channel": "output", "enabled": True, "parameters": {"threshold": 6.0, "amount": 0.6, "frequencyRange": "mid-high"}},
+        {"type": "exciter", "channel": "output", "enabled": True, "parameters": {"frequency": 3000, "drive": 2.0, "mix": 0.3, "character": 0.4}},
+        {"type": "equalizer", "channel": "output", "enabled": True, "parameters": {"low": 0, "lowMid": 0, "mid": 1.5, "highMid": 1.0, "high": 0.5}},
+        {"type": "reverb", "channel": "output", "enabled": True, "parameters": {"roomSize": 0.5, "damping": 0.3, "wetDryMix": 0.3, "preDelay": 20}},
+        {"type": "limiter", "channel": "output", "enabled": True, "parameters": {"threshold": -3, "release": 50}},
+    ],
+}
 
 
 
@@ -59,6 +91,9 @@ def install(vcm):
     wrap(vc, "_apply_agc_np", "I1 agc np")
     wrap(vc, "_apply_limiter_np", "I2 limiter np")
     wrap(m, "_prepare_16k_input", "J prepare_16k")
+    if vc.audio_effects_manager is not None:
+        wrap(vc.audio_effects_manager, "process_input_chain_np", "A1 input effects")
+        wrap(vc.audio_effects_manager, "process_output_chain_np", "I0 output effects")
 
 def make_audio(sr, sec):
     t = np.arange(int(sr * sec)) / sr
@@ -78,6 +113,12 @@ def main():
     p.add_argument("--model-id", default=None)
     p.add_argument("--blocks", type=int, default=150)
     p.add_argument("--profile", type=int, default=0)
+    p.add_argument(
+        "--effects",
+        default="none",
+        choices=["none", "settings", "pedalboard", "simple", "typical"],
+        help="Audio effects preset to enable during profiling",
+    )
     a = p.parse_args()
 
     vcm = VoiceChangerManager(defer_model_init=True)
@@ -92,7 +133,15 @@ def main():
     vcm.device_manager.set_use_cuda_graph(bool(a.graph))
     vcm.device_manager.set_inference_precision(a.precision)
     vcm.initialize(mid)
-    vcm.vc.set_audio_effects_manager(None)
+    if a.effects == "none":
+        vcm.vc.set_audio_effects_manager(None)
+    else:
+        aem = vcm.audio_effects_manager or AudioEffectsManager()
+        vcm.vc.set_audio_effects_manager(aem)
+        if a.effects in EFFECT_PRESETS:
+            AudioEffectsConfig.configure_effects_from_settings(
+                aem, {"audioEffects": EFFECT_PRESETS[a.effects]}
+            )
 
     install(vcm)
     sr = int(vcm.settings.inputSampleRate or 48000)
@@ -101,7 +150,8 @@ def main():
     blocks = [audio[i * bs:(i + 1) * bs] for i in range(a.blocks + 20)]
 
     print(f"cfg graph={a.graph} prec={a.precision} f0={vcm.settings.f0Detector} chunk={a.chunk_sec}"
-          f" extraConvert={vcm.settings.extraConvertSize} graph_effective={vcm.device_manager.use_cuda_graph()}")
+          f" extraConvert={vcm.settings.extraConvertSize} graph_effective={vcm.device_manager.use_cuda_graph()}"
+          f" effects={a.effects}")
     with torch.no_grad():
         for b in blocks[:20]:
             vcm.vc.on_request(b)
@@ -142,7 +192,7 @@ def main():
     print('--- stage mean ms (all calls incl. warmup+profile, CPU wall, no sync) ---')
     for k in sorted(STAGE):
         v = STAGE[k][-100:]
-        print(f'{k:34s} n={len(v):4d} mean={statistics.mean(v):7.2f} median={statistics.median(v):7.2f} max={max(v):7.2f}')
+        print(f'{k:34s} n={len(v):4d} mean={statistics.mean(v):7.2f} median={statistics.median(v):7.2f} p95={sorted(v)[int(len(v) * 0.95)]:7.2f} max={max(v):7.2f}')
     ts.sort()
     print(f"on_request ms: median={statistics.median(ts):.2f} mean={statistics.mean(ts):.2f} "
           f"p95={ts[int(len(ts)*.95)]:.2f} max={ts[-1]:.2f}  (budget {a.chunk_sec*1000:.0f} ms)")

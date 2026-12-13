@@ -20,6 +20,7 @@ export interface UIContextType {
   showError: (message: string, type?: ErrorType | string) => void;
   setIsConverting: (isConverting: boolean) => void;
   isConverting: boolean;
+  isLoading: boolean;
 
   loadingPanel: LoadingPanelData | null;
   assetVersion: number;
@@ -51,7 +52,10 @@ export const useUIContext = (): UIContextType => {
 };
 
 // Create provider
-export const UIContextProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
+export const UIContextProvider: React.FC<{ children: ReactNode; suppressLoadingModal?: boolean }> = ({
+  children,
+  suppressLoadingModal = false,
+}) => {
   // ---------------- States ----------------
   const appState = useAppState();
 
@@ -67,6 +71,7 @@ export const UIContextProvider: React.FC<{ children: ReactNode }> = ({ children 
   const [audioMonitorForGUI, setAudioMonitorForGUI] = useState<string>("none");
 
   const isLoadingRef = useRef(false);
+  const loadingSourceRef = useRef<'manual' | 'progress' | null>(null);
   const loadingCompletionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [errors, setErrors] = useState<UIError[]>([]);
   const idRef = useRef(0);
@@ -79,6 +84,7 @@ export const UIContextProvider: React.FC<{ children: ReactNode }> = ({ children 
       clearTimeout(loadingCompletionTimerRef.current);
       loadingCompletionTimerRef.current = null;
     }
+    loadingSourceRef.current = 'manual';
     isLoadingRef.current = true;
     setLoadingPanel(createLoadingPanelForTask(message));
     setIsLoading(true);
@@ -90,6 +96,7 @@ export const UIContextProvider: React.FC<{ children: ReactNode }> = ({ children 
       clearTimeout(loadingCompletionTimerRef.current);
       loadingCompletionTimerRef.current = null;
     }
+    loadingSourceRef.current = null;
     isLoadingRef.current = false;
     setIsLoading(false);
     setLoadingPanel(null);
@@ -186,12 +193,16 @@ export const UIContextProvider: React.FC<{ children: ReactNode }> = ({ children 
       if (progress.total <= 0) {
         // Warmup completion is sent as an empty progress event. Keep the final
         // frame visible briefly, then dismiss panels opened by progress alone.
-        if (isLoadingRef.current) {
+        if (isLoadingRef.current && loadingSourceRef.current === 'progress') {
+          if (loadingCompletionTimerRef.current) {
+            clearTimeout(loadingCompletionTimerRef.current);
+          }
           loadingCompletionTimerRef.current = setTimeout(() => stopLoading(), 500);
         }
         return;
       }
       if (!isLoadingRef.current) {
+        loadingSourceRef.current = 'progress';
         isLoadingRef.current = true;
         setIsLoading(true);
       }
@@ -261,11 +272,11 @@ export const UIContextProvider: React.FC<{ children: ReactNode }> = ({ children 
   return (
     <UIContext.Provider value={{
       startLoading, stopLoading, showError, setIsConverting, reloadDeviceInfo,
-      isConverting, loadingPanel, assetVersion, bumpAssetVersion, setAudioInputForGUI, setAudioOutputForGUI, setAudioMonitorForGUI,
+      isConverting, isLoading, loadingPanel, assetVersion, bumpAssetVersion, setAudioInputForGUI, setAudioOutputForGUI, setAudioMonitorForGUI,
       inputAudioDeviceInfo, outputAudioDeviceInfo, audioInputForGUI, audioOutputForGUI, audioMonitorForGUI, audioOutputForAnalyzer, setAudioOutputForAnalyzer
     }}>
       {children}
-      {isLoading && loadingPanel && <LoadingScreen state={loadingPanel} />}
+      {!suppressLoadingModal && isLoading && loadingPanel && <LoadingScreen state={loadingPanel} />}
       <ErrorNotifications errors={errors} removeError={removeError} />
     </UIContext.Provider>
   );
