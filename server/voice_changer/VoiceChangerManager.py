@@ -401,9 +401,14 @@ class VoiceChangerManager(ServerAudioCallbacks):
                 def _progress_callback(step: int, total: int, label: str):
                     self.emit_progress(step, total, label)
 
+                def _progress_complete_callback():
+                    self.emit_progress(0, 0, "")
+
                 if slotInfo.voiceChangerType == self.vc.get_type():
                     if self.vc.vcmodel is not None and hasattr(self.vc.vcmodel, "set_progress_callback"):
                         self.vc.vcmodel.set_progress_callback(_progress_callback)
+                    if self.vc.vcmodel is not None and hasattr(self.vc.vcmodel, "set_progress_complete_callback"):
+                        self.vc.vcmodel.set_progress_complete_callback(_progress_complete_callback)
                     self.vc.set_slot_info(slotInfo)
                 elif slotInfo.voiceChangerType == "RVC":
                     logger.info("Loading RVC...")
@@ -411,6 +416,7 @@ class VoiceChangerManager(ServerAudioCallbacks):
                     if self.audio_effects_manager is not None:
                         rvc.set_audio_effects_manager(self.audio_effects_manager)
                     rvc.set_progress_callback(_progress_callback)
+                    rvc.set_progress_complete_callback(_progress_complete_callback)
                     self.vc.initialize(rvc)
                 else:
                     logger.error(f"Unknown voice changer model: {slotInfo.voiceChangerType}")

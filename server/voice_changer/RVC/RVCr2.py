@@ -89,6 +89,7 @@ class RVCr2(VoiceChangerModel):
         self.dtype = self.device_manager.get_torch_dtype()
         self.is_half = self.dtype != torch.float32
         self._progress_callback: Optional[Callable[[int, int, str], None]] = None
+        self._progress_complete_callback: Optional[Callable[[], None]] = None
 
         self._pitch_sample_acc: int = 0
         self._rms_gain_ema_t: torch.Tensor | None = None
@@ -125,6 +126,9 @@ class RVCr2(VoiceChangerModel):
     def set_progress_callback(self, callback: Optional[Callable[[int, int, str], None]]):
         """Register a callback to receive model loading progress updates."""
         self._progress_callback = callback
+
+    def set_progress_complete_callback(self, callback: Optional[Callable[[], None]]):
+        self._progress_complete_callback = callback
 
     def _emit_progress(
         self,
@@ -1005,10 +1009,6 @@ class RVCr2(VoiceChangerModel):
         if self.pipeline is None or self.convert_buffer is None or self.resampler_in is None:
             return
 
-        self._emit_progress(
-            step, total, "Compiling & warming up...", progress_callback=progress_callback
-        )
-
         if block_frame is not None and block_frame > 0:
             n_samples = int(block_frame)
         elif self._last_block_frame > 0:
@@ -1019,11 +1019,17 @@ class RVCr2(VoiceChangerModel):
                 int(round((self.settings.serverReadChunkSize * 128 / 48000.0) * self.input_sample_rate)),
             )
 
-        t = np.arange(n_samples, dtype=np.float32) / float(max(1, self.input_sample_rate))
-        dummy_audio = (0.15 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32, copy=False)
-
         dev = self.device_manager.device
         warmup_runs = 3 if dev.type == "cuda" else 1
+
+        # These stable phase labels let the loading panel show what the warmup
+        # is doing without exposing implementation details in the UI contract.
+        self._emit_progress(
+            step, total, f"warmup:prepare:{warmup_runs}", progress_callback=progress_callback
+        )
+
+        t = np.arange(n_samples, dtype=np.float32) / float(max(1, self.input_sample_rate))
+        dummy_audio = (0.15 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32, copy=False)
 
         logger.info(
             f"Warming up pipeline ({warmup_runs} pass(es), chunk={n_samples} samples @ {self.input_sample_rate}Hz, device={dev})..."
@@ -1032,7 +1038,13 @@ class RVCr2(VoiceChangerModel):
         try:
             with torch.no_grad():
                 defer_rms = on_audio_out is not None
-                for _ in range(warmup_runs):
+                for run_index in range(warmup_runs):
+                    self._emit_progress(
+                        step,
+                        total,
+                        f"warmup:pass:{run_index + 1}:{warmup_runs}",
+                        progress_callback=progress_callback,
+                    )
                     out_audio, _ = self.inference(
                         dummy_audio,
                         bypass_silence_gate=True,
@@ -1041,13 +1053,26 @@ class RVCr2(VoiceChangerModel):
                     if on_audio_out is not None and out_audio is not None:
                         on_audio_out(out_audio)
                 if dev.type == "cuda":
+                    self._emit_progress(
+                        step, total, f"warmup:sync:{warmup_runs}", progress_callback=progress_callback
+                    )
                     torch.cuda.synchronize(dev)
             elapsed_ms = (perf_counter() - t0) * 1000.0
             logger.info(f"Pipeline warmup completed in {elapsed_ms:.1f} ms.")
         except Exception as e:
             logger.warning(f"Pipeline warmup failed (will warm up on first live chunk): {e}")
         finally:
+            self._emit_progress(
+                step, total, f"warmup:reset:{warmup_runs}", progress_callback=progress_callback
+            )
             self.reset_state()
+            # Signal the end of warmup so clients that opened a progress panel
+            # from the progress stream can dismiss it, including on failure.
+            if self._progress_complete_callback is not None:
+                try:
+                    self._progress_complete_callback()
+                except Exception:
+                    logger.debug("Failed to emit pipeline warmup completion", exc_info=True)
 
     def __del__(self):
         del self.pipeline

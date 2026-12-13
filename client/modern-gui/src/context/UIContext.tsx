@@ -2,7 +2,9 @@ import React, { createContext, ReactNode, useContext, useState, useRef, useCallb
 import LoadingScreen from '../components/Modals/LoadingScreen';
 import ErrorNotifications from '../components/Modals/ErrorNotifications';
 import { useAppState } from './AppContext';
-import { useModelLoadingProgress, LoadingProgress } from '../scripts/useModelLoadingProgress';
+import { useModelLoadingProgress } from '../scripts/useModelLoadingProgress';
+import { createLoadingPanelForTask, createLoadingPanelFromProgress } from '../scripts/loadingPanel';
+import type { LoadingPanelData } from '../scripts/loadingPanel';
 
 type ErrorType = 'Error' | 'Warning' | 'Confirm';
 
@@ -19,7 +21,7 @@ export interface UIContextType {
   setIsConverting: (isConverting: boolean) => void;
   isConverting: boolean;
 
-  loadingProgress: LoadingProgress | null;
+  loadingPanel: LoadingPanelData | null;
   assetVersion: number;
   bumpAssetVersion: () => void;
 
@@ -55,7 +57,7 @@ export const UIContextProvider: React.FC<{ children: ReactNode }> = ({ children 
 
   const [isLoading, setIsLoading] = useState(false);
   const [isConverting, setIsConverting] = useState<boolean>(false);
-  const [loadingProgress, setLoadingProgress] = useState<LoadingProgress | null>(null);
+  const [loadingPanel, setLoadingPanel] = useState<LoadingPanelData | null>(null);
   const [assetVersion, setAssetVersion] = useState<number>(() => Date.now());
   const [inputAudioDeviceInfo, setInputAudioDeviceInfo] = useState<MediaDeviceInfo[]>([]);
   const [outputAudioDeviceInfo, setOutputAudioDeviceInfo] = useState<MediaDeviceInfo[]>([]);
@@ -64,8 +66,8 @@ export const UIContextProvider: React.FC<{ children: ReactNode }> = ({ children 
   const [audioOutputForGUI, setAudioOutputForGUI] = useState<string>("none");
   const [audioMonitorForGUI, setAudioMonitorForGUI] = useState<string>("none");
 
-  const [loadingMessage, setLoadingMessage] = useState<string>();
   const isLoadingRef = useRef(false);
+  const loadingCompletionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [errors, setErrors] = useState<UIError[]>([]);
   const idRef = useRef(0);
 
@@ -73,18 +75,24 @@ export const UIContextProvider: React.FC<{ children: ReactNode }> = ({ children 
 
   // Start loading screen
   const startLoading = useCallback((message?: string) => {
+    if (loadingCompletionTimerRef.current) {
+      clearTimeout(loadingCompletionTimerRef.current);
+      loadingCompletionTimerRef.current = null;
+    }
     isLoadingRef.current = true;
-    setLoadingMessage(message);
-    setLoadingProgress(null);
+    setLoadingPanel(createLoadingPanelForTask(message));
     setIsLoading(true);
   }, []);
 
   // Stop loading screen
   const stopLoading = useCallback(() => {
+    if (loadingCompletionTimerRef.current) {
+      clearTimeout(loadingCompletionTimerRef.current);
+      loadingCompletionTimerRef.current = null;
+    }
     isLoadingRef.current = false;
     setIsLoading(false);
-    setLoadingMessage(undefined);
-    setLoadingProgress(null);
+    setLoadingPanel(null);
   }, []);
 
   const bumpAssetVersion = useCallback(() => {
@@ -166,13 +174,34 @@ export const UIContextProvider: React.FC<{ children: ReactNode }> = ({ children 
   // Subscribe to model loading progress events
   const protocol = (appState.setting?.workletNodeSetting?.protocol ?? 'sio') as 'sio' | 'ws' | 'rest';
   const serverUrl = appState.setting?.workletNodeSetting?.serverUrl ?? '';
+  const activeModelId = appState.serverSetting?.serverSetting?.activeModelId;
+  const activeModelSubtitle = appState.serverSetting?.serverSetting?.modelSlots?.find(
+    (slot) => slot.modelId === activeModelId,
+  )?.name ?? '';
   useModelLoadingProgress({
     protocol,
     serverUrl,
     onProgress: (progress) => {
-      if (isLoadingRef.current) {
-        setLoadingProgress(progress);
+      if (!progress) return;
+      if (progress.total <= 0) {
+        // Warmup completion is sent as an empty progress event. Keep the final
+        // frame visible briefly, then dismiss panels opened by progress alone.
+        if (isLoadingRef.current) {
+          loadingCompletionTimerRef.current = setTimeout(() => stopLoading(), 500);
+        }
+        return;
       }
+      if (!isLoadingRef.current) {
+        isLoadingRef.current = true;
+        setIsLoading(true);
+      }
+      if (loadingCompletionTimerRef.current) {
+        clearTimeout(loadingCompletionTimerRef.current);
+        loadingCompletionTimerRef.current = null;
+      }
+      setLoadingPanel((previous) =>
+        createLoadingPanelFromProgress(progress, previous, activeModelSubtitle),
+      );
     },
   });
 
@@ -232,11 +261,11 @@ export const UIContextProvider: React.FC<{ children: ReactNode }> = ({ children 
   return (
     <UIContext.Provider value={{
       startLoading, stopLoading, showError, setIsConverting, reloadDeviceInfo,
-      isConverting, loadingProgress, assetVersion, bumpAssetVersion, setAudioInputForGUI, setAudioOutputForGUI, setAudioMonitorForGUI,
+      isConverting, loadingPanel, assetVersion, bumpAssetVersion, setAudioInputForGUI, setAudioOutputForGUI, setAudioMonitorForGUI,
       inputAudioDeviceInfo, outputAudioDeviceInfo, audioInputForGUI, audioOutputForGUI, audioMonitorForGUI, audioOutputForAnalyzer, setAudioOutputForAnalyzer
     }}>
       {children}
-      {isLoading && <LoadingScreen message={loadingMessage} progress={loadingProgress} />}
+      {isLoading && loadingPanel && <LoadingScreen state={loadingPanel} />}
       <ErrorNotifications errors={errors} removeError={removeError} />
     </UIContext.Provider>
   );
