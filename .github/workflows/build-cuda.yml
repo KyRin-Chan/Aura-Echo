@@ -58,11 +58,14 @@ jobs:
         
         if [ "$BUILD_TYPE" = "auto" ]; then
           BUILD_TYPE="full-patch"
+          DIFF_RANGE=""
           
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            CHANGED_FILES=$(git diff --name-only ${{ github.event.pull_request.base.sha }} ${{ github.event.pull_request.head.sha }})
+            DIFF_RANGE="${{ github.event.pull_request.base.sha }} ${{ github.event.pull_request.head.sha }}"
+            CHANGED_FILES=$(git diff --name-only $DIFF_RANGE)
           elif [ "${{ github.event_name }}" = "push" ] && [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
-            CHANGED_FILES=$(git diff --name-only ${{ github.event.before }} ${{ github.sha }} 2>/dev/null || echo "ALL")
+            DIFF_RANGE="${{ github.event.before }} ${{ github.sha }}"
+            CHANGED_FILES=$(git diff --name-only $DIFF_RANGE 2>/dev/null || echo "ALL")
           else
             CHANGED_FILES="ALL"
           fi
@@ -70,12 +73,22 @@ jobs:
           echo "Changed files:"
           echo "$CHANGED_FILES"
           
-          if echo "$CHANGED_FILES" | grep -qE "requirements.*\.txt"; then
-            echo "Dependency file changed. Selecting FULL build."
-            BUILD_TYPE="full"
-          elif [ "$CHANGED_FILES" = "ALL" ]; then
+          HEAVY_DEP_REGEX="^[+-][[:space:]]*(torch(audio|vision|crepe|fcpe)?|tensorrt[-_a-z0-9]*|onnx[-_a-z0-9]*|scipy|faiss[-_a-z0-9]*|nvidia-[-._a-z0-9]*|(cuda|cudnn|cublas|cufft|curand|cusparse|cusolver|nvrtc)[-_a-z0-9]*)([[:space:]=<>!~;\[]|$)"
+          
+          if [ "$CHANGED_FILES" = "ALL" ]; then
             echo "Could not fetch diff. Selecting FULL build as fallback."
             BUILD_TYPE="full"
+          elif echo "$CHANGED_FILES" | grep -qE "requirements-cuda\.txt$"; then
+            echo "CUDA requirements changed. Selecting FULL build."
+            BUILD_TYPE="full"
+          elif echo "$CHANGED_FILES" | grep -qE "requirements.*\.txt$"; then
+            REQ_DIFF=$(git diff -U0 $DIFF_RANGE -- '*requirements*.txt' 2>/dev/null | grep -E '^[+-]' | grep -vE '^(\+\+\+|---)' || true)
+            if echo "$REQ_DIFF" | grep -iqE "$HEAVY_DEP_REGEX"; then
+              echo "Heavy dependency changed in requirements. Selecting FULL build."
+              BUILD_TYPE="full"
+            else
+              echo "Only lightweight dependencies changed. Selecting FULL-PATCH build."
+            fi
           else
             echo "Only logic files changed. Selecting FULL-PATCH build."
           fi
