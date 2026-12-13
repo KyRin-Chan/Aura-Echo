@@ -14,8 +14,33 @@ export type LoadingPanelData = {
   title: string;
   subtitle: string;
   overallProgress: number;
+  smoothCeiling?: number;
+  smoothTauSec?: number;
   currentStageLabel: string;
   steps: LoadingPanelStep[];
+};
+
+const getWarmupStageRange = (
+  warmup: WarmupProgress,
+  stageCount: number,
+  activeIndex: number,
+): { start: number; end: number; tauSec: number } => {
+  if (activeIndex === 0) return { start: 0.0, end: 0.08, tauSec: 1.5 };
+  if (warmup.phase === 'pass' && (warmup.pass ?? 1) === 1) {
+    return warmup.totalPasses <= 1
+      ? { start: 0.08, end: 0.90, tauSec: 6.0 }
+      : { start: 0.08, end: 0.78, tauSec: 6.0 };
+  }
+
+  const tailStart = warmup.totalPasses <= 1 ? 0.90 : 0.78;
+  const tailCount = Math.max(1, stageCount - 2);
+  const tailIndex = Math.max(0, activeIndex - 2);
+  const segmentSize = (0.98 - tailStart) / tailCount;
+  return {
+    start: tailStart + tailIndex * segmentSize,
+    end: tailStart + (tailIndex + 1) * segmentSize,
+    tauSec: 1.5,
+  };
 };
 
 type WarmupProgress = {
@@ -162,11 +187,15 @@ export const createLoadingPanelFromProgress = (
   const boundedStep = Math.max(1, Math.min(stageDefinitions.length, progress.step || 1));
 
   let overallProgress: number;
+  let smoothCeiling: number | undefined;
+  let smoothTauSec: number | undefined;
   let activeWarmup: ReturnType<typeof getWarmupStages> | null = null;
   if (warmup) {
     activeWarmup = getWarmupStages(warmup);
-    const stageFraction = activeWarmup.activeIndex / activeWarmup.stages.length;
-    overallProgress = ((Math.max(0, progress.step - 1) + stageFraction) / Math.max(1, progress.total)) * 100;
+    const range = getWarmupStageRange(warmup, activeWarmup.stages.length, activeWarmup.activeIndex);
+    overallProgress = ((Math.max(0, progress.step - 1) + range.start) / Math.max(1, progress.total)) * 100;
+    smoothCeiling = Math.min(100, ((Math.max(0, progress.step - 1) + range.end) / Math.max(1, progress.total)) * 100);
+    smoothTauSec = range.tauSec;
   } else {
     const lowerLabel = progress.label.toLowerCase();
     const isCompletionLabel = lowerLabel.includes('loaded');
@@ -221,7 +250,20 @@ export const createLoadingPanelFromProgress = (
     title,
     subtitle,
     overallProgress,
+    smoothCeiling,
+    smoothTauSec,
     currentStageLabel,
     steps,
+  };
+};
+
+export const completeLoadingPanel = (previous: LoadingPanelData | null): LoadingPanelData | null => {
+  if (!previous) return null;
+  return {
+    ...previous,
+    overallProgress: 100,
+    smoothCeiling: undefined,
+    smoothTauSec: undefined,
+    steps: previous.steps.map((step) => ({ ...step, status: 'done', subProgress: undefined })),
   };
 };

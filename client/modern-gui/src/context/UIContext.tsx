@@ -3,7 +3,7 @@ import LoadingScreen from '../components/Modals/LoadingScreen';
 import ErrorNotifications from '../components/Modals/ErrorNotifications';
 import { useAppState } from './AppContext';
 import { useModelLoadingProgress } from '../scripts/useModelLoadingProgress';
-import { createLoadingPanelForTask, createLoadingPanelFromProgress } from '../scripts/loadingPanel';
+import { completeLoadingPanel, createLoadingPanelForTask, createLoadingPanelFromProgress } from '../scripts/loadingPanel';
 import type { LoadingPanelData } from '../scripts/loadingPanel';
 
 type ErrorType = 'Error' | 'Warning' | 'Confirm';
@@ -201,6 +201,7 @@ export const UIContextProvider: React.FC<{ children: ReactNode; suppressLoadingM
       if (progress.total <= 0) {
         // Warmup completion is sent as an empty progress event. Keep the final
         // frame visible briefly, then dismiss panels opened by progress alone.
+        setLoadingPanel((previous) => completeLoadingPanel(previous));
         if (isLoadingRef.current && loadingSourceRef.current === 'progress') {
           if (loadingCompletionTimerRef.current) {
             clearTimeout(loadingCompletionTimerRef.current);
