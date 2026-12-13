@@ -991,7 +991,7 @@ class ServerAudio:
         self._last_worker_iter_ts = 0.0
         self._mon_underrun = True
         self._mon_last_sample = 0.0
-        self._test_feeder = TestAudioFeeder()
+        self._test_feeder.stop()
         self._test_cb_buf = np.zeros(16384, dtype=np.float32)
 
         self._worker_thread = threading.Thread(

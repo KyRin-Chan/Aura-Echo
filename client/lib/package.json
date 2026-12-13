@@ -58,8 +58,11 @@
         "socket.io-client": "^4.7.2"
     },
     "overrides": {
-        "glob": "^10.4.5",
+        "glob": "^14.0.6",
         "@aws-sdk/util-hex-encoding": "npm:@smithy/util-hex-encoding@^2.0.0",
-        "jsdom": "^24.0.0"
+        "jsdom": "^24.0.0",
+        "minimatch": "^11.0.8",
+        "uuid": "^11.1.1",
+        "websocket-driver": "^0.8.3"
     }
 }
