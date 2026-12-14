@@ -16,6 +16,7 @@ from downloader import Downloader as downloader
 from downloader.TensorRTManager import prune_trt_cache
 from voice_changer.RVC.onnx_exporter import export2onnx
 from Exceptions import DownloadVerificationException
+from tests.async_test_utils import run_coro
 
 
 @pytest.fixture
@@ -92,7 +93,7 @@ def test_download_ignored_range_restarts_from_zero(tmp_path, monkeypatch):
     session = _Session(body)
     _install_session(monkeypatch, session, tmp_path / "assets.json")
 
-    asyncio.run(downloader.download({"url": "https://test/model", "saveTo": str(target), "hash": _hash(body)}))
+    run_coro(downloader.download({"url": "https://test/model", "saveTo": str(target), "hash": _hash(body)}))
 
     assert target.read_bytes() == body
     assert not part.exists()
@@ -109,7 +110,7 @@ def test_download_valid_206_resumes_and_replaces_target(tmp_path, monkeypatch):
     session = _Session(body, ranged)
     _install_session(monkeypatch, session, tmp_path / "assets.json")
 
-    asyncio.run(downloader.download({"url": "https://test/model", "saveTo": str(target), "hash": _hash(body)}))
+    run_coro(downloader.download({"url": "https://test/model", "saveTo": str(target), "hash": _hash(body)}))
 
     assert target.read_bytes() == body
     assert not part.exists()
@@ -125,7 +126,7 @@ def test_hash_mismatch_removes_part_and_preserves_existing_target(tmp_path, monk
     _install_session(monkeypatch, _Session(body), tmp_path / "assets.json")
 
     with pytest.raises(DownloadVerificationException):
-        asyncio.run(downloader.download({"url": "https://test/model", "saveTo": str(target), "hash": "incorrect"}))
+        run_coro(downloader.download({"url": "https://test/model", "saveTo": str(target), "hash": "incorrect"}))
 
     assert target.read_bytes() == b"previous verified model"
     assert not part.exists()
@@ -143,7 +144,7 @@ def test_concurrent_downloads_to_same_path_are_serialized(tmp_path, monkeypatch)
             for _ in range(2)
         ])
 
-    asyncio.run(run_both())
+    run_coro(run_both())
     assert target.read_bytes() == body
     assert not Path(f"{target}.part").exists()
     assert len(session.get_calls) == 1

@@ -137,15 +137,46 @@ class MMVC_Rest_VoiceChanger:
         except Exception as e:
             logger.exception(e)
 
-    def _load_and_analyze_file(self, path: str):
+    @staticmethod
+    def _parse_bool_form(val, default: bool = False) -> bool:
+        val = getattr(val, "default", val)
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return bool(val)
+        if isinstance(val, str):
+            normalized = val.strip().lower()
+            if normalized in ("0", "false", "no", "off", ""):
+                return False
+            if normalized in ("1", "true", "yes", "on"):
+                return True
+        return default
+
+    def _apply_offline_input_effects(self, y: np.ndarray, sr: int, enabled: bool) -> tuple[np.ndarray, bool]:
+        if not enabled:
+            return y, False
+        mgr = getattr(self.voiceChangerManager, "audio_effects_manager", None)
+        if mgr is None or not mgr.has_active_input_effects():
+            return y, False
+        y_out = mgr.process_input_chain_offline_np(np.asarray(y, dtype=np.float32), int(sr))
+        return y_out, True
+
+    def _load_and_analyze_file(self, path: str, apply_input_effects: bool = False):
         import librosa
 
         y, sr = librosa.load(path, sr=None, mono=True)
+        if apply_input_effects:
+            y, _ = self._apply_offline_input_effects(y, int(sr), True)
         y = normalize_audio_loudness(y, int(sr))
         res = analyze_voice_acoustics(y, sr)
         return y, int(sr), res
 
-    async def post_analyze_voice(self, target_file: UploadFile, input_file: UploadFile = None):
+    async def post_analyze_voice(
+        self,
+        target_file: UploadFile,
+        input_file: UploadFile = None,
+        apply_input_effects: bool = Form(False),
+    ):
         import uuid
         import os
         from const import TMP_DIR
@@ -164,13 +195,20 @@ class MMVC_Rest_VoiceChanger:
             cent_tgt = tgt_res["centroid"]
             env_tgt = tgt_res["envelope"]
 
+            input_effects_applied = False
+            apply_in_fx = self._parse_bool_form(apply_input_effects)
             if input_file is not None:
                 input_ext = os.path.splitext(input_file.filename or "")[1] or ".wav"
                 input_path = os.path.join(TMP_DIR, f"input_{uuid.uuid4().hex}{input_ext}")
                 with open(input_path, "wb") as f:
                     f.write(await input_file.read())
 
-                _, sr_in, in_res = await asyncio.to_thread(self._load_and_analyze_file, input_path)
+                _, sr_in, in_res = await asyncio.to_thread(
+                    self._load_and_analyze_file, input_path, apply_in_fx
+                )
+                if apply_in_fx:
+                    mgr = getattr(self.voiceChangerManager, "audio_effects_manager", None)
+                    input_effects_applied = bool(mgr is not None and mgr.has_active_input_effects())
                 f0_in = in_res["f0"]
                 cent_in = in_res["centroid"]
                 env_in = in_res["envelope"]
@@ -200,6 +238,7 @@ class MMVC_Rest_VoiceChanger:
                     "input_envelope": env_in.tolist(),
                     "input_sr": int(sr_in),
                     "input_voiced_ratio": round(float(in_res["voiced_ratio"]), 3),
+                    "input_effects_applied": input_effects_applied,
                 })
             else:
                 return JSONResponse({
@@ -249,6 +288,7 @@ class MMVC_Rest_VoiceChanger:
         formant_shift: float = Form(0.0),
         auto_formant_shift: bool = Form(True),
         job_id: str = Form(""),
+        apply_input_effects: bool = Form(False),
     ):
         import uuid
         import os
@@ -256,6 +296,7 @@ class MMVC_Rest_VoiceChanger:
         import librosa
 
         _job_id = str(getattr(job_id, "default", job_id) or "").strip()
+        apply_in_fx = self._parse_bool_form(apply_input_effects)
 
         def _set_progress(stage: str, progress: int, step: int = 0, total_steps: int = 0, detail: str = "") -> None:
             if not _job_id:
@@ -303,6 +344,9 @@ class MMVC_Rest_VoiceChanger:
             y_tgt = normalize_audio_loudness(y_tgt, int(sr_tgt))
             tgt_res = await asyncio.to_thread(_analyze_with_active_pe, y_tgt, sr_tgt)
             y_in, sr_in = await asyncio.to_thread(lambda p: librosa.load(p, sr=None, mono=True), input_path)
+            y_in, in_fx_applied = await asyncio.to_thread(
+                self._apply_offline_input_effects, y_in, int(sr_in), apply_in_fx
+            )
             y_in = normalize_audio_loudness(y_in, int(sr_in))
             _set_progress("analyzing", 15)
 
@@ -483,6 +527,7 @@ class MMVC_Rest_VoiceChanger:
 
             return JSONResponse({
                 "success": True,
+                "input_effects_applied": bool(in_fx_applied),
                 "calibrated_with_rvc": bool(run_rvc),
                 "active_model_id": str(getattr(settings, "activeModelId", "")),
                 "calibrated_tran": float(getattr(settings, "tran", 0.0)),

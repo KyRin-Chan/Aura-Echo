@@ -225,6 +225,7 @@ const VoiceAnalyzerModal = ({
 
   // Tab 1: Pitch & Formant Comparison State
   const [inputTab, setInputTab] = useState<'upload' | 'record'>('upload');
+  const [applyInputEffects, setApplyInputEffects] = useState<boolean>(true);
   const [targetFile, setTargetFile] = useState<File | null>(null);
   const [inputFile, setInputFile] = useState<File | null>(null);
   const [isComparing, setIsComparing] = useState<boolean>(false);
@@ -249,6 +250,7 @@ const VoiceAnalyzerModal = ({
   const [calTargetFile, setCalTargetFile] = useState<File | null>(null);
   const [calTargetPreviewUrl, setCalTargetPreviewUrl] = useState<string>('');
   const [calInputTab, setCalInputTab] = useState<'upload' | 'record'>('upload');
+  const [calApplyInputEffects, setCalApplyInputEffects] = useState<boolean>(true);
   const [calInputFile, setCalInputFile] = useState<File | null>(null);
   const [calInputPreviewUrl, setCalInputPreviewUrl] = useState<string>('');
   const [runRvcConversion, setRunRvcConversion] = useState<boolean>(true);
@@ -723,6 +725,7 @@ const VoiceAnalyzerModal = ({
     const formData = new FormData();
     formData.append('target_file', targetFile);
     formData.append('input_file', inputFile);
+    formData.append('apply_input_effects', String(inputTab === 'record' && applyInputEffects));
 
     try {
       const response = await fetch('/analyze_voice', {
@@ -869,6 +872,7 @@ const VoiceAnalyzerModal = ({
     formData.append('input_file', calInputFile);
     formData.append('run_rvc', String(runRvcConversion));
     formData.append('job_id', jobId);
+    formData.append('apply_input_effects', String(calInputTab === 'record' && calApplyInputEffects));
 
     const pollTimer = window.setInterval(async () => {
       try {
@@ -1170,6 +1174,10 @@ const VoiceAnalyzerModal = ({
                   ) : (
                     <div className="flex flex-col space-y-3">
                       {renderMicControls(isComparing)}
+                      <label className="flex items-center space-x-2 text-[11px] text-on-surface-variant cursor-pointer select-none">
+                        <input type="checkbox" checked={applyInputEffects} onChange={(e) => setApplyInputEffects(e.target.checked)} className="rounded border-outline text-primary focus:ring-primary" />
+                        <span>{t('voiceAnalyzerApplyInputEffects')}</span>
+                      </label>
                       <div className="p-3 bg-surface-container rounded-xl border border-outline-variant/40 text-[11px] leading-relaxed">
                         <p className="text-secondary font-bold mb-1 text-[9px] uppercase tracking-wider">
                           {t('voiceAnalyzerScriptGuidance')}
@@ -1441,6 +1449,10 @@ const VoiceAnalyzerModal = ({
                     ) : (
                       <div className="flex flex-col space-y-2.5">
                         {renderMicControls(isCalibrating)}
+                        <label className="flex items-center space-x-2 text-[11px] text-on-surface-variant cursor-pointer select-none">
+                          <input type="checkbox" checked={calApplyInputEffects} onChange={(e) => setCalApplyInputEffects(e.target.checked)} className="rounded border-outline text-primary focus:ring-primary" />
+                          <span>{t('voiceAnalyzerApplyInputEffects')}</span>
+                        </label>
                         <div className="p-2.5 bg-surface-container rounded-lg border border-outline-variant/40 text-[10px] leading-relaxed">
                           <p className="text-secondary font-bold mb-0.5 uppercase tracking-wider">
                             {t('voiceAnalyzerScriptGuidance')}

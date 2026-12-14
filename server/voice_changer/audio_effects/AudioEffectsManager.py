@@ -190,6 +190,40 @@ class AudioEffectsManager:
             logger.error(f"Error in input effects chain (numpy): {e}")
             return audio_np
 
+    def has_active_input_effects(self) -> bool:
+        return any(
+            effect.is_enabled() and effect.effect_type != "autoTune"
+            for effect in list(self.input_effects)
+        )
+
+    def process_input_chain_offline_np(self, audio_np: np.ndarray, sample_rate: int) -> np.ndarray:
+        if audio_np is None or audio_np.size == 0:
+            return audio_np
+
+        effects_snapshot = list(self.input_effects)
+        offline_effects = []
+        for effect in effects_snapshot:
+            if not effect.is_enabled() or effect.effect_type == "autoTune":
+                continue
+            fresh = self.provider_registry.create_effect(effect.effect_type, "input", effect.order)
+            if fresh is None:
+                continue
+            params = effect.get_parameters()
+            if params:
+                fresh.set_parameters(params)
+            offline_effects.append(fresh)
+
+        compiled = self._compile_chain(offline_effects)
+        if not compiled:
+            return audio_np
+        try:
+            return self._run_compiled_chain_np(
+                compiled, np.ascontiguousarray(audio_np, dtype=np.float32), int(sample_rate)
+            )
+        except Exception as e:
+            logger.error(f"Error in offline input effects chain (numpy): {e}")
+            return audio_np
+
     def process_output_chain_np(self, audio_np: np.ndarray, sample_rate: int) -> np.ndarray:
         chain = self._compiled_output_chain
         if not chain:

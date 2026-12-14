@@ -1,6 +1,4 @@
 import asyncio
-import collections
-import heapq
 import math
 import sys
 import time
@@ -42,99 +40,7 @@ from voice_changer.vocoder.RefineGANVocoder import _RefineGANGenerator
 from voice_changer.VoiceChangerSettings import VoiceChangerSettings
 from voice_changer.VoiceChangerV2 import VoiceChangerV2
 from webserver.sio.MMVC_Namespace import MMVC_Namespace
-
-
-def _run_coro(coro):
-    """Run an async coroutine using a socket-free minimal asyncio event loop."""
-    class _LocalLoop(asyncio.AbstractEventLoop):
-        """Socket-free minimal asyncio loop for deterministic coroutine testing."""
-
-        def __init__(self):
-            self._ready = collections.deque()
-            self._scheduled = []
-            self._closed = False
-
-        def is_running(self):
-            return not self._closed
-
-        def is_closed(self):
-            return self._closed
-
-        def close(self):
-            self._closed = True
-
-        def time(self):
-            return time.monotonic()
-
-        def get_debug(self):
-            return False
-
-        def create_future(self):
-            return asyncio.Future(loop=self)
-
-        def create_task(self, c, *, name=None, context=None):
-            return asyncio.Task(c, loop=self, name=name, context=context)
-
-        def call_soon(self, cb, *args, context=None):
-            h = asyncio.Handle(cb, args, self, context)
-            self._ready.append(h)
-            return h
-
-        def call_later(self, delay, cb, *args, context=None):
-            return self.call_at(self.time() + delay, cb, *args, context=context)
-
-        def call_at(self, when, cb, *args, context=None):
-            th = asyncio.TimerHandle(when, cb, args, self, context)
-            heapq.heappush(self._scheduled, th)
-            return th
-
-        def _timer_handle_cancelled(self, handle):
-            pass
-
-        def run_in_executor(self, executor, func, *args):
-            fut = self.create_future()
-            try:
-                fut.set_result(func(*args))
-            except BaseException as exc:
-                fut.set_exception(exc)
-            return fut
-
-        def call_exception_handler(self, ctx):
-            if "exception" in ctx:
-                raise ctx["exception"]
-
-        def run_until_complete(self, fut):
-            asyncio._set_running_loop(self)
-            try:
-                task = asyncio.ensure_future(fut, loop=self)
-                while not task.done():
-                    now = self.time()
-                    while self._scheduled and self._scheduled[0]._when <= now:
-                        th = heapq.heappop(self._scheduled)
-                        if not th._cancelled:
-                            self._ready.append(th)
-                    if not self._ready and self._scheduled:
-                        dt = max(0.0, self._scheduled[0]._when - self.time())
-                        if dt > 0:
-                            time.sleep(dt)
-                        now = self.time()
-                        while self._scheduled and self._scheduled[0]._when <= now:
-                            th = heapq.heappop(self._scheduled)
-                            if not th._cancelled:
-                                self._ready.append(th)
-                    for _ in range(len(self._ready)):
-                        h = self._ready.popleft()
-                        if not h._cancelled:
-                            h._run()
-                return task.result()
-            finally:
-                asyncio._set_running_loop(None)
-
-    loop = _LocalLoop()
-    try:
-        return loop.run_until_complete(coro)
-    finally:
-        loop.close()
+from tests.async_test_utils import run_coro as _run_coro
 
 
 def _compute_thd(signal: np.ndarray, fundamental_hz: float, sr: int) -> float:
