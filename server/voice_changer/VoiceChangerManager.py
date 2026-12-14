@@ -90,8 +90,10 @@ class VoiceChangerManager(ServerAudioCallbacks):
             with open(STORED_SETTING_FILE, "r", encoding="utf-8") as f:
                 settings = json.load(f)
             self.settings.set_properties(settings)
-        except:
+        except FileNotFoundError:
             pass
+        except Exception as e:
+            logger.warning(f"Failed to load stored settings from {STORED_SETTING_FILE}: {e}")
 
         if self.settings.enableServerAudio:
             self.settings.inputSampleRate = self.settings.serverAudioSampleRate

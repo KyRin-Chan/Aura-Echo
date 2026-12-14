@@ -16,7 +16,7 @@ VoiceChangerType: TypeAlias = Literal[
     "RVC",
 ]
 
-ROOT_PATH = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.realpath(sys.argv[0]))
+ROOT_PATH = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.realpath(__file__))
 
 # Files
 LOG_FILE = os.path.join(ROOT_PATH, 'vcclient.log')
@@ -30,9 +30,9 @@ VERSION_FILE = os.path.join(sys._MEIPASS, "version.txt") if hasattr(sys, "_MEIPA
 # Directories
 tmpdir = tempfile.TemporaryDirectory()
 SSL_KEY_DIR = os.path.join(ROOT_PATH, "keys")
-UPLOAD_DIR = os.path.join(tmpdir.name, "upload_dir") if hasattr(sys, "_MEIPASS") else "upload_dir"
-TMP_DIR = os.path.join(tmpdir.name, "tmp_dir") if hasattr(sys, "_MEIPASS") else "tmp_dir"
-FRONTEND_DIR = os.path.join(sys._MEIPASS, "dist") if hasattr(sys, "_MEIPASS") else "../client/modern-gui/dist"
+UPLOAD_DIR = os.path.join(tmpdir.name, "upload_dir") if hasattr(sys, "_MEIPASS") else os.path.join(ROOT_PATH, "upload_dir")
+TMP_DIR = os.path.join(tmpdir.name, "tmp_dir") if hasattr(sys, "_MEIPASS") else os.path.join(ROOT_PATH, "tmp_dir")
+FRONTEND_DIR = os.path.join(sys._MEIPASS, "dist") if hasattr(sys, "_MEIPASS") else os.path.normpath(os.path.join(ROOT_PATH, "..", "client", "modern-gui", "dist"))
 FORMANT_PROFILES_DIR = os.path.join(ROOT_PATH, "formant_profiles")
 TENSORRT_LIBS_DIR = os.path.join(ROOT_PATH, "tensorrt_libs")
 

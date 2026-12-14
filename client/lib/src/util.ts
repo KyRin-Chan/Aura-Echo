@@ -27,7 +27,7 @@ export const fileSelector = async (regex: string) => {
                 return null;
             }
 
-            if (regex != "" && target.files[0].type.match(regex)) {
+            if (regex != "" && !target.files[0].type.match(regex)) {
                 reject(`not target file type ${target.files[0].type}`);
                 return null;
             }
@@ -57,6 +57,10 @@ export const fileSelectorAsDataURL = async (regex: string) => {
 };
 
 export const validateUrl = (url: string) => {
+    const schemeMatch = url.match(/^([a-z][a-z\d+.-]*):/i);
+    if (schemeMatch && !["http", "https", "ws", "wss"].includes(schemeMatch[1].toLowerCase())) {
+        throw new Error(`Unsupported URL protocol: ${schemeMatch[1]}`);
+    }
     if (url?.endsWith("/")) {
         return url.substring(0, url.length - 1);
     }

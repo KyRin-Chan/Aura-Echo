@@ -1,6 +1,7 @@
 import logging
 import os
 import asyncio
+from collections import deque
 
 from webserver.restapi.mods.TrustedOrigin import TrustedOriginMiddleware
 from fastapi import FastAPI, Request, Response, HTTPException, WebSocket, WebSocketDisconnect
@@ -151,7 +152,7 @@ class MMVC_Rest:
                 last_stale_log_time = 0.0
 
                 packet_queue: asyncio.Queue = asyncio.Queue(maxsize=2)
-                dropped_packets: list[tuple[int, int, bytes]] = []
+                dropped_packets: deque[tuple[int, int, bytes]] = deque(maxlen=16)
                 _sentinel = object()
 
                 async def _receiver():
@@ -197,8 +198,12 @@ class MMVC_Rest:
                         await websocket.send_bytes(header + error_msg)
                     else:
                         ping = recv_ts - ts
-                        out_audio = np.nan_to_num(out_audio)
-                        out_bytes = np.round(np.clip(out_audio, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+                        out_audio = np.array(out_audio, copy=True)
+                        np.nan_to_num(out_audio, copy=False)
+                        np.clip(out_audio, -1.0, 1.0, out=out_audio)
+                        np.multiply(out_audio, 32767.0, out=out_audio)
+                        np.rint(out_audio, out=out_audio)
+                        out_bytes = out_audio.astype(np.int16).tobytes()
                         send_timestamp = round(time() * 1000)
                         header = struct.pack(
                             "<qiffffBB",
@@ -221,7 +226,7 @@ class MMVC_Rest:
 
                         # Drain any dropped intermediate packets to keep context continuous and client synced
                         while dropped_packets:
-                            d_recv_ts, d_ts, d_raw = dropped_packets.pop(0)
+                            d_recv_ts, d_ts, d_raw = dropped_packets.popleft()
                             d_input = np.frombuffer(d_raw, dtype=np.int16).astype(np.float32) / 32768.0
                             stale_count += 1
                             stale_ages.append(tracker.update(d_recv_ts - d_ts))

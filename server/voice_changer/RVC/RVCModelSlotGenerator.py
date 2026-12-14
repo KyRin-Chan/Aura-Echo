@@ -219,7 +219,7 @@ class RVCModelSlotGenerator(ModelSlotGenerator):
                 cpt['config'] = json.loads(cpt['config'])
                 is_next_sf = is_refinegan_next_safetensors(data)
         else:
-            cpt = torch.load(modelPath, map_location="cpu")
+            cpt = torch.load(modelPath, map_location="cpu", weights_only=True)
         config_len = len(cpt["config"])
         version = cpt.get("version", "v1")
 

@@ -79,6 +79,7 @@ export const UIContextProvider: React.FC<{ children: ReactNode; suppressLoadingM
   const loadingCompletionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [errors, setErrors] = useState<UIError[]>([]);
   const idRef = useRef(0);
+  const errorTimersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
 
   // ---------------- Functions ----------------
 
@@ -133,14 +134,26 @@ export const UIContextProvider: React.FC<{ children: ReactNode; suppressLoadingM
     idRef.current += 1;
     const id = idRef.current;
     setErrors(prev => [...prev, { id, message, type: normalizedType }]);
-    setTimeout(() => {
+    const timer = setTimeout(() => {
+      errorTimersRef.current.delete(id);
       setErrors(prev => prev.filter(err => err.id !== id));
     }, 5000);
+    errorTimersRef.current.set(id, timer);
   }, []);
 
   // Remove error toast
   const removeError = useCallback((id: number) => {
+    const timer = errorTimersRef.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      errorTimersRef.current.delete(id);
+    }
     setErrors(prev => prev.filter(err => err.id !== id));
+  }, []);
+
+  useEffect(() => () => {
+    errorTimersRef.current.forEach((timer) => clearTimeout(timer));
+    errorTimersRef.current.clear();
   }, []);
 
   // Check if device is available
