@@ -199,6 +199,14 @@ export const ServerSettingKey = {
     formantProfilePitchOffset: "formantProfilePitchOffset",
     formantProfilePitchMode: "formantProfilePitchMode",
     formantProfileFormantShift: "formantProfileFormantShift",
+
+    expFeatAlignEnabled: "expFeatAlignEnabled",
+    expFeatAlignStrength: "expFeatAlignStrength",
+    expF0VarMatchEnabled: "expF0VarMatchEnabled",
+    expF0VarMatchDamping: "expF0VarMatchDamping",
+    expIndexVoicedBoost: "expIndexVoicedBoost",
+    expPreVtlnEnabled: "expPreVtlnEnabled",
+    expPreVtlnWarp: "expPreVtlnWarp",
     
     embedders: "embedders",
     pitchExtractors: "pitchExtractors",
@@ -304,6 +312,14 @@ export type VoiceChangerServerSetting = {
     formantProfilePitchOffset: number;
     formantProfilePitchMode: string;
     formantProfileFormantShift: number;
+
+    expFeatAlignEnabled: boolean;
+    expFeatAlignStrength: number;
+    expF0VarMatchEnabled: boolean;
+    expF0VarMatchDamping: number;
+    expIndexVoicedBoost: boolean;
+    expPreVtlnEnabled: boolean;
+    expPreVtlnWarp: number;
 
     embedders: ModelInfoDict;
     pitchExtractors: ModelInfoDict;
@@ -509,6 +525,14 @@ export const DefaultServerSetting: ServerInfo = {
     formantProfilePitchOffset: 0.0,
     formantProfilePitchMode: "speech",
     formantProfileFormantShift: 0.0,
+
+    expFeatAlignEnabled: false,
+    expFeatAlignStrength: 0.35,
+    expF0VarMatchEnabled: false,
+    expF0VarMatchDamping: 0.5,
+    expIndexVoicedBoost: false,
+    expPreVtlnEnabled: false,
+    expPreVtlnWarp: 1.0,
 
     gpus: [],
 

@@ -2,6 +2,7 @@ import json
 import logging
 import math
 import os
+from collections import OrderedDict
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import numpy as np
@@ -10,6 +11,67 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torchaudio import transforms as tat
+
+
+_VTLN_CACHE: Dict[tuple, Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = OrderedDict()
+_VTLN_CACHE_MAX_SIZE = 16
+
+
+def apply_stft_vtln(
+    audio: torch.Tensor, warp_factor: float, n_fft: int = 512, hop_length: int = 160
+) -> torch.Tensor:
+    """Apply a piecewise-linear spectral VTLN warp while retaining STFT phase."""
+    warp = float(warp_factor)
+    if abs(warp - 1.0) <= 1e-3 or audio.numel() < n_fft:
+        return audio
+    if audio.ndim not in (1, 2) or (audio.ndim == 2 and audio.shape[0] != 1):
+        raise ValueError("audio must have shape [L] or [1, L]")
+
+    original_shape, original_dtype = audio.shape, audio.dtype
+    signal = audio.reshape(-1).to(dtype=torch.float32)
+    length = signal.numel()
+    bins = n_fft // 2 + 1
+    cache_key = (int(n_fft), round(warp, 5), str(signal.device))
+    cached = _VTLN_CACHE.get(cache_key)
+    if cached is None:
+        window = torch.hann_window(n_fft, device=signal.device, dtype=torch.float32)
+        f_out = torch.linspace(0.0, 1.0, bins, device=signal.device, dtype=torch.float32)
+        f0 = 0.85
+        low_end = min(f0, warp * f0)
+        low_src = f_out / warp
+        source_at_knee = low_end / warp
+        high_src = source_at_knee + (f_out - low_end) * (1.0 - source_at_knee) / (1.0 - low_end)
+        f_src = torch.where(f_out <= low_end, low_src, high_src).clamp(0.0, 1.0)
+        src_pos = f_src * (bins - 1)
+        lower = torch.floor(src_pos).to(torch.long)
+        upper = torch.clamp(lower + 1, max=bins - 1)
+        frac = (src_pos - lower.to(dtype=src_pos.dtype)).unsqueeze(-1)
+        cached = (window, lower, upper, frac)
+        _VTLN_CACHE[cache_key] = cached
+        if len(_VTLN_CACHE) > _VTLN_CACHE_MAX_SIZE:
+            _VTLN_CACHE.pop(next(iter(_VTLN_CACHE)))
+    window, lower, upper, frac = cached
+    spectrum = torch.stft(
+        signal,
+        n_fft=n_fft,
+        hop_length=hop_length,
+        window=window,
+        center=True,
+        return_complex=True,
+    )
+
+    magnitude = spectrum.abs()
+    warped_magnitude = magnitude.index_select(0, lower) * (1.0 - frac) + magnitude.index_select(0, upper) * frac
+    warped_spectrum = spectrum * (warped_magnitude / magnitude.clamp_min(1e-8))
+    restored = torch.istft(
+        warped_spectrum,
+        n_fft=n_fft,
+        hop_length=hop_length,
+        window=window,
+        center=True,
+        length=length,
+    )
+    return restored.reshape(original_shape).to(dtype=original_dtype)
 
 
 class CausalPolyphaseResampler(nn.Module):
@@ -813,6 +875,8 @@ def map_f0_distribution(
     pitch_offset_semitones: float = 0.0,
     soft_margin_semitones: float = 4.0,
     pitch_mode: str = "speech",
+    var_match_enabled: bool = False,
+    var_match_damping: float = 0.5,
 ) -> torch.Tensor:
     """
     Map voiced F0 frames from source log2 center into target speaker's log2
@@ -823,15 +887,12 @@ def map_f0_distribution(
       to 1.0, and disables soft-compression so musical intervals stay in tune.
     Unvoiced frames (f0 <= 0) remain 0.
     """
-    del src_log2_std, tgt_log2_std
     if f0.numel() == 0 or src_log2_mean <= 0.0 or tgt_log2_mean <= 0.0:
         return f0
 
     orig_dtype = f0.dtype
     f0_f32 = f0.float()
     voiced_mask = f0_f32 > 0.0
-    if not torch.any(voiced_mask):
-        return f0
 
     mode = "singing" if str(pitch_mode).strip().lower() == "singing" else "speech"
     offset_oct = float(pitch_offset_semitones) / 12.0
@@ -841,7 +902,18 @@ def map_f0_distribution(
         shift_oct = round((float(tgt_log2_mean) - float(src_log2_mean)) * 12.0) / 12.0
         soft_mapped = log2_in + shift_oct + offset_oct
     else:
-        scale = max(0.30, min(1.50, float(pitch_scale)))
+        if (
+            var_match_enabled
+            and src_log2_std > 0.02
+            and tgt_log2_std > 0.02
+            and var_match_damping > 0.0
+        ):
+            ratio = max(0.5, min(2.0, float(tgt_log2_std) / float(src_log2_std)))
+            damping = max(0.0, min(1.0, float(var_match_damping)))
+            var_scale = 1.0 + damping * (ratio - 1.0)
+            scale = max(0.30, min(1.80, float(pitch_scale) * var_scale))
+        else:
+            scale = max(0.30, min(1.50, float(pitch_scale)))
         tgt_center = float(tgt_log2_mean) + offset_oct
         mapped = tgt_center + scale * (log2_in - float(src_log2_mean))
 

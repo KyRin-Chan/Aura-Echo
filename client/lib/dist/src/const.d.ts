@@ -161,6 +161,13 @@ export declare const ServerSettingKey: {
     readonly formantProfilePitchOffset: "formantProfilePitchOffset";
     readonly formantProfilePitchMode: "formantProfilePitchMode";
     readonly formantProfileFormantShift: "formantProfileFormantShift";
+    readonly expFeatAlignEnabled: "expFeatAlignEnabled";
+    readonly expFeatAlignStrength: "expFeatAlignStrength";
+    readonly expF0VarMatchEnabled: "expF0VarMatchEnabled";
+    readonly expF0VarMatchDamping: "expF0VarMatchDamping";
+    readonly expIndexVoicedBoost: "expIndexVoicedBoost";
+    readonly expPreVtlnEnabled: "expPreVtlnEnabled";
+    readonly expPreVtlnWarp: "expPreVtlnWarp";
     readonly embedders: "embedders";
     readonly pitchExtractors: "pitchExtractors";
 };
@@ -252,6 +259,13 @@ export type VoiceChangerServerSetting = {
     formantProfilePitchOffset: number;
     formantProfilePitchMode: string;
     formantProfileFormantShift: number;
+    expFeatAlignEnabled: boolean;
+    expFeatAlignStrength: number;
+    expF0VarMatchEnabled: boolean;
+    expF0VarMatchDamping: number;
+    expIndexVoicedBoost: boolean;
+    expPreVtlnEnabled: boolean;
+    expPreVtlnWarp: number;
     embedders: ModelInfoDict;
     pitchExtractors: ModelInfoDict;
 };

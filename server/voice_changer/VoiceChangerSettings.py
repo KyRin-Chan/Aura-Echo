@@ -101,6 +101,14 @@ class VoiceChangerSettings:
     _useTensorRT: int = 0
     _useCudaGraph: int = 0
 
+    _expFeatAlignEnabled: bool = False
+    _expFeatAlignStrength: float = 0.35
+    _expF0VarMatchEnabled: bool = False
+    _expF0VarMatchDamping: float = 0.5
+    _expIndexVoicedBoost: bool = False
+    _expPreVtlnEnabled: bool = False
+    _expPreVtlnWarp: float = 1.0
+
     _passThrough: bool = False
     _recordIO: int = 0
 
@@ -245,6 +253,71 @@ class VoiceChangerSettings:
     @useCudaGraph.setter
     def useCudaGraph(self, enable: str):
         self._useCudaGraph = int(enable)
+
+    @property
+    def expFeatAlignEnabled(self) -> bool:
+        return self._expFeatAlignEnabled
+
+    @expFeatAlignEnabled.setter
+    def expFeatAlignEnabled(self, val: Any):
+        self._expFeatAlignEnabled = _parse_bool(val)
+
+    @property
+    def expFeatAlignStrength(self) -> float:
+        return self._expFeatAlignStrength
+
+    @expFeatAlignStrength.setter
+    def expFeatAlignStrength(self, val: Any):
+        try:
+            self._expFeatAlignStrength = max(0.0, min(1.0, float(val)))
+        except (ValueError, TypeError):
+            pass
+
+    @property
+    def expF0VarMatchEnabled(self) -> bool:
+        return self._expF0VarMatchEnabled
+
+    @expF0VarMatchEnabled.setter
+    def expF0VarMatchEnabled(self, val: Any):
+        self._expF0VarMatchEnabled = _parse_bool(val)
+
+    @property
+    def expF0VarMatchDamping(self) -> float:
+        return self._expF0VarMatchDamping
+
+    @expF0VarMatchDamping.setter
+    def expF0VarMatchDamping(self, val: Any):
+        try:
+            self._expF0VarMatchDamping = max(0.0, min(1.0, float(val)))
+        except (ValueError, TypeError):
+            pass
+
+    @property
+    def expIndexVoicedBoost(self) -> bool:
+        return self._expIndexVoicedBoost
+
+    @expIndexVoicedBoost.setter
+    def expIndexVoicedBoost(self, val: Any):
+        self._expIndexVoicedBoost = _parse_bool(val)
+
+    @property
+    def expPreVtlnEnabled(self) -> bool:
+        return self._expPreVtlnEnabled
+
+    @expPreVtlnEnabled.setter
+    def expPreVtlnEnabled(self, val: Any):
+        self._expPreVtlnEnabled = _parse_bool(val)
+
+    @property
+    def expPreVtlnWarp(self) -> float:
+        return self._expPreVtlnWarp
+
+    @expPreVtlnWarp.setter
+    def expPreVtlnWarp(self, val: Any):
+        try:
+            self._expPreVtlnWarp = max(0.80, min(1.25, float(val)))
+        except (ValueError, TypeError):
+            pass
 
     # Server Audio settings
     _serverAudioStated: int = 0

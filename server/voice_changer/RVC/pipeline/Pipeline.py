@@ -13,7 +13,7 @@ import torch.nn.functional as F
 
 from const import F0_MEL_MIN, F0_MEL_MAX, HUBERT_SAMPLE_RATE, WINDOW_SIZE
 from voice_changer.audio_effects.AudioEffectsManager import AudioEffectsManager
-from voice_changer.common.AudioDSP import ReflectKaiserResampler, map_f0_distribution
+from voice_changer.common.AudioDSP import ReflectKaiserResampler, apply_stft_vtln, map_f0_distribution
 from voice_changer.common.TorchUtils import StaticCUDAGraphRunner, circular_write
 from voice_changer.common.deviceManager.DeviceManager import DeviceManager
 from voice_changer.embedder.Embedder import Embedder
@@ -140,6 +140,11 @@ class Pipeline:
         self._online_src_log2_ema: Optional[float] = None
         self._online_src_voiced_frames: int = 0
         self._online_src_cfg_key: Optional[tuple] = None
+        self._feat_align_tgt_mean: Optional[torch.Tensor] = None
+        self._feat_align_tgt_std: Optional[torch.Tensor] = None
+        self._feat_align_src_mean: Optional[torch.Tensor] = None
+        self._feat_align_src_var: Optional[torch.Tensor] = None
+        self._feat_align_initialized: Optional[torch.Tensor] = None
 
         # Share external AudioEffectsManager when provided (used for autoTune parameters)
         if audio_effects_manager is not None:
@@ -200,6 +205,11 @@ class Pipeline:
         self._formant_resamplers.clear()
         self.index = None
         self.index_reconstruct = None
+        self._feat_align_tgt_mean = None
+        self._feat_align_tgt_std = None
+        self._feat_align_src_mean = None
+        self._feat_align_src_var = None
+        self._feat_align_initialized = None
         self.big_npy = None
         self.embedder = None
         self.pitchExtractor = None
@@ -471,6 +481,8 @@ class Pipeline:
         tail_frames: int = 0,
         formant_pitch_comp: float = 0.0,
         left_trim_frames: int = 0,
+        var_match_enabled: bool = False,
+        var_match_damping: float = 0.5,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if getattr(self.pitchExtractor, "type", "") in ("rmvpe_fcpe", "hpa_rmvpe_fcpe") and hasattr(
             self.pitchExtractor, "extract_with_confidence"
@@ -564,6 +576,8 @@ class Pipeline:
                     pitch_scale=float(pitch_dist_cfg.get("pitch_scale", 1.0)),
                     pitch_offset_semitones=float(pitch_dist_cfg.get("pitch_offset", 0.0)) - float(formant_pitch_comp),
                     pitch_mode=pitch_mode,
+                    var_match_enabled=var_match_enabled,
+                    var_match_damping=var_match_damping,
                 )
             else:
                 f0 = f0 * (2 ** (f0_up_key / 12))
@@ -781,6 +795,93 @@ class Pipeline:
         self._prev_index_delta_raw = None
         self._prev_index_gate = None
         self._prev_index_guide = None
+        self._feat_align_tgt_mean = None
+        self._feat_align_tgt_std = None
+        self._feat_align_src_mean = None
+        self._feat_align_src_var = None
+        self._feat_align_initialized = None
+
+    def _ensure_feat_align_target_stats(
+        self, channels: int, device: torch.device
+    ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        bank = self.index_reconstruct
+        if bank is None or bank.ndim != 2 or int(bank.shape[1]) != int(channels) or bank.shape[0] == 0:
+            return None, None
+        cached_mean = self._feat_align_tgt_mean
+        cached_std = self._feat_align_tgt_std
+        if (
+            cached_mean is None
+            or cached_std is None
+            or cached_mean.device != device
+            or cached_mean.shape != (1, 1, channels)
+        ):
+            bank_f32 = bank.detach().to(device=device, dtype=torch.float32)
+            mean = bank_f32.mean(dim=0)
+            std = torch.nan_to_num(bank_f32.std(dim=0), nan=1e-4, posinf=1e-4, neginf=1e-4).clamp(min=1e-4)
+            self._feat_align_tgt_mean = mean.reshape(1, 1, channels)
+            self._feat_align_tgt_std = std.reshape(1, 1, channels)
+            self._feat_align_src_mean = None
+            self._feat_align_src_var = None
+            self._feat_align_initialized = None
+        return self._feat_align_tgt_mean, self._feat_align_tgt_std
+
+    def _apply_feature_alignment(
+        self, feats: torch.Tensor, pitchf: torch.Tensor | None, strength: float
+    ) -> torch.Tensor:
+        if feats.ndim != 3 or feats.shape[0] != 1 or feats.shape[1] == 0:
+            return feats
+        _, frames, channels = feats.shape
+        feats_f32 = feats.float()
+        if pitchf is not None and pitchf.numel() > 0:
+            voiced = (pitchf.reshape(-1).to(device=feats.device) > 0)[::2]
+            if voiced.numel() < frames:
+                voiced = F.pad(voiced, (0, frames - voiced.numel()), value=False)
+            voiced = voiced[:frames]
+            voiced_mask = voiced.to(dtype=torch.float32).reshape(1, frames, 1)
+        else:
+            frame_norm = torch.linalg.vector_norm(feats_f32, ord=2, dim=-1, keepdim=True)
+            voiced_mask = (frame_norm > frame_norm.mean() * 0.2).to(dtype=torch.float32)
+
+        tgt_mean, tgt_std = self._ensure_feat_align_target_stats(channels, feats.device)
+        if tgt_mean is None or tgt_std is None:
+            return feats
+        count = voiced_mask.sum(dim=1, keepdim=True)
+        denom = count.clamp_min(1.0)
+        block_mean = (feats_f32 * voiced_mask).sum(dim=1, keepdim=True) / denom
+        diff = feats_f32 - block_mean
+        block_var = (diff * diff * voiced_mask).sum(dim=1, keepdim=True) / denom
+        valid = count >= 2.0
+
+        src_mean = getattr(self, "_feat_align_src_mean", None)
+        src_var = getattr(self, "_feat_align_src_var", None)
+        init_state = getattr(self, "_feat_align_initialized", None)
+        if (
+            src_mean is None
+            or src_var is None
+            or init_state is None
+            or src_mean.device != feats.device
+            or src_var.device != feats.device
+            or init_state.device != feats.device
+        ):
+            src_mean = torch.zeros((1, 1, channels), device=feats.device, dtype=torch.float32)
+            src_var = torch.zeros_like(src_mean)
+            init_state = torch.zeros((1, 1, 1), device=feats.device, dtype=torch.bool)
+
+        momentum = 0.08
+        first_init = (~init_state) & valid
+        ema_update = init_state & valid
+        ema_mean = (1.0 - momentum) * src_mean + momentum * block_mean
+        ema_var = (1.0 - momentum) * src_var + momentum * block_var
+        new_mean = torch.where(first_init, block_mean, torch.where(ema_update, ema_mean, src_mean))
+        new_var = torch.where(first_init, block_var, torch.where(ema_update, ema_var, src_var))
+        self._feat_align_src_mean = new_mean.detach()
+        self._feat_align_src_var = new_var.detach()
+        self._feat_align_initialized = (init_state | valid).detach()
+
+        aligned = (feats_f32 - new_mean) * torch.rsqrt(new_var + 1e-4) * tgt_std + tgt_mean
+        apply_mask = voiced_mask * ema_update.to(dtype=torch.float32)
+        out = feats_f32 + float(strength) * apply_mask * (aligned - feats_f32)
+        return out.to(dtype=feats.dtype)
 
     def _get_index_prep_graph_runner(self, like: torch.Tensor):
         if like.device.type != "cuda" or not DeviceManager.get_instance().use_cuda_graph():
@@ -828,13 +929,18 @@ class Pipeline:
         gate_strength_t: torch.Tensor,
         index_smooth_t: torch.Tensor,
         top_k_t: torch.Tensor,
-        skip_offset: int,
-        audio_feats_len: int,
-        pitch_hop_frames: int,
-        use_f0: bool,
-        search_device: str,
+        *core_args,
     ):
         """Tensor-only index retrieval, temporal smoothing, protection and feature fusion."""
+        # Accept the legacy private call shape used by existing graph tests, plus the
+        # extra tensor input used by the voiced-boost graph path.
+        if len(core_args) == 5:
+            voiced_boost_t = None
+            skip_offset, audio_feats_len, pitch_hop_frames, use_f0, search_device = core_args
+        elif len(core_args) == 6:
+            voiced_boost_t, skip_offset, audio_feats_len, pitch_hop_frames, use_f0, search_device = core_args
+        else:
+            raise TypeError("invalid index blend core arguments")
         feats_orig_slice = feats_in[0, skip_offset:]
         index_audio, index_gate = self._search_index_with_gate(
             feats_orig_slice.float(), top_k=top_k_t, gate_strength=gate_strength_t, search_device=search_device
@@ -883,6 +989,7 @@ class Pipeline:
 
             if use_f0:
                 conf_slice = out_conf[:, up_start:audio_feats_len].clamp(0.0, 1.0)
+                pitchf_slice = out_pitchf[:, up_start:audio_feats_len]
                 protect_blend = protect_t.to(dtype=out_feats.dtype) + (
                     1.0 - protect_t.to(dtype=out_feats.dtype)
                 ) * conf_slice
@@ -891,9 +998,18 @@ class Pipeline:
                 scale = protect_blend * fric_scale.to(dtype=out_feats.dtype)
             else:
                 scale = fric_scale.to(dtype=out_feats.dtype)
-            updated = out_feats[:, up_start:audio_feats_len, :] + delta_up * (
-                index_rate_t.to(dtype=out_feats.dtype) * scale
-            )
+            eff_rate = index_rate_t.to(dtype=out_feats.dtype)
+            if use_f0 and voiced_boost_t is not None:
+                voiced_flag = ((conf_slice > 0.5) | (pitchf_slice > 0.0)).to(
+                    dtype=out_feats.dtype
+                ).unsqueeze(-1)
+                base_rate = index_rate_t.to(dtype=out_feats.dtype)
+                boosted_rate = torch.clamp(base_rate * 1.25, max=1.0)
+                eff_rate = base_rate + voiced_boost_t.to(dtype=out_feats.dtype) * voiced_flag * (
+                    boosted_rate - base_rate
+                )
+            effective_scale = eff_rate * scale
+            updated = out_feats[:, up_start:audio_feats_len, :] + delta_up * effective_scale
             out_feats[:, up_start:audio_feats_len, :] = updated
         return out_feats, out_pitch, out_pitchf, out_conf, delta_raw_unsmoothed, guide_seq, index_gate
 
@@ -1358,6 +1474,13 @@ class Pipeline:
         index_smooth: float = 0.35,
         index_search_device: str = "auto",
         hop_frames_exact: Optional[float] = None,
+        exp_feat_align_enabled: bool = False,
+        exp_feat_align_strength: float = 0.35,
+        exp_f0_var_match_enabled: bool = False,
+        exp_f0_var_match_damping: float = 0.5,
+        exp_index_voiced_boost: bool = False,
+        exp_pre_vtln_enabled: bool = False,
+        exp_pre_vtln_warp: float = 1.0,
     ) -> torch.Tensor:
         with Timer2("Pipeline-Exec", False) as t:
             assert audio.dim() == 1, audio.dim()
@@ -1388,12 +1511,18 @@ class Pipeline:
                         pass
                     if self._embedder_stream is not None:
                         with torch.cuda.stream(self._embedder_stream):
+                            audio_for_emb = audio
+                            if exp_pre_vtln_enabled and abs(float(exp_pre_vtln_warp) - 1.0) > 1e-3:
+                                audio_for_emb = apply_stft_vtln(audio, float(exp_pre_vtln_warp))
+                            worker_audio_emb = audio_for_emb.to(dtype=self.dtype).view(1, -1)
                             return self.embedder.extract_features(
-                                audio_emb, embOutputLayer, useFinalProj
+                                worker_audio_emb, embOutputLayer, useFinalProj
                             )
-                    return self.embedder.extract_features(
-                        audio_emb, embOutputLayer, useFinalProj
-                    )
+                    audio_for_emb = audio
+                    if exp_pre_vtln_enabled and abs(float(exp_pre_vtln_warp) - 1.0) > 1e-3:
+                        audio_for_emb = apply_stft_vtln(audio, float(exp_pre_vtln_warp))
+                    worker_audio_emb = audio_for_emb.to(dtype=self.dtype).view(1, -1)
+                    return self.embedder.extract_features(worker_audio_emb, embOutputLayer, useFinalProj)
 
                 if self._embedder_stream is not None:
                     self._embedder_stream.wait_stream(torch.cuda.current_stream(self.device))
@@ -1425,6 +1554,8 @@ class Pipeline:
                                 tail_frames=tail_frames,
                                 formant_pitch_comp=formant_pitch_comp,
                                 left_trim_frames=guard_frames,
+                                var_match_enabled=exp_f0_var_match_enabled,
+                                var_match_damping=exp_f0_var_match_damping,
                             )
                         cur.wait_stream(self._pitch_stream)
                     else:
@@ -1442,6 +1573,8 @@ class Pipeline:
                             tail_frames=tail_frames,
                             formant_pitch_comp=formant_pitch_comp,
                             left_trim_frames=guard_frames,
+                            var_match_enabled=exp_f0_var_match_enabled,
+                            var_match_damping=exp_f0_var_match_damping,
                         )
                     pitch_ok = True
                 finally:
@@ -1461,9 +1594,15 @@ class Pipeline:
                                 pass
             else:
                 pitch, pitchf, voicing_conf = None, None, None
+                audio_for_emb = audio
+                if exp_pre_vtln_enabled and abs(float(exp_pre_vtln_warp) - 1.0) > 1e-3:
+                    audio_for_emb = apply_stft_vtln(audio, float(exp_pre_vtln_warp))
+                audio_emb = audio_for_emb.to(dtype=self.dtype).view(1, -1)
                 feats = self.embedder.extract_features(audio_emb, embOutputLayer, useFinalProj)
 
             feats = torch.cat((feats, feats[:, -1:, :]), 1)
+            if exp_feat_align_enabled and exp_feat_align_strength > 0.0:
+                feats = self._apply_feature_alignment(feats, pitchf, float(exp_feat_align_strength))
             t.record("extract-pitch-and-feats")
 
             def _run_infer_stage(
@@ -1503,6 +1642,9 @@ class Pipeline:
                         gate_strength_t = self._get_index_scalar_tensor("index_gate_strength", index_gate_strength, feats_in)
                         index_smooth_t = self._get_index_scalar_tensor("index_smooth", index_smooth, feats_in)
                         top_k_t = self._get_index_scalar_tensor("top_k", index_top_k, feats_in)
+                        voiced_boost_t = self._get_index_scalar_tensor(
+                            "exp_index_voiced_boost", 1.0 if exp_index_voiced_boost else 0.0, feats_in
+                        )
                         pitch_arg = pitch_in if pitch_in is not None else feats_in.new_empty((0,))
                         pitchf_arg = pitchf_in if pitchf_in is not None else feats_in.new_empty((0,))
                         conf_arg = voicing_conf_in if voicing_conf_in is not None else feats_in.new_empty((0,))
@@ -1520,6 +1662,7 @@ class Pipeline:
                             gate_strength_t,
                             index_smooth_t,
                             top_k_t,
+                            voiced_boost_t,
                         )
                         core_scalars = (
                             skip_offset,
@@ -1588,32 +1731,38 @@ class Pipeline:
                         up_start = skip_offset * 2
                         rem = audio_feats_len - up_start
                         fric_scale = self._compute_fricative_index_scale(audio, up_start, audio_feats_len)
-                        if self.use_f0 and protect < 0.5:
-                            delta = delta_raw.unsqueeze(0)
-                            feats_in = self._upscale(feats_in)[:, :audio_feats_len, :]
+                        if self.use_f0:
                             pitch_in = pitch_in[:, -audio_feats_len:]
                             pitchf_in = pitchf_in[:, -audio_feats_len:]
                             voicing_conf_in = voicing_conf_in[:, -audio_feats_len:]
-                            if rem > 0:
-                                delta_up = self._upscale(delta)[:, :rem, :]
-                                conf_slice = voicing_conf_in[:, up_start:audio_feats_len].clamp(0.0, 1.0)
-                                pitchff = (protect + (1.0 - protect) * conf_slice).to(dtype=feats_in.dtype).unsqueeze(-1)
-                                if fric_scale is not None:
-                                    pitchff = pitchff * fric_scale.to(dtype=feats_in.dtype)
-                                feats_in[:, up_start:audio_feats_len, :] += delta_up * (index_rate * pitchff)
-                        elif fric_scale is not None and rem > 0:
-                            feats_in = self._upscale(feats_in)[:, :audio_feats_len, :]
+                        feats_in = self._upscale(feats_in)[:, :audio_feats_len, :]
+                        if rem > 0:
                             delta_up = self._upscale(delta_raw.unsqueeze(0))[:, :rem, :]
-                            feats_in[:, up_start:audio_feats_len, :] += delta_up * (index_rate * fric_scale.to(dtype=feats_in.dtype))
-                            if self.use_f0:
-                                pitch_in = pitch_in[:, -audio_feats_len:]
-                                pitchf_in = pitchf_in[:, -audio_feats_len:]
-                        else:
-                            feats_in[0, skip_offset:] = feats_orig_slice + delta_raw * index_rate
-                            feats_in = self._upscale(feats_in)[:, :audio_feats_len, :]
-                            if self.use_f0:
-                                pitch_in = pitch_in[:, -audio_feats_len:]
-                                pitchf_in = pitchf_in[:, -audio_feats_len:]
+                            effective_scale = torch.full(
+                                (1, rem, 1), index_rate, device=feats_in.device, dtype=feats_in.dtype
+                            )
+                            if self.use_f0 and protect < 0.5:
+                                conf_slice = voicing_conf_in[:, up_start:audio_feats_len].clamp(0.0, 1.0)
+                                effective_scale = effective_scale * (
+                                    protect + (1.0 - protect) * conf_slice
+                                ).to(dtype=feats_in.dtype).unsqueeze(-1)
+                            if fric_scale is not None:
+                                effective_scale = effective_scale * fric_scale.to(dtype=feats_in.dtype)
+                            if self.use_f0 and exp_index_voiced_boost:
+                                conf_slice = voicing_conf_in[:, up_start:audio_feats_len].clamp(0.0, 1.0)
+                                pitchf_slice = pitchf_in[:, up_start:audio_feats_len]
+                                voiced_flag = (conf_slice > 0.5) | (pitchf_slice > 0.0)
+                                boosted_rate = min(1.0, index_rate * 1.25)
+                                frame_rate = torch.where(
+                                    voiced_flag,
+                                    torch.full_like(conf_slice, boosted_rate),
+                                    torch.full_like(conf_slice, index_rate),
+                                ).unsqueeze(-1)
+                                effective_scale = effective_scale * frame_rate
+                            feats_in[:, up_start:audio_feats_len, :] += delta_up * effective_scale
+                        if self.use_f0:
+                            pitch_in = pitch_in[:, -audio_feats_len:]
+                            pitchf_in = pitchf_in[:, -audio_feats_len:]
                 else:
                     self.reset_index_state()
                     feats_in = self._upscale(feats_in)[:, :audio_feats_len, :]

@@ -623,6 +623,147 @@ function SettingsView(): JSX.Element {
         </div>
       </div>
 
+      <div>
+        <h3 className="text-sm font-bold uppercase tracking-wider text-primary mb-3 pl-1">
+          {t('settingsGroupExperimental')}
+        </h3>
+        <div className="bg-surface-container-low p-4 rounded-lg border border-outline-variant space-y-3.5">
+          <p className="pl-1 text-[11px] text-on-surface-variant/75 leading-snug">
+            {t('experimentalSettingsHint')}
+          </p>
+
+          <div className="space-y-1.5">
+            <MD3Switch
+              checked={appState.serverSetting.serverSetting.expFeatAlignEnabled}
+              onChange={async (enabled) => {
+                await appState.serverSetting.updateServerSettings({
+                  ...appState.serverSetting.serverSetting,
+                  expFeatAlignEnabled: enabled
+                });
+              }}
+              label={t('expFeatAlignEnabledLabel')}
+            />
+            <p className="pl-1 text-[11px] text-on-surface-variant/75 leading-snug">
+              {t('expFeatAlignEnabledDesc')}
+            </p>
+            <div className="pt-1">
+              <p className="pl-1 mb-1 text-xs font-medium text-on-surface">{t('expFeatAlignStrengthLabel')}</p>
+              <MD3Slider
+                id="expFeatAlignStrength"
+                min={0}
+                max={1}
+                step={0.05}
+                value={appState.serverSetting.serverSetting.expFeatAlignStrength}
+                onChange={async (value) => {
+                  await appState.serverSetting.updateServerSettings({
+                    ...appState.serverSetting.serverSetting,
+                    expFeatAlignStrength: value
+                  });
+                }}
+                disabled={!appState.serverSetting.serverSetting.expFeatAlignEnabled}
+                showValue
+                valueFormatter={(value) => `${Math.round(value * 100)}%`}
+              />
+              <p className="pl-1 mt-1 text-[11px] text-on-surface-variant/75 leading-snug">
+                {t('expFeatAlignStrengthDesc')}
+              </p>
+            </div>
+          </div>
+
+          <div className="pt-2 border-t border-outline-variant/40 space-y-1.5">
+            <MD3Switch
+              checked={appState.serverSetting.serverSetting.expF0VarMatchEnabled}
+              onChange={async (enabled) => {
+                await appState.serverSetting.updateServerSettings({
+                  ...appState.serverSetting.serverSetting,
+                  expF0VarMatchEnabled: enabled
+                });
+              }}
+              label={t('expF0VarMatchEnabledLabel')}
+            />
+            <p className="pl-1 text-[11px] text-on-surface-variant/75 leading-snug">
+              {t('expF0VarMatchEnabledDesc')}
+            </p>
+            <div className="pt-1">
+              <p className="pl-1 mb-1 text-xs font-medium text-on-surface">{t('expF0VarMatchDampingLabel')}</p>
+              <MD3Slider
+                id="expF0VarMatchDamping"
+                min={0}
+                max={1}
+                step={0.05}
+                value={appState.serverSetting.serverSetting.expF0VarMatchDamping}
+                onChange={async (value) => {
+                  await appState.serverSetting.updateServerSettings({
+                    ...appState.serverSetting.serverSetting,
+                    expF0VarMatchDamping: value
+                  });
+                }}
+                disabled={!appState.serverSetting.serverSetting.expF0VarMatchEnabled}
+                showValue
+                valueFormatter={(value) => `${Math.round(value * 100)}%`}
+              />
+              <p className="pl-1 mt-1 text-[11px] text-on-surface-variant/75 leading-snug">
+                {t('expF0VarMatchDampingDesc')}
+              </p>
+            </div>
+          </div>
+
+          <div className="pt-2 border-t border-outline-variant/40 space-y-1.5">
+            <MD3Switch
+              checked={appState.serverSetting.serverSetting.expIndexVoicedBoost}
+              onChange={async (enabled) => {
+                await appState.serverSetting.updateServerSettings({
+                  ...appState.serverSetting.serverSetting,
+                  expIndexVoicedBoost: enabled
+                });
+              }}
+              label={t('expIndexVoicedBoostLabel')}
+            />
+            <p className="pl-1 text-[11px] text-on-surface-variant/75 leading-snug">
+              {t('expIndexVoicedBoostDesc')}
+            </p>
+          </div>
+
+          <div className="pt-2 border-t border-outline-variant/40 space-y-1.5">
+            <MD3Switch
+              checked={appState.serverSetting.serverSetting.expPreVtlnEnabled}
+              onChange={async (enabled) => {
+                await appState.serverSetting.updateServerSettings({
+                  ...appState.serverSetting.serverSetting,
+                  expPreVtlnEnabled: enabled
+                });
+              }}
+              label={t('expPreVtlnEnabledLabel')}
+            />
+            <p className="pl-1 text-[11px] text-on-surface-variant/75 leading-snug">
+              {t('expPreVtlnEnabledDesc')}
+            </p>
+            <div className="pt-1">
+              <p className="pl-1 mb-1 text-xs font-medium text-on-surface">{t('expPreVtlnWarpLabel')}</p>
+              <MD3Slider
+                id="expPreVtlnWarp"
+                min={0.80}
+                max={1.25}
+                step={0.01}
+                value={appState.serverSetting.serverSetting.expPreVtlnWarp}
+                onChange={async (value) => {
+                  await appState.serverSetting.updateServerSettings({
+                    ...appState.serverSetting.serverSetting,
+                    expPreVtlnWarp: value
+                  });
+                }}
+                disabled={!appState.serverSetting.serverSetting.expPreVtlnEnabled}
+                showValue
+                valueFormatter={(value) => value.toFixed(2)}
+              />
+              <p className="pl-1 mt-1 text-[11px] text-on-surface-variant/75 leading-snug">
+                {t('expPreVtlnWarpDesc')}
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div className="border border-error/30 p-4 rounded-xl bg-error/5 space-y-4">
         {/* Title */}
         <div className="flex items-center text-error text-xs font-bold uppercase tracking-wider pb-2 border-b border-error/10">

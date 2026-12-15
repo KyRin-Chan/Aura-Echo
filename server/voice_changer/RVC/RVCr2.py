@@ -715,6 +715,13 @@ class RVCr2(VoiceChangerModel):
                     exec_kwargs["index_gate_strength"] = float(getattr(self.settings, "indexGateStrength", 1.0))
                     exec_kwargs["index_smooth"] = float(getattr(self.settings, "indexSmooth", 0.35))
                     exec_kwargs["index_search_device"] = str(getattr(self.settings, "indexSearchDevice", "auto"))
+                    exec_kwargs["exp_feat_align_enabled"] = self.settings.expFeatAlignEnabled
+                    exec_kwargs["exp_feat_align_strength"] = self.settings.expFeatAlignStrength
+                    exec_kwargs["exp_f0_var_match_enabled"] = self.settings.expF0VarMatchEnabled
+                    exec_kwargs["exp_f0_var_match_damping"] = self.settings.expF0VarMatchDamping
+                    exec_kwargs["exp_index_voiced_boost"] = self.settings.expIndexVoicedBoost
+                    exec_kwargs["exp_pre_vtln_enabled"] = self.settings.expPreVtlnEnabled
+                    exec_kwargs["exp_pre_vtln_warp"] = self.settings.expPreVtlnWarp
 
                 audio_model = self.pipeline.exec(
                     self.settings.dstId,
@@ -956,6 +963,13 @@ class RVCr2(VoiceChangerModel):
                 "index_smooth": float(getattr(self.settings, "indexSmooth", 0.35)),
                 "index_search_device": str(getattr(self.settings, "indexSearchDevice", "auto")),
                 "hop_frames_exact": float(audio_in_16k.shape[0]) / float(WINDOW_SIZE),
+                "exp_feat_align_enabled": self.settings.expFeatAlignEnabled,
+                "exp_feat_align_strength": self.settings.expFeatAlignStrength,
+                "exp_f0_var_match_enabled": self.settings.expF0VarMatchEnabled,
+                "exp_f0_var_match_damping": self.settings.expF0VarMatchDamping,
+                "exp_index_voiced_boost": self.settings.expIndexVoicedBoost,
+                "exp_pre_vtln_enabled": self.settings.expPreVtlnEnabled,
+                "exp_pre_vtln_warp": self.settings.expPreVtlnWarp,
             }
             if is_native_pipeline
             else {}
