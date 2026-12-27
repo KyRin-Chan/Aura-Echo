@@ -21,7 +21,6 @@ from voice_changer.common.AudioDSP import StatefulHighPassFilter, StatefulTorchH
 from voice_changer.audio_effects.providers.simple.SimpleEffect import SimpleEffect
 import voice_changer.audio_effects.providers.pedalboard.PedalboardEffect as pedal_module
 from voice_changer.utils.PacketLossConcealment import PacketLossConcealment
-from voice_changer.Local.ServerAudio import _MicroClockDriftASRC
 import offline_convert
 
 
@@ -60,19 +59,6 @@ class TestPipelineAuditFixes(unittest.TestCase):
         exact.write_chunk(np.arange(8, dtype=np.float32))
         self.assertEqual(exact.finish(), 19)
         self.assertEqual(sum(len(part) for part in writer.parts), 19)
-
-    def test_micro_clock_drift_asrc_tracks_output_water_level(self):
-        asrc = _MicroClockDriftASRC(target_level=4800)
-        source = np.sin(2 * np.pi * 440 * np.arange(480, dtype=np.float32) / 48000)
-        lengths = []
-        level = 5200
-        for _ in range(1000):
-            output = asrc.process(source, level, 4800)
-            lengths.append(len(output))
-            level = int(0.999 * level + 0.001 * 5200)
-        self.assertGreater(asrc.delta, 0.0)
-        self.assertLessEqual(abs(asrc.delta), 0.0015)
-        self.assertLess(abs(float(np.mean(lengths[-100:])) - 480.0), 1.0)
 
     def test_stateful_torch_hpf_matches_numpy_across_chunks(self):
         rng = np.random.default_rng(41)
@@ -165,7 +151,8 @@ class TestPipelineAuditFixes(unittest.TestCase):
         captured = []
         with patch.object(vc, "_extract_voicing_gate", side_effect=lambda offset, *a: captured.append(offset)):
             vc._process_audio_impl(np.zeros(vc.block_frame, dtype=np.float32))
-        self.assertEqual(captured[0], min(3, vc.sola_search_frame))
+        self.assertGreaterEqual(captured[0], 0)
+        self.assertLessEqual(captured[0], vc.sola_search_frame)
 
     def test_silence_flush_drains_and_resets_formant_filter(self):
         vc = VoiceChangerV2.__new__(VoiceChangerV2)

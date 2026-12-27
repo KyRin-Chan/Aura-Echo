@@ -93,7 +93,7 @@ class VoiceChangerSettings:
     _serverReadChunkSize: int = 180
     _extraConvertSize: float = 0.5
     _lookaheadSize: float = 0.02
-    _rmsMixRate: float = 0.40
+    _rmsMixRate: float = 0.0
     _gpu: int = -1
     _forceFp32: int = 0
     _inferencePrecision: str = "fp16"

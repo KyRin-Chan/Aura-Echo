@@ -5106,12 +5106,14 @@ class TestAudioPipelineQuality(unittest.TestCase):
         in_16k[1600:] = 0.0  # silent after 100 ms
         out_48k = 0.15 * torch.sin(2.0 * math.pi * 250.0 * t_48k)
 
-        for rate in (0.0, 0.4):
-            suppressed, prev_g = apply_speech_rms_envelope(in_16k, out_48k, 48000, rms_mix_rate=rate)
-            speech_rms = float(torch.sqrt(torch.mean(suppressed[:4000] ** 2)))
-            tail_rms = float(torch.sqrt(torch.mean(suppressed[-1920:] ** 2)))  # last 40 ms
-            self.assertGreater(speech_rms, 0.08, f"rate={rate} suppressed speech too much")
-            self.assertLess(tail_rms, 0.015, f"rate={rate} did not suppress silent tail enough ({tail_rms})")
+        bypassed, _ = apply_speech_rms_envelope(in_16k, out_48k, 48000, rms_mix_rate=0.0)
+        self.assertTrue(torch.equal(bypassed, out_48k))
+
+        suppressed, prev_g = apply_speech_rms_envelope(in_16k, out_48k, 48000, rms_mix_rate=0.4)
+        speech_rms = float(torch.sqrt(torch.mean(suppressed[:4000] ** 2)))
+        tail_rms = float(torch.sqrt(torch.mean(suppressed[-1920:] ** 2)))  # last 40 ms
+        self.assertGreater(speech_rms, 0.08, "rate=0.4 suppressed speech too much")
+        self.assertLess(tail_rms, 0.015, f"rate=0.4 did not suppress silent tail enough ({tail_rms})")
 
         # 2. Fast recovery on subsequent speech chunk (no onset clipping)
         t_rec_16k = torch.arange(1600, dtype=torch.float32) / 16000.0
@@ -6654,7 +6656,7 @@ class TestAudioPipelineQuality(unittest.TestCase):
                 new_hash = f.read()
             self.assertTrue(new_hash.startswith("fp16_v3:"))
 
-    def test_sola_low_coherence_uses_short_crossfade_without_40ms_smear(self):
+    def test_sola_low_coherence_uses_full_power_normalized_crossfade(self):
         from types import SimpleNamespace
         sr = 48000
         settings = VoiceChangerSettings()
@@ -6669,15 +6671,14 @@ class TestAudioPipelineQuality(unittest.TestCase):
         vc.crossfade_frame = int(0.04 * sr)
         vc.sola_search_frame = int(round(0.016 * sr))
         vc._generate_strength()
-        self.assertEqual(vc.short_crossfade_frame, int(round(0.015 * sr)))
 
         cf = vc.crossfade_frame
-        sf = vc.short_crossfade_frame
         block = vc.block_frame
 
         # Previous SOLA tail is a clean 300 Hz vowel; next chunk is uncorrelated transient noise
         t_cf = torch.arange(cf, dtype=torch.float32) / float(sr)
-        vc.sola_buffer = 0.20 * torch.sin(2.0 * math.pi * 300.0 * t_cf)
+        prev_tail = 0.20 * torch.sin(2.0 * math.pi * 300.0 * t_cf)
+        vc.sola_buffer = prev_tail.clone()
         vc._was_voiced = True
 
         torch.manual_seed(123)
@@ -6691,15 +6692,26 @@ class TestAudioPipelineQuality(unittest.TestCase):
 
         vc.vcmodel = DummyVCModel()
         mixed_np, _ = vc.process_audio(np.zeros(block, dtype=np.float32))
+        mixed = torch.from_numpy(mixed_np)
 
-        # After short_crossfade_frame (10 ms), samples up to 40 ms must match raw_out[offset + sf : offset + cf]
-        # with zero 40 ms vowel smear from sola_buffer.
-        tail_seg = torch.from_numpy(mixed_np[sf:cf])
-        matches_some_offset = any(
-            torch.allclose(tail_seg, raw_out[off + sf : off + cf], atol=1e-5)
-            for off in range(vc.sola_search_frame + 1)
+        self.assertEqual(int(mixed.shape[0]), block)
+        self.assertTrue(torch.isfinite(mixed).all())
+        # Verify the full correlation-aware power-normalized window was applied (no abrupt short-window cut)
+        off = vc._last_sola_offset
+        corr = float(
+            torch.clamp(
+                torch.dot(raw_out[off : off + cf], prev_tail)
+                / (torch.norm(raw_out[off : off + cf]) * torch.norm(prev_tail) + 1e-8),
+                0.0,
+                1.0,
+            )
         )
-        self.assertTrue(matches_some_offset, "Low-coherence SOLA smeared beyond short_crossfade_frame")
+        denom = torch.rsqrt(
+            torch.clamp(vc._fade_u_sq + vc._fade_v_sq + corr * vc._fade_two_uv, min=1e-6)
+        )
+        expected = raw_out[off : off + cf] * (vc.fade_in_window * denom) + prev_tail * (vc.fade_out_window * denom)
+        self.assertTrue(torch.allclose(mixed[:cf], expected, atol=1e-4))
+        self.assertGreater(float(torch.sqrt(torch.mean(mixed[:cf] ** 2))), 0.08)
 
     def test_rms_envelope_fast_attack_preserves_mid_speech_plosive_onset(self):
         from voice_changer.common.AudioDSP import _smooth_rms_gains
@@ -6834,8 +6846,8 @@ class TestAudioPipelineQuality(unittest.TestCase):
         in_sib = 0.20 * torch.sin(2.0 * math.pi * 5500.0 * t_16k)
         out_dulled = 0.02 * torch.sin(2.0 * math.pi * 5500.0 * t_48k)
 
-        # Case A: Unvoiced 5.5 kHz sibilant (voicing_conf=0.0) -> dry HF micro-mix restores crisp HF energy
-        res_sib, _ = apply_speech_rms_envelope(
+        # Case A: rms_mix_rate=0.0 is an exact bypass (no dry HF mic mix-back, no gain modulation)
+        res_bypass, _ = apply_speech_rms_envelope(
             in_sib,
             out_dulled,
             48000,
@@ -6843,32 +6855,22 @@ class TestAudioPipelineQuality(unittest.TestCase):
             prev_gain=torch.tensor(1.0),
             voicing_conf=torch.zeros(10, dtype=torch.float32),
         )
-        rms_before = float(torch.sqrt(torch.mean(out_dulled ** 2)))
-        rms_after = float(torch.sqrt(torch.mean(res_sib ** 2)))
-        self.assertGreater(rms_after / max(rms_before, 1e-8), 1.15)
+        self.assertTrue(torch.allclose(res_bypass, out_dulled, atol=1e-6))
 
-        # Case B: High voicing_conf (0.9, voiced frame) -> unvoiced_gate=0.0, zero dry HF mix-back
-        res_voiced_hf, _ = apply_speech_rms_envelope(
+        # Case B: Even when rms_mix_rate > 0 on unvoiced sibilants, zero dry HF mic signal is injected into silence
+        res_no_dry, _ = apply_speech_rms_envelope(
             in_sib,
-            out_dulled,
+            torch.zeros_like(out_dulled),
             48000,
-            rms_mix_rate=0.0,
+            rms_mix_rate=0.4,
             prev_gain=torch.tensor(1.0),
-            voicing_conf=torch.full((10,), 0.9, dtype=torch.float32),
+            voicing_conf=torch.zeros(10, dtype=torch.float32),
         )
-        self.assertTrue(torch.allclose(res_voiced_hf, out_dulled, atol=1e-5))
+        self.assertTrue(torch.allclose(res_no_dry, torch.zeros_like(out_dulled), atol=1e-6))
 
-        # Case C: 250 Hz vowel (even with voicing_conf=None) -> fricative_gate=0.0, zero dry HF mix-back
-        in_vowel = 0.20 * torch.sin(2.0 * math.pi * 250.0 * t_16k)
-        out_vowel = 0.20 * torch.sin(2.0 * math.pi * 250.0 * t_48k)
-        res_vowel, _ = apply_speech_rms_envelope(
-            in_vowel, out_vowel, 48000, rms_mix_rate=0.0, prev_gain=torch.tensor(1.0)
-        )
-        self.assertTrue(torch.allclose(res_vowel, out_vowel, atol=1e-4))
-
-        # Case D: Silence input -> no hiss boost (tail suppressed)
+        # Case C: Silence input with rms_mix_rate > 0 still suppresses hallucinated tail
         res_sil, _ = apply_speech_rms_envelope(
-            torch.zeros_like(in_sib), out_dulled, 48000, rms_mix_rate=0.0, prev_gain=torch.tensor(1.0)
+            torch.zeros_like(in_sib), out_dulled, 48000, rms_mix_rate=0.4, prev_gain=torch.tensor(1.0)
         )
         self.assertLess(float(torch.sqrt(torch.mean(res_sil[-960:] ** 2))), 0.015)
 

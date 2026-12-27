@@ -1734,7 +1734,7 @@ def apply_speech_rms_envelope(
     so sub-100 Hz mic rumble does not pump output gain.
     """
     mix = max(0.0, min(1.0, float(rms_mix_rate)))
-    if (mix <= 1e-4 and not suppress_silence_tail) or audio_model.numel() == 0 or audio_in_16k.numel() == 0:
+    if mix <= 1e-4 or audio_model.numel() == 0 or audio_in_16k.numel() == 0:
         return audio_model, prev_gain
 
     orig_dtype = audio_model.dtype
@@ -1808,16 +1808,20 @@ def apply_speech_rms_envelope(
 
     # Smooth silence-tail cap: suppress model hallucinations when speech-band input drops into silence,
     # while relaxing suppression on quiet aspirated/sibilant initials rich in >3.5 kHz energy.
-    eff_in_rms = in_rms + 0.5 * in_hf_rms * fricative_gate
-    silence_factor = ((eff_in_rms - 0.0005) / (0.004 - 0.0005)).clamp(0.0, 1.0)
-    silence_ceil = silence_factor * silence_factor
-    raw_ratio = (in_rms / out_rms).clamp(0.0, 1.0)
-    quiet_cap = silence_ceil + (1.0 - silence_ceil) * raw_ratio
-    target_gains = torch.where(
-        (out_rms > 1e-4) & (silence_factor < 1.0),
-        torch.minimum(base_gain, quiet_cap),
-        base_gain,
-    )
+    if suppress_silence_tail:
+        eff_in_rms = in_rms + 0.5 * in_hf_rms * fricative_gate
+        silence_factor = ((eff_in_rms - 0.0005) / (0.004 - 0.0005)).clamp(0.0, 1.0)
+        silence_ceil = silence_factor * silence_factor
+        raw_ratio = (in_rms / out_rms).clamp(0.0, 1.0)
+        quiet_cap = silence_ceil + (1.0 - silence_ceil) * raw_ratio
+        target_gains = torch.where(
+            (out_rms > 1e-4) & (silence_factor < 1.0),
+            torch.minimum(base_gain, quiet_cap),
+            base_gain,
+        )
+    else:
+        silence_factor = torch.ones_like(in_rms)
+        target_gains = base_gain
 
     if prev_gain is None or prev_gain.device != out_f.device:
         cur_g = target_gains[0].detach()
@@ -1828,40 +1832,7 @@ def apply_speech_rms_envelope(
     knot_t = knot_1d.view(1, 1, n_subs + 1)
     gain_curve = F.interpolate(knot_t, size=n_out, mode="linear", align_corners=True).view(-1)
     scaled_f32 = out_f * gain_curve
-
-    # Voiceless high-pass dry consonant micro-mix (~3.8 kHz+, up to 20% only on unvoiced fricatives)
-    if voicing_conf is not None and voicing_conf.numel() > 0:
-        vc = voicing_conf.reshape(-1).to(device=out_f.device, dtype=torch.float32)
-        if vc.numel() > 1 and n_subs > 1:
-            vc_sub = F.interpolate(
-                vc.view(1, 1, -1), size=n_subs, mode="linear", align_corners=True
-            ).view(-1)
-        else:
-            vc_sub = vc.mean().expand(n_subs)
-        unvoiced_gate = ((0.25 - vc_sub) / 0.15).clamp(0.0, 1.0)
-    else:
-        unvoiced_gate = torch.ones_like(fricative_gate)
-
-    dry_mix = 0.08 * fricative_gate * active_hf_gate * unvoiced_gate
-    res_key = (eff_model_sr, str(out_f.device))
-    hf_resampler = _HF_DRY_RESAMPLERS.get(res_key)
-    if hf_resampler is None:
-        if len(_HF_DRY_RESAMPLERS) >= 8:
-            _HF_DRY_RESAMPLERS.clear()
-        hf_resampler = ReflectKaiserResampler(orig_freq=16000, new_freq=eff_model_sr).to(out_f.device)
-        _HF_DRY_RESAMPLERS[res_key] = hf_resampler
-    in_hf_out = hf_resampler(in_hf)
-    if in_hf_out.shape[0] > n_out:
-        in_hf_out = in_hf_out[:n_out]
-    elif in_hf_out.shape[0] < n_out:
-        in_hf_out = F.pad(in_hf_out, (0, n_out - in_hf_out.shape[0]))
-    if n_subs > 1:
-        dry_mix_curve = F.interpolate(
-            dry_mix.view(1, 1, n_subs), size=n_out, mode="linear", align_corners=True
-        ).view(-1)
-    else:
-        dry_mix_curve = dry_mix.expand(n_out)
-    scaled = (scaled_f32 + dry_mix_curve * in_hf_out).to(dtype=orig_dtype)
+    scaled = scaled_f32.to(dtype=orig_dtype)
 
     if hop_samples is not None and 0 < int(hop_samples) < n_out:
         next_prev_gain = gain_curve[min(int(hop_samples), n_out - 1)].detach()

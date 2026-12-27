@@ -835,6 +835,9 @@ class RVCr2(VoiceChangerModel):
         pre_sola_len: int,
         voicing_conf: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        rms_mix_rate = float(getattr(self.settings, "rmsMixRate", 0.0))
+        if rms_mix_rate <= 1e-4:
+            return mixed
         ref = self._last_rms_ref_16k
         if (
             ref is None
@@ -850,7 +853,6 @@ class RVCr2(VoiceChangerModel):
         s1 = max(s0 + 1, min(n_ref, int(round((sola_offset + out_block_size) * scale))))
         ref_slice = ref[s0:s1]
         rms_model_sr = int(self.output_sample_rate or self.slotInfo.samplingRate or 40000)
-        rms_mix_rate = float(getattr(self.settings, "rmsMixRate", 0.40))
         runner = self._get_rms_graph_runner(mixed)
         prev_gain = self._rms_gain_ema_t
         if runner is not None and prev_gain is not None and prev_gain.device == mixed.device:
@@ -1024,23 +1026,23 @@ class RVCr2(VoiceChangerModel):
             self._last_rms_ref_16k = rms_ref_16k.detach()
         else:
             self._last_rms_ref_16k = None
-            # Speech-weighted sub-block RMS envelope mixing & silence-tail hallucination suppression
-            rms_mix_rate = float(getattr(self.settings, "rmsMixRate", 0.40))
-            rms_model_sr = (
-                int(self.output_sample_rate or self.slotInfo.samplingRate or 40000)
-                if is_native_pipeline
-                else int(self.slotInfo.samplingRate or 40000)
-            )
-            in_n = int(audio_in.numel()) if isinstance(audio_in, torch.Tensor) else int(np.asarray(audio_in).reshape(-1).shape[0])
-            rms_hop_samples = max(1, int(round(in_n * (rms_model_sr / float(max(1, self.input_sample_rate))))))
-            audio_model, self._rms_gain_ema_t = apply_speech_rms_envelope(
-                rms_ref_16k,
-                audio_model,
-                model_sr=rms_model_sr,
-                rms_mix_rate=rms_mix_rate,
-                prev_gain=self._rms_gain_ema_t,
-                hop_samples=rms_hop_samples,
-            )
+            rms_mix_rate = float(getattr(self.settings, "rmsMixRate", 0.0))
+            if rms_mix_rate > 1e-4:
+                rms_model_sr = (
+                    int(self.output_sample_rate or self.slotInfo.samplingRate or 40000)
+                    if is_native_pipeline
+                    else int(self.slotInfo.samplingRate or 40000)
+                )
+                in_n = int(audio_in.numel()) if isinstance(audio_in, torch.Tensor) else int(np.asarray(audio_in).reshape(-1).shape[0])
+                rms_hop_samples = max(1, int(round(in_n * (rms_model_sr / float(max(1, self.input_sample_rate))))))
+                audio_model, self._rms_gain_ema_t = apply_speech_rms_envelope(
+                    rms_ref_16k,
+                    audio_model,
+                    model_sr=rms_model_sr,
+                    rms_mix_rate=rms_mix_rate,
+                    prev_gain=self._rms_gain_ema_t,
+                    hop_samples=rms_hop_samples,
+                )
 
         audio_out = audio_model if is_native_pipeline else self.resampler_out(audio_model)
 

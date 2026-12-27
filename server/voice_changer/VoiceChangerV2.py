@@ -613,7 +613,7 @@ class VoiceChangerV2:
             norm_scores = scores / sola_l2
             offsets_f = self._sola_offsets[: norm_scores.shape[0]]
             dist_frac = (offsets_f - float(self._last_sola_offset)) / float(max(1, self.sola_search_frame))
-            guided_scores = norm_scores - 0.08 * (dist_frac * dist_frac)
+            guided_scores = norm_scores - 0.03 * (dist_frac * dist_frac)
             best_offset = torch.argmax(guided_scores)
             corr_peak = torch.clamp(norm_scores[best_offset], 0.0, 1.0)
             coherence = torch.clamp((corr_peak - 0.25) / 0.50, 0.0, 1.0)
@@ -627,9 +627,6 @@ class VoiceChangerV2:
             sync_vals = torch.stack(sync_items).tolist()
             is_cold_start = bool(int(round(sync_vals[0])))
             sola_offset = 0 if is_cold_start else int(round(sync_vals[1]))
-            coherence_val = float(sync_vals[2])
-            if not is_cold_start and coherence_val < 0.15:
-                sola_offset = min(max(0, int(self._last_sola_offset)), self.sola_search_frame)
             if tail_ratio_t is not None and len(sync_vals) > 3:
                 self.vcmodel._last_tail_voiced_ratio = float(sync_vals[3])
 
@@ -652,11 +649,6 @@ class VoiceChangerV2:
                     audio[:cold_len] * cold_w
                     + self.sola_buffer[:cold_len] * (1.0 - cold_w)
                 )
-        elif coherence is not None and coherence_val < 0.15 and self.short_crossfade_frame < self.crossfade_frame:
-            sf = self.short_crossfade_frame
-            audio[:sf].mul_(self.short_fade_in_power_window).addcmul_(
-                self.sola_buffer[:sf], self.short_fade_out_power_window
-            )
         else:
             if coherence is not None:
                 corr_peak = torch.clamp(corr_peak, 0.0, 1.0)
