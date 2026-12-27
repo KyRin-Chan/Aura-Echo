@@ -183,7 +183,7 @@ class TestPipelineAuditFixes(unittest.TestCase):
         source = np.sin(2.0 * math.pi * 220.0 * np.arange(3072, dtype=np.float32) / 48000.0)
         with patch.object(rvc._noise_gate, "evaluate", return_value=(False, 0.0)):
             rvc.inference(source)
-        self.assertAlmostEqual(float(torch.sqrt(torch.mean(rvc.convert_buffer[-3072:].square()))), 0.25 / math.sqrt(2), places=2)
+        self.assertAlmostEqual(float(torch.sqrt(torch.mean(rvc.convert_buffer[-3072:].square()))), 0.5 / math.sqrt(2), places=2)
         with patch.object(rvc._noise_gate, "evaluate", return_value=(True, 1.0)):
             rvc.inference(source, defer_rms_envelope=True)
         self.assertIsNotNone(rvc._last_rms_ref_16k)
@@ -565,6 +565,21 @@ class TestPipelineAuditFixes(unittest.TestCase):
         self.assertNotEqual(seen_tids["ensure"], main_tid)
         self.assertEqual(seen_tids["ensure"], seen_tids["extract"])
         self.assertEqual(seen_tids["pitch"], main_tid)
+
+    def test_stabilize_f0_damps_steady_right_edge_preserves_slides(self):
+        from voice_changer.RVC.pipeline.Pipeline import Pipeline
+
+        # Steady sustained note with small RMVPE right-edge jitter (~+0.3 semitones)
+        steady = torch.tensor([220.0, 220.0, 222.0, 225.0], dtype=torch.float32)
+        out_steady = Pipeline._stabilize_f0(steady, pitch_mode="singing")
+        self.assertLess(float(out_steady[-1].item()), float(steady[-1].item()))
+        self.assertGreater(float(out_steady[-1].item()), 220.0)
+        self.assertLess(float(out_steady[-2].item()), float(steady[-2].item()))
+
+        # Rapid upward slide (> 1 semitone per step) must remain untouched
+        slide = torch.tensor([220.0, 240.0, 265.0, 295.0], dtype=torch.float32)
+        out_slide = Pipeline._stabilize_f0(slide, pitch_mode="singing")
+        self.assertTrue(torch.allclose(out_slide, slide, atol=1e-5))
 
 
 if __name__ == "__main__":

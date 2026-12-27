@@ -422,6 +422,17 @@ class Pipeline:
             & (l_safe / r_safe <= neigh_r)
         )
         x[1:-1] = torch.where(is_spike, med, mid)
+        if T >= 4:
+            tail4 = x[-4:]
+            tail_voiced = (tail4 > 0).all()
+            t_safe = torch.clamp(tail4, min=1e-6)
+            step_ratios = torch.maximum(t_safe[1:] / t_safe[:-1], t_safe[:-1] / t_safe[1:])
+            steady_r = 2.0 ** (0.8 / 12.0)
+            is_steady_tail = tail_voiced & (step_ratios <= steady_r).all()
+            damped_m2 = torch.exp(0.75 * torch.log(t_safe[2]) + 0.25 * torch.log(t_safe[1]))
+            damped_m1 = torch.exp(0.65 * torch.log(t_safe[3]) + 0.35 * torch.log(damped_m2))
+            x[-2] = torch.where(is_steady_tail, damped_m2, x[-2])
+            x[-1] = torch.where(is_steady_tail, damped_m1, x[-1])
         return x.to(dtype=f0.dtype)
 
     def _get_post_graph_runner(self, like: torch.Tensor):

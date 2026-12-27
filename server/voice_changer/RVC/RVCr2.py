@@ -80,8 +80,8 @@ class RVCr2(VoiceChangerModel):
         self.resampler_in: CausalPolyphaseResampler | None = None
         self.resampler_out: torch.nn.Module | None = None
         self.formant_filter = MinimumPhaseFormantFilter().to(self.device_manager.device)
-        self._input_hpf = StatefulHighPassFilter(cutoff_hz=65.0)
-        self._torch_input_hpf = StatefulTorchHighPassFilter(cutoff_hz=65.0)
+        self._input_hpf = StatefulHighPassFilter(cutoff_hz=40.0)
+        self._torch_input_hpf = StatefulTorchHighPassFilter(cutoff_hz=40.0)
 
         self.input_sample_rate = self.settings.inputSampleRate
         self.output_sample_rate = self.settings.outputSampleRate
@@ -932,7 +932,7 @@ class RVCr2(VoiceChangerModel):
                 )
                 self.feed_context(
                     np.asarray(audio_in, dtype=np.float32),
-                    context_scale=1.0 if denoiser_active else 0.25,
+                    context_scale=1.0 if denoiser_active else 0.5,
                 )
                 if hasattr(self.pipeline.pitchExtractor, "reset"):
                     self.pipeline.pitchExtractor.reset()

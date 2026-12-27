@@ -27,8 +27,8 @@ class RMVPEFcpePitchExtractor(PitchExtractor):
         self.device = device_manager.device
         self.rmvpe_threshold = 0.032
         self.fcpe_threshold = 0.006
-        self.rmvpe_sustain_threshold = 0.020
-        self.fcpe_sustain_threshold = 0.004
+        self.rmvpe_sustain_threshold = 0.024
+        self.fcpe_sustain_threshold = 0.005
         self._last_voiced_cent: float = 0.0
 
         self.rmvpe = RMVPE(
@@ -703,8 +703,10 @@ class RMVPEFcpePitchExtractor(PitchExtractor):
                 cent = cent1
                 conf = s1
                 if tail:
-                    denom = (0.75 * s1[-tail:] + 0.25 * s2[-tail:]).clamp_min(1e-6)
-                    cent = torch.cat((cent[:-tail], (0.75 * s1[-tail:] * cent1[-tail:] + 0.25 * s2[-tail:] * cent2[-tail:]) / denom))
+                    w_rmvpe = s1[-tail:].clamp_min(1e-6)
+                    w_fcpe = 0.25 * (1.0 - s1[-tail:]).clamp(0.0, 1.0) * s2[-tail:]
+                    denom = (w_rmvpe + w_fcpe).clamp_min(1e-6)
+                    cent = torch.cat((cent[:-tail], (w_rmvpe * cent1[-tail:] + w_fcpe * cent2[-tail:]) / denom))
                     conf = torch.cat((conf[:-tail], torch.maximum(s1[-tail:], 0.5 * s2[-tail:])))
                 fused_f0 = torch.where(both_h, 10.0 * torch.pow(2.0, cent / 1200.0), torch.zeros_like(cent))
                 fused_conf = torch.where(fused_f0 > 0, conf.clamp(0.0, 1.0), torch.zeros_like(conf))
