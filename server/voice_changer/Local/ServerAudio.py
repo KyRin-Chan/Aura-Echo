@@ -518,12 +518,15 @@ class ServerAudio:
         with self._aec_lock:
             ns_proc = self._ns_processor
             dfn3 = self._dfn3
+        self._apply_input_gain(mic_buf)
+        has_denoiser = ns_proc is not None or (dfn3 is not None and dfn3.available)
+        if has_denoiser and float(self.settings.serverInputAudioGain) > 1.0:
+            np.clip(mic_buf, -1.0, 1.0, out=mic_buf)
         with self._proc_exec_lock:
             if ns_proc is not None:
                 mic_buf[:] = ns_proc.process(mic_buf, None)
             if dfn3 is not None and dfn3.available:
                 mic_buf[:] = dfn3.process(mic_buf)
-        self._apply_input_gain(mic_buf)
 
     def _on_comm_input_frames(self, mono: np.ndarray) -> None:
         if self._test_feeder.is_playing:

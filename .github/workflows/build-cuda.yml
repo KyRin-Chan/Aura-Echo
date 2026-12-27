@@ -33,6 +33,7 @@ jobs:
     - uses: actions/checkout@v4
       with:
         fetch-depth: 0
+        filter: blob:none
 
     - name: Determine App Version
       shell: bash
@@ -122,18 +123,41 @@ jobs:
         path: client/lib/dist
         key: client-lib-dist-${{ hashFiles('client/lib/**') }}
 
-    - name: Install and Build Client Library
+    - name: Cache Client Library node_modules
+      if: steps.cache-client-dist.outputs.cache-hit != 'true' && steps.cache-client-lib-dist.outputs.cache-hit != 'true'
+      uses: actions/cache@v4
+      id: cache-lib-nm
+      with:
+        path: client/lib/node_modules
+        key: node-modules-lib-${{ runner.os }}-${{ hashFiles('client/lib/package-lock.json') }}
+
+    - name: Install Client Library Dependencies
+      if: steps.cache-client-dist.outputs.cache-hit != 'true' && steps.cache-client-lib-dist.outputs.cache-hit != 'true' && steps.cache-lib-nm.outputs.cache-hit != 'true'
+      working-directory: ./client/lib
+      run: npm install --legacy-peer-deps --prefer-offline --no-audit --no-fund
+
+    - name: Build Client Library
       if: steps.cache-client-dist.outputs.cache-hit != 'true' && steps.cache-client-lib-dist.outputs.cache-hit != 'true'
       working-directory: ./client/lib
-      run: |
-        npm install --legacy-peer-deps --prefer-offline --no-audit --no-fund
-        npm run build:prod
+      run: npm run build:prod
 
-    - name: Install and Build Modern GUI
+    - name: Cache Modern GUI node_modules
+      if: steps.cache-client-dist.outputs.cache-hit != 'true'
+      uses: actions/cache@v4
+      id: cache-gui-nm
+      with:
+        path: client/modern-gui/node_modules
+        key: node-modules-gui-${{ runner.os }}-${{ hashFiles('client/modern-gui/package-lock.json') }}
+
+    - name: Install Modern GUI Dependencies
+      if: steps.cache-client-dist.outputs.cache-hit != 'true' && steps.cache-gui-nm.outputs.cache-hit != 'true'
+      working-directory: ./client/modern-gui
+      run: npm install --legacy-peer-deps --prefer-offline --no-audit --no-fund
+
+    - name: Build Modern GUI
       if: steps.cache-client-dist.outputs.cache-hit != 'true'
       working-directory: ./client/modern-gui
       run: |
-        npm install --legacy-peer-deps --prefer-offline --no-audit --no-fund
         xcopy "..\lib\dist\*" "node_modules\@dannadori\voice-changer-client-js\dist\" /S /E /Y /I
         npm run build:prod
 
@@ -147,13 +171,15 @@ jobs:
       id: cache-venv
       with:
         path: .venv
-        key: venv-${{ runner.os }}-py312-df056-np126-${{ hashFiles('server/requirements-common.txt', 'server/requirements-cuda.txt') }}
+        key: venv-v2-${{ runner.os }}-py312-df056-np126-${{ hashFiles('server/requirements-common.txt', 'server/requirements-cuda.txt') }}
 
-    - name: Cache PyInstaller Build Cache
+    - name: Cache PyInstaller Binary Analysis Cache
       uses: actions/cache@v4
       with:
-        path: server/build
-        key: pyinstaller-build-v2-${{ runner.os }}-${{ steps.determine_build.outputs.build_type }}-${{ hashFiles('server/requirements-common.txt', 'server/requirements-cuda.txt', 'server/AuraEcho.spec') }}
+        path: .pyinstaller_config
+        key: pyinstaller-bincache-v1-${{ runner.os }}-py312-${{ hashFiles('server/requirements-common.txt', 'server/requirements-cuda.txt') }}
+        restore-keys: |
+          pyinstaller-bincache-v1-${{ runner.os }}-py312-
 
     - name: Set up uv
       if: steps.cache-venv.outputs.cache-hit != 'true'
@@ -170,12 +196,15 @@ jobs:
         uv pip install --python ../.venv/Scripts/python.exe wheel setuptools pyinstaller
         uv pip install --python ../.venv/Scripts/python.exe --index-strategy unsafe-best-match -r requirements-common.txt -r requirements-cuda.txt
         uv pip install --python ../.venv/Scripts/python.exe deepfilternet==0.5.6 --no-deps
-        ../.venv/Scripts/python.exe -c "import numpy, scipy, torch; assert numpy.__version__ == '1.26.4', f'Unexpected numpy version: {numpy.__version__}'; print('Verified:', numpy.__version__, scipy.__version__, torch.__version__)"
+        rm -rf ../.venv/Lib/site-packages/torch/include ../.venv/Lib/site-packages/torch/bin ../.venv/Lib/site-packages/torch/share ../.venv/Lib/site-packages/torch/test
+        find ../.venv/Lib/site-packages -type f \( -name '*.lib' -o -name '*.a' -o -name '*.h' -o -name '*.hpp' \) -delete
+        ../.venv/Scripts/python.exe -c "import numpy, scipy, torch, onnxruntime, df; assert numpy.__version__ == '1.26.4', f'Unexpected numpy version: {numpy.__version__}'; print('Post-trim OK:', numpy.__version__, scipy.__version__, torch.__version__)"
 
     - name: Building executable
       working-directory: ./server
       env:
         BUILD_TYPE: ${{ steps.determine_build.outputs.build_type }}
+        PYINSTALLER_CONFIG_DIR: ${{ github.workspace }}/.pyinstaller_config
       run: |
         ..\.venv\Scripts\python -m PyInstaller -y --dist ./dist AuraEcho.spec
 

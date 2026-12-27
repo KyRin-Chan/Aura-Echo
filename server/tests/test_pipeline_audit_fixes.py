@@ -377,6 +377,195 @@ class TestPipelineAuditFixes(unittest.TestCase):
         self.assertEqual(emb.cuda_graph_stats["eager"], 1)
         emb._io_cache.run.assert_called_once()
 
+    def test_server_audio_applies_input_gain_before_denoiser(self):
+        import threading
+        from voice_changer.Local.ServerAudio import ServerAudio
+
+        sa = ServerAudio.__new__(ServerAudio)
+        sa._aec_lock = threading.Lock()
+        sa._proc_exec_lock = threading.Lock()
+        sa.settings = VoiceChangerSettings()
+        sa.settings.serverInputAudioGain = 2.0
+        seen = []
+
+        class FakeDFN3:
+            available = True
+
+            def process(self, buf):
+                seen.append(buf.copy())
+                return buf
+
+        sa._ns_processor = None
+        sa._dfn3 = FakeDFN3()
+        mic_buf = np.array([0.2, 0.8, -0.8], dtype=np.float32)
+        sa._apply_input_processing(mic_buf)
+        self.assertEqual(len(seen), 1)
+        # Gain applied before denoiser, clipped to [-1.0, 1.0] when gain > 1.0.
+        self.assertTrue(np.allclose(seen[0], np.array([0.4, 1.0, -1.0], dtype=np.float32)))
+
+    def test_match_eq_mud_band_boost_cap_allows_cuts(self):
+        from voice_changer.common.AudioDSP import compute_residual_match_eq_curve
+
+        sr = 48000
+        freqs = np.linspace(0.0, sr / 2.0, 1025)
+        base_env = np.ones_like(freqs)
+        mud_tgt = np.where((freqs >= 280.0) & (freqs <= 560.0), 4.0, 1.0)
+        delta_boost, _, _, _ = compute_residual_match_eq_curve(
+            mud_tgt.tolist(), sr, base_env.tolist(), sr, post_sr=sr, max_db=3.5, mud_boost_max_db=2.0
+        )
+        f_grid = np.linspace(0.0, sr / 2.0, delta_boost.shape[0])
+        ln_to_db = 20.0 / math.log(10.0)
+        mud_band = (f_grid >= 300.0) & (f_grid <= 550.0)
+        self.assertLessEqual(float(np.max(delta_boost[mud_band]) * ln_to_db), 2.1)
+
+        cut_tgt = np.where((freqs >= 280.0) & (freqs <= 560.0), 0.25, 1.0)
+        delta_cut, _, _, _ = compute_residual_match_eq_curve(
+            cut_tgt.tolist(), sr, base_env.tolist(), sr, post_sr=sr, max_db=3.5, mud_boost_max_db=2.0
+        )
+        self.assertLess(float(np.min(delta_cut[mud_band]) * ln_to_db), -2.0)
+
+    def test_autotune_preserves_subtle_vibrato_and_smooths_in_midi_domain(self):
+        from types import SimpleNamespace
+        from voice_changer.RVC.pipeline.Pipeline import Pipeline
+
+        pipe = Pipeline.__new__(Pipeline)
+        pipe.last_f0_smoothed = None
+        effect = SimpleNamespace(parameters={"pitchCeiling": "Off", "retuneSpeed": 1.0})
+
+        # Subtle +5 cent vibrato around A4 (440 Hz) stays largely preserved instead of flattened to exact 440.0
+        vib_hz = 440.0 * (2.0 ** (0.05 / 12.0))
+        out_vib = pipe._apply_autotune_tail(torch.tensor([vib_hz], dtype=torch.float32), effect, 1)
+        self.assertGreater(float(out_vib[0].item()), 440.5)
+        self.assertLess(float(out_vib[0].item()), vib_hz)
+
+        # Large +50 cent error snaps cleanly toward A4/A#4
+        pipe.last_f0_smoothed = None
+        off_hz = 440.0 * (2.0 ** (0.45 / 12.0))
+        out_snap = pipe._apply_autotune_tail(torch.tensor([off_hz], dtype=torch.float32), effect, 1)
+        self.assertLess(abs(float(out_snap[0].item()) - 440.0), 1.0)
+
+    def test_index_blend_continuous_protect_smooth_boost_and_norm_preserve(self):
+        from voice_changer.RVC.pipeline.Pipeline import Pipeline
+
+        pipe = Pipeline.__new__(Pipeline)
+        pipe._search_index_with_gate = lambda query, **kwargs: (
+            torch.full_like(query, 2.0),
+            torch.ones((query.shape[0], 1), dtype=query.dtype),
+        )
+        pipe._smooth_index_temporal = lambda delta, *args, **kwargs: delta
+        pipe._upscale = lambda feats: feats.repeat_interleave(2, dim=1)
+
+        # Non-zero features with orthogonal direction so blending shrinks norm unless norm-preserving runs.
+        feats = torch.tensor([[[10.0, 0.0], [10.0, 0.0]]], dtype=torch.float32)
+        pitch = torch.zeros((1, 4), dtype=torch.long)
+        pitchf = torch.tensor([[200.0, 200.0, 0.0, 0.0]])
+        conf = torch.tensor([[0.9, 0.9, 0.0, 0.0]])
+
+        def run(protect_val: float, boost: float = 0.0):
+            return pipe._index_and_blend_core(
+                feats.clone(), torch.zeros(10), pitch, pitchf, conf,
+                torch.zeros((2, 2)), torch.zeros((2, 2)),
+                torch.tensor(0.5), torch.tensor(protect_val), torch.tensor(1.0),
+                torch.tensor(0.0), torch.tensor(1.0),
+                torch.tensor(boost),
+                0, 4, 2, True, "cpu",
+            )[0]
+
+        out_49 = run(0.49)
+        out_50 = run(0.50)
+        # No cliff between protect=0.49 and protect=0.50
+        self.assertLess(float((out_49 - out_50).abs().max()), 0.1)
+
+        # Norm restoration pulls blended magnitude back toward original norm (clamped to [0.85, 1.15]).
+        # Blending [10, 0] with [2, 2] at effective_scale=0.5 yields [6, 1] (norm ~6.08);
+        # restoring by max 1.15x produces norm ~6.995.
+        orig_norm = float(torch.linalg.vector_norm(feats[0, 0]))
+        out_norm = float(torch.linalg.vector_norm(out_50[0, 0]))
+        unrestored_norm = float(torch.linalg.vector_norm(torch.tensor([6.0, 1.0])))
+        self.assertGreater(out_norm, unrestored_norm * 1.14)
+        self.assertLessEqual(out_norm, orig_norm)
+
+    def test_pipeline_runs_ensure_graph_on_embedder_worker_thread(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from voice_changer.RVC.pipeline.Pipeline import Pipeline
+
+        main_tid = threading.get_ident()
+        seen_tids = {"ensure": None, "extract": None, "pitch": None}
+
+        class StubEmbedder:
+            def needs_graph_capture(self, *a, **kw):
+                return seen_tids["ensure"] is None
+
+            def ensure_graph(self, *a, **kw):
+                seen_tids["ensure"] = threading.get_ident()
+
+            def extract_features(self, *a, **kw):
+                seen_tids["extract"] = threading.get_ident()
+                return torch.zeros(1, 6, 768, dtype=torch.float32)
+
+        class StubInferencer:
+            def infer(self, feats, p_len, pitch, pitchf, sid, skip_head, return_length, formant_length):
+                return torch.zeros(return_length * 400, dtype=torch.float32)
+
+        pipe = Pipeline.__new__(Pipeline)
+        pipe.device = torch.device("cpu")
+        pipe.dtype = torch.float32
+        pipe.is_half = False
+        pipe.sr = 16000
+        pipe.window = 160
+        pipe.model_sr = 40000
+        pipe.model_window = 400
+        pipe.use_f0 = True
+        pipe.use_index = False
+        pipe.index = None
+        pipe.big_npy = None
+        pipe.feature_dim = 768
+        pipe._embedder_stream = None
+        pipe._pitch_stream = None
+        pipe._infer_stream = None
+        pipe._formant_resamplers = {}
+        pipe._online_src_log2_ema = None
+        pipe._online_src_voiced_frames = 0
+        pipe._online_src_cfg_key = None
+        pipe.audio_effects_manager = None
+        pipe.last_f0_smoothed = None
+        pipe._nsf_phase = None
+        pipe._use_cuda_graph_for_pitch_post = False
+        pipe._pitch_post_graph_runner = None
+        pipe._index_prep_graph_runner = None
+        pipe.pitch_cache = None
+        pipe.reset_index_state = MagicMock()
+        pipe.embedder = StubEmbedder()
+        pipe.inferencer = StubInferencer()
+        pipe.pitchExtractor = MagicMock()
+
+        def _fake_pitch(audio, *a, **kw):
+            seen_tids["pitch"] = threading.get_ident()
+            return (
+                torch.full((audio.shape[0] // 160,), 220.0, dtype=torch.float32),
+                torch.full((audio.shape[0] // 160,), 0.9, dtype=torch.float32),
+            )
+
+        pipe.pitchExtractor.extract_with_confidence.side_effect = _fake_pitch
+        with patch.object(Pipeline, "_get_cached_plen", side_effect=lambda n: torch.tensor([n], dtype=torch.int64)), patch.object(
+            Pipeline, "_get_cached_sid", side_effect=lambda s: torch.tensor([s], dtype=torch.int64)
+        ):
+            pipe._executor = ThreadPoolExecutor(max_workers=1)
+            try:
+                audio = torch.zeros(12 * 160, dtype=torch.float32)
+                pipe.exec(
+                    0, audio, torch.zeros(13, dtype=torch.int64), torch.zeros(13, dtype=torch.float32),
+                    0.0, 0.0, 12, 0, 12, False, 6, 4, 0.3, voicing_conf=torch.zeros(13, dtype=torch.float32),
+                )
+            finally:
+                pipe._executor.shutdown(wait=True)
+
+        self.assertIsNotNone(seen_tids["ensure"])
+        self.assertNotEqual(seen_tids["ensure"], main_tid)
+        self.assertEqual(seen_tids["ensure"], seen_tids["extract"])
+        self.assertEqual(seen_tids["pitch"], main_tid)
+
 
 if __name__ == "__main__":
     unittest.main()

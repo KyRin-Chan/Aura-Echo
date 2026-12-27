@@ -985,6 +985,9 @@ def compute_residual_match_eq_curve(
     low_boost_max_db: float = 1.0,
     low_boost_cutoff_hz: float = 250.0,
     low_boost_trans_hz: float = 380.0,
+    mud_boost_max_db: float = 2.0,
+    mud_lo_hz: float = 250.0,
+    mud_hi_hz: float = 600.0,
 ) -> Tuple[np.ndarray, np.ndarray, float, float]:
     """
     Compute broadband smoothed, band-limited residual Match EQ log-response
@@ -1061,6 +1064,25 @@ def compute_residual_match_eq_curve(
             t_lb = (f_out[low_trans_cap] - low_boost_cutoff_hz) / (low_boost_trans_hz - low_boost_cutoff_hz)
             lb_val = eff_low_boost + (max_db_f - eff_low_boost) * 0.5 * (1.0 - np.cos(math.pi * t_lb))
             pos_cap_db[low_trans_cap] = np.minimum(pos_cap_db[low_trans_cap], lb_val)
+
+    # Positive-only muddiness/nasality band cap (250-600 Hz) to prevent boxiness/congestion
+    eff_mud_boost = max(0.0, min(max_db_f, float(mud_boost_max_db)))
+    if eff_mud_boost < max_db_f and mud_hi_hz > mud_lo_hz:
+        mud_trans_hz = 120.0
+        mud_core = (f_out >= mud_lo_hz) & (f_out <= mud_hi_hz)
+        pos_cap_db[mud_core] = np.minimum(pos_cap_db[mud_core], eff_mud_boost)
+        mud_up = (f_out > max(0.0, mud_lo_hz - mud_trans_hz)) & (f_out < mud_lo_hz)
+        if np.any(mud_up):
+            t_up = (f_out[mud_up] - max(0.0, mud_lo_hz - mud_trans_hz)) / max(
+                mud_lo_hz - max(0.0, mud_lo_hz - mud_trans_hz), 1e-6
+            )
+            val_up = max_db_f - (max_db_f - eff_mud_boost) * 0.5 * (1.0 - np.cos(math.pi * t_up))
+            pos_cap_db[mud_up] = np.minimum(pos_cap_db[mud_up], val_up)
+        mud_dn = (f_out > mud_hi_hz) & (f_out < mud_hi_hz + mud_trans_hz)
+        if np.any(mud_dn):
+            t_dn = (f_out[mud_dn] - mud_hi_hz) / mud_trans_hz
+            val_dn = eff_mud_boost + (max_db_f - eff_mud_boost) * 0.5 * (1.0 - np.cos(math.pi * t_dn))
+            pos_cap_db[mud_dn] = np.minimum(pos_cap_db[mud_dn], val_dn)
 
     db_to_ln = math.log(10.0) / 20.0
     neg_cap_ln = cap_db * db_to_ln

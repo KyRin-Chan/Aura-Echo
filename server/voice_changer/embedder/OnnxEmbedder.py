@@ -60,9 +60,20 @@ class OnnxEmbedder(Embedder):
             and "CUDAExecutionProvider" in onnxruntime.get_available_providers()
         )
         self._graph_capable = False
-        self.onnx_session, self._bound_to_stream = create_ort_session_with_stream(
-            model, so, device_manager, cuda_stream=self._cuda_stream, cuda_graph=want_graph
-        )
+        try:
+            self.onnx_session, self._bound_to_stream = create_ort_session_with_stream(
+                model, so, device_manager, cuda_stream=self._cuda_stream, cuda_graph=want_graph
+            )
+        except Exception as e:
+            if not want_graph:
+                raise
+            logger.warning(
+                "[Embedder] ORT session with enable_cuda_graph failed (%s); retrying without CUDA Graph.", e
+            )
+            want_graph = False
+            self.onnx_session, self._bound_to_stream = create_ort_session_with_stream(
+                model, so, device_manager, cuda_stream=self._cuda_stream, cuda_graph=False
+            )
         # ORT native CUDA Graph needs fully static GPU-resident I/O: only enabled for models with a
         # single audio input (no CPU-side auxiliary inputs) that actually run on CUDAExecutionProvider.
         if want_graph:
@@ -178,9 +189,10 @@ class OnnxEmbedder(Embedder):
         return ro
 
     def _graph_entry(self, feats_t: torch.Tensor, target_output: str):
-        """Return (entry|None). Captures lazily; one ORT graph id per distinct input shape."""
-        key = (tuple(feats_t.shape), target_output)
-        if key in self._graph_failed:
+        """Return (entry|None). Captures lazily; keyed by (shape, output, thread_id) since ORT stores CUDA graphs per-thread."""
+        shape_key = (tuple(feats_t.shape), target_output)
+        key = (shape_key[0], shape_key[1], threading.get_ident())
+        if shape_key in self._graph_failed:
             return None
         entry = self._graph_entries.get(key)
         if entry is not None:
@@ -220,26 +232,42 @@ class OnnxEmbedder(Embedder):
             entry = (in_buf, out_buf, binding, ro)
             self._graph_entries[key] = entry
             self.cuda_graph_stats["captures"] += 1
-            logger.info("[Embedder] ORT CUDA Graph captured: input=%s graph_id=%d", key[0], graph_id)
+            logger.info(
+                "[Embedder] ORT CUDA Graph captured: input=%s graph_id=%d thread=%d",
+                shape_key[0],
+                graph_id,
+                key[2],
+            )
             return entry
         except Exception as e:
             logger.warning("[Embedder] ORT CUDA Graph capture failed (%s); falling back to eager.", e)
-            self._graph_failed.add(key)
+            self._graph_failed.add(shape_key)
             self.cuda_graph_stats["failures"] += 1
             return None
 
-    def ensure_graph(self, feats: torch.Tensor, embOutputLayer=9, useFinalProj=True) -> None:
-        """Capture the ORT graph (if needed) from a quiet, single-threaded point.
+    def needs_graph_capture(self, feats: torch.Tensor, embOutputLayer=9, useFinalProj=True) -> bool:
+        """Fast check whether this (shape, output) still needs single-threaded ORT graph capture."""
+        if not (self._graph_capable and feats.device.type == "cuda" and DeviceManager.get_instance().use_cuda_graph()):
+            return False
+        shape_key = (tuple(feats.shape), self._select_output_name(embOutputLayer, useFinalProj))
+        if shape_key in self._graph_failed or len(self._graph_entries) >= self.MAX_GRAPHS:
+            return False
+        return not any(k[:2] == shape_key for k in self._graph_entries)
 
-        ORT captures with cudaStreamCaptureModeGlobal, so any concurrent CUDA allocation from another
-        thread (e.g. the pitch worker) would abort the capture. Call this before spawning workers.
+    def ensure_graph(self, feats: torch.Tensor, embOutputLayer=9, useFinalProj=True) -> None:
+        """Capture the ORT graph (if needed) on the calling thread from a quiet, single-threaded point.
+
+        ORT 1.20 stores CUDA graphs inside CUDAEP's thread_local PerThreadContext and captures with
+        cudaStreamCaptureModeGlobal, so callers must invoke this on the same thread that executes
+        extract_features() while no other thread runs CUDA work.
         """
         if not (self._graph_capable and feats.device.type == "cuda" and DeviceManager.get_instance().use_cuda_graph()):
             return
         target_output = self._select_output_name(embOutputLayer, useFinalProj)
         feats_t = feats.to(dtype=self._audio_dtype_t).contiguous()
-        key = (tuple(feats_t.shape), target_output)
-        if key in self._graph_entries or key in self._graph_failed:
+        shape_key = (tuple(feats_t.shape), target_output)
+        key = (shape_key[0], shape_key[1], threading.get_ident())
+        if key in self._graph_entries or shape_key in self._graph_failed:
             return
         with ort_cuda_context(feats_t.device, self._bound_to_stream, self._cuda_stream):
             with self._graph_lock:
@@ -257,8 +285,10 @@ class OnnxEmbedder(Embedder):
                 if graph_ok:
                     with self._graph_lock:
                         # Never capture lazily here: extract_features runs concurrently with extract_pitch,
-                        # and ORT captures in cudaStreamCaptureModeGlobal.
-                        entry = self._graph_entries.get((tuple(feats_t.shape), target_output))
+                        # and ORT captures in cudaStreamCaptureModeGlobal on its thread-local context.
+                        shape_key = (tuple(feats_t.shape), target_output)
+                        key = (shape_key[0], shape_key[1], threading.get_ident())
+                        entry = self._graph_entries.get(key)
                         if entry is not None:
                             in_buf, out_buf, g_binding, g_ro = entry
                             try:
@@ -268,8 +298,8 @@ class OnnxEmbedder(Embedder):
                                 return out_buf.clone().to(dtype=self.fp_dtype_t)
                             except Exception as e:
                                 logger.warning("[Embedder] ORT CUDA Graph replay failed (%s); falling back to eager.", e)
-                                self._graph_entries.pop((tuple(feats_t.shape), target_output), None)
-                                self._graph_failed.add((tuple(feats_t.shape), target_output))
+                                self._graph_entries.pop(key, None)
+                                self._graph_failed.add(shape_key)
                                 self.cuda_graph_stats["failures"] += 1
                 if self._graph_capable:
                     self.cuda_graph_stats["eager"] += 1

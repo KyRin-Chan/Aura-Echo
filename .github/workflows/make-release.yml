@@ -21,6 +21,7 @@ jobs:
       uses: actions/checkout@v4
       with:
         fetch-depth: 0
+        filter: blob:none
 
     - name: Determine tag name
       id: tag
@@ -49,17 +50,29 @@ jobs:
     needs:
     - create-tag
     runs-on: windows-latest
-    strategy:
-      matrix:
-        build_type: [patch, full]
     env:
       BACKEND: cuda
       APP_VERSION: ${{ needs.create-tag.outputs.name }}
       BUILD_NAME: ${{ needs.create-tag.outputs.name }}
     steps:
+    - name: Exclude workspace from Windows Defender
+      shell: pwsh
+      run: |
+        Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:RUNNER_TEMP"
+
     - uses: actions/checkout@v4
+      with:
+        filter: blob:none
+
+    - name: Cache Modern GUI Dist
+      uses: actions/cache@v4
+      id: cache-client-dist
+      with:
+        path: client/modern-gui/dist
+        key: client-dist-${{ hashFiles('client/lib/**', 'client/modern-gui/**') }}
 
     - name: Set up Node.js
+      if: steps.cache-client-dist.outputs.cache-hit != 'true'
       uses: actions/setup-node@v4
       with:
         node-version: '20'
@@ -68,16 +81,49 @@ jobs:
           client/lib/package-lock.json
           client/modern-gui/package-lock.json
 
-    - name: Install and Build Client Library
-      working-directory: ./client/lib
-      run: |
-        npm install --legacy-peer-deps
-        npm run build:prod
+    - name: Cache Client Library Dist
+      if: steps.cache-client-dist.outputs.cache-hit != 'true'
+      uses: actions/cache@v4
+      id: cache-client-lib-dist
+      with:
+        path: client/lib/dist
+        key: client-lib-dist-${{ hashFiles('client/lib/**') }}
 
-    - name: Install and Build Modern GUI
+    - name: Cache Client Library node_modules
+      if: steps.cache-client-dist.outputs.cache-hit != 'true' && steps.cache-client-lib-dist.outputs.cache-hit != 'true'
+      uses: actions/cache@v4
+      id: cache-lib-nm
+      with:
+        path: client/lib/node_modules
+        key: node-modules-lib-${{ runner.os }}-${{ hashFiles('client/lib/package-lock.json') }}
+
+    - name: Install Client Library Dependencies
+      if: steps.cache-client-dist.outputs.cache-hit != 'true' && steps.cache-client-lib-dist.outputs.cache-hit != 'true' && steps.cache-lib-nm.outputs.cache-hit != 'true'
+      working-directory: ./client/lib
+      run: npm install --legacy-peer-deps --prefer-offline --no-audit --no-fund
+
+    - name: Build Client Library
+      if: steps.cache-client-dist.outputs.cache-hit != 'true' && steps.cache-client-lib-dist.outputs.cache-hit != 'true'
+      working-directory: ./client/lib
+      run: npm run build:prod
+
+    - name: Cache Modern GUI node_modules
+      if: steps.cache-client-dist.outputs.cache-hit != 'true'
+      uses: actions/cache@v4
+      id: cache-gui-nm
+      with:
+        path: client/modern-gui/node_modules
+        key: node-modules-gui-${{ runner.os }}-${{ hashFiles('client/modern-gui/package-lock.json') }}
+
+    - name: Install Modern GUI Dependencies
+      if: steps.cache-client-dist.outputs.cache-hit != 'true' && steps.cache-gui-nm.outputs.cache-hit != 'true'
+      working-directory: ./client/modern-gui
+      run: npm install --legacy-peer-deps --prefer-offline --no-audit --no-fund
+
+    - name: Build Modern GUI
+      if: steps.cache-client-dist.outputs.cache-hit != 'true'
       working-directory: ./client/modern-gui
       run: |
-        npm install --legacy-peer-deps
         xcopy "..\lib\dist\*" "node_modules\@dannadori\voice-changer-client-js\dist\" /S /E /Y /I
         npm run build:prod
 
@@ -91,55 +137,62 @@ jobs:
       id: cache-venv
       with:
         path: .venv
-        key: venv-${{ runner.os }}-full-${{ hashFiles('server/requirements-common.txt', 'server/requirements-cuda.txt') }}
+        key: venv-v2-${{ runner.os }}-py312-df056-np126-${{ hashFiles('server/requirements-common.txt', 'server/requirements-cuda.txt') }}
 
-    - name: Setup Virtual Environment
+    - name: Cache PyInstaller Binary Analysis Cache
+      uses: actions/cache@v4
+      with:
+        path: .pyinstaller_config
+        key: pyinstaller-bincache-v1-${{ runner.os }}-py312-${{ hashFiles('server/requirements-common.txt', 'server/requirements-cuda.txt') }}
+        restore-keys: |
+          pyinstaller-bincache-v1-${{ runner.os }}-py312-
+
+    - name: Set up uv
       if: steps.cache-venv.outputs.cache-hit != 'true'
-      run: |
-        python -m venv .venv
-        .venv\Scripts\python -m pip install --upgrade pip wheel setuptools pyinstaller
+      uses: astral-sh/setup-uv@v5
+      with:
+        enable-cache: false
 
-    - name: Install Common Dependencies
+    - name: Setup Virtual Environment and Install Dependencies
+      if: steps.cache-venv.outputs.cache-hit != 'true'
+      shell: bash
       working-directory: ./server
       run: |
-        ..\.venv\Scripts\python -m pip install -r requirements-common.txt
-
-    - name: Install CUDA Dependencies (Full Build Only)
-      working-directory: ./server
-      run: |
-        ..\.venv\Scripts\python -m pip install -r requirements-cuda.txt
+        python -m venv ../.venv
+        uv pip install --python ../.venv/Scripts/python.exe wheel setuptools pyinstaller
+        uv pip install --python ../.venv/Scripts/python.exe --index-strategy unsafe-best-match -r requirements-common.txt -r requirements-cuda.txt
+        uv pip install --python ../.venv/Scripts/python.exe deepfilternet==0.5.6 --no-deps
+        rm -rf ../.venv/Lib/site-packages/torch/include ../.venv/Lib/site-packages/torch/bin ../.venv/Lib/site-packages/torch/share ../.venv/Lib/site-packages/torch/test
+        find ../.venv/Lib/site-packages -type f \( -name '*.lib' -o -name '*.a' -o -name '*.h' -o -name '*.hpp' \) -delete
+        ../.venv/Scripts/python.exe -c "import numpy, scipy, torch, onnxruntime, df; assert numpy.__version__ == '1.26.4', f'Unexpected numpy version: {numpy.__version__}'; print('Post-trim OK:', numpy.__version__, scipy.__version__, torch.__version__)"
 
     - name: Building executable
       working-directory: ./server
+      env:
+        PYINSTALLER_CONFIG_DIR: ${{ github.workspace }}/.pyinstaller_config
       run: |
-        ..\.venv\Scripts\python -m PyInstaller --clean -y --dist ./dist AuraEcho.spec
-
+        ..\.venv\Scripts\python -m PyInstaller -y --dist ./dist AuraEcho.spec
 
     - name: Copy utils
       run: cp ./server/{force_gpu_clocks.bat,reset_gpu_clocks.bat} ./server/dist/
       shell: bash
 
-    - name: Pack artifact
+    - name: Pack full and patch artifacts
       shell: bash
       run: |
-        mkdir ./server/artifacts
-        ARCHIVE_NAME="AuraEcho-windows-amd64-cuda"
-        EXTRA_7Z_ARGS="-mx=9 -ms=on"
-        VOLUME_ARG="-v2000m"
-        if [ "${{ matrix.build_type }}" = "patch" ]; then
-          ARCHIVE_NAME="${ARCHIVE_NAME}-patch"
-          EXTRA_7Z_ARGS="-mx=9 -ms=on -xr!torch -xr!torchaudio -xr!tensorrt -xr!onnxruntime -xr!onnx -xr!onnxscript -xr!onnxslim -xr!torchcrepe -xr!torchfcpe -xr!scipy -xr!faiss -xr!cublas*.dll -xr!cudnn*.dll -xr!cufft*.dll -xr!curand*.dll -xr!cusparse*.dll -xr!cusolver*.dll -xr!npp*.dll -xr!nvrtc*.dll -xr!libonnxruntime*.dll -xr!nvinfer*.dll -xr!tensorrt*.dll -xr!libnv*.dll"
-          VOLUME_ARG=""
-        fi
-        echo "ARCHIVE_NAME=$ARCHIVE_NAME" >> $GITHUB_ENV
-        7z a $EXTRA_7Z_ARGS $VOLUME_ARG ./server/artifacts/${ARCHIVE_NAME}.7z ./server/dist/* > /dev/null 2>&1
+        mkdir -p ./server/artifacts
+        FULL_NAME="AuraEcho-windows-amd64-cuda"
+        PATCH_NAME="AuraEcho-windows-amd64-cuda-patch"
+
+        7z a -mx=5 -ms=on -mmt=on -v2000m ./server/artifacts/${FULL_NAME}.7z ./server/dist/* > /dev/null 2>&1
+        7z a -mx=5 -ms=on -mmt=on -xr!torch -xr!torchaudio -xr!tensorrt -xr!onnxruntime -xr!onnx -xr!onnxscript -xr!onnxslim -xr!torchcrepe -xr!torchfcpe -xr!scipy -xr!faiss -xr!cublas*.dll -xr!cudnn*.dll -xr!cufft*.dll -xr!curand*.dll -xr!cusparse*.dll -xr!cusolver*.dll -xr!npp*.dll -xr!nvrtc*.dll -xr!libonnxruntime*.dll -xr!nvinfer*.dll -xr!tensorrt*.dll -xr!libnv*.dll ./server/artifacts/${PATCH_NAME}.7z ./server/dist/* > /dev/null 2>&1
 
     - name: Rename single asset
       shell: bash
       run: |
         ls -al ./server/artifacts/
-        if [ -f "./server/artifacts/${{ env.ARCHIVE_NAME }}.7z.001" ] && [ ! -f "./server/artifacts/${{ env.ARCHIVE_NAME }}.7z.002" ]; then
-          mv ./server/artifacts/${{ env.ARCHIVE_NAME }}.7z.001 ./server/artifacts/${{ env.ARCHIVE_NAME }}.7z
+        if [ -f "./server/artifacts/AuraEcho-windows-amd64-cuda.7z.001" ] && [ ! -f "./server/artifacts/AuraEcho-windows-amd64-cuda.7z.002" ]; then
+          mv ./server/artifacts/AuraEcho-windows-amd64-cuda.7z.001 ./server/artifacts/AuraEcho-windows-amd64-cuda.7z
         fi
 
     - name: Upload release
