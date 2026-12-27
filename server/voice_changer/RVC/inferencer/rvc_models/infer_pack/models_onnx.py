@@ -353,43 +353,26 @@ class SineGen(torch.nn.Module):
         """
         with torch.no_grad():
             f0 = f0[:, None].transpose(1, 2)
-            f0_buf = torch.zeros(f0.shape[0], f0.shape[1], self.dim, device=f0.device)
-            # fundamental component
-            f0_buf[:, :, 0] = f0[:, :, 0]
-            for idx in range(self.harmonic_num):
-                f0_buf[:, :, idx + 1] = f0_buf[:, :, 0] * (
-                    idx + 2
-                )  # idx + 2: the (idx+1)-th overtone, (idx+2)-th harmonic
-            rad_values = (
-                f0_buf / self.sampling_rate
-            ) % 1  ###%1意味着n_har的乘积无法后处理优化
-            rand_ini = torch.rand(
-                f0_buf.shape[0], f0_buf.shape[2], device=f0_buf.device
+            f0_base = f0.float()
+            voiced = f0_base > float(self.voiced_threshold)
+            f0_prev = torch.cat([f0_base[:, :1], f0_base[:, :-1]], dim=1)
+            f0_next = torch.cat([f0_base[:, 1:], f0_base[:, -1:]], dim=1)
+            prev_v = f0_prev > float(self.voiced_threshold)
+            next_v = f0_next > float(self.voiced_threshold)
+            fill_val = torch.where(
+                prev_v & next_v,
+                0.5 * (f0_prev + f0_next),
+                torch.where(prev_v, f0_prev, torch.where(next_v, f0_next, f0_base)),
             )
-            rand_ini[:, 0] = 0
-            rad_values[:, 0, :] = rad_values[:, 0, :] + rand_ini
-            tmp_over_one = torch.cumsum(
-                rad_values, 1
-            )  # % 1  #####%1意味着后面的cumsum无法再优化
-            tmp_over_one *= upp
-            tmp_over_one = F.interpolate(
-                tmp_over_one.transpose(2, 1),
-                scale_factor=upp,
-                mode="linear",
-                align_corners=True,
-            ).transpose(2, 1)
-            rad_values = F.interpolate(
-                rad_values.transpose(2, 1), scale_factor=upp, mode="nearest"
-            ).transpose(
-                2, 1
-            )  #######
-            tmp_over_one %= 1
-            tmp_over_one_idx = (tmp_over_one[:, 1:, :] - tmp_over_one[:, :-1, :]) < 0
-            cumsum_shift = torch.zeros_like(rad_values)
-            cumsum_shift[:, 1:, :] = tmp_over_one_idx * -1.0
-            sine_waves = torch.sin(
-                torch.cumsum(rad_values + cumsum_shift, dim=1) * 2 * torch.pi
-            )
+            f0_ext = torch.where(voiced, f0_base, fill_val)
+            total_len = int(f0_base.shape[1] * upp)
+            f0_up = F.interpolate(
+                f0_ext.transpose(1, 2), size=total_len, mode="linear", align_corners=False
+            ).transpose(1, 2)
+            uv_up = F.interpolate(voiced.float().transpose(1, 2), size=total_len, mode="nearest").transpose(1, 2)
+            harmonics = torch.arange(1, self.dim + 1, dtype=torch.float32, device=f0.device).reshape(1, 1, -1)
+            rad = torch.cumsum((f0_up / float(self.sampling_rate)) * uv_up, dim=1)
+            sine_waves = torch.sin(torch.fmod(rad, 1.0) * harmonics * (2.0 * torch.pi))
             sine_waves = sine_waves * self.sine_amp
             uv = self._f02uv(f0).to(f0.dtype)
             uv = F.interpolate(
@@ -706,10 +689,19 @@ class SynthesizerTrnMsNSFsidM(nn.Module):
         m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths, flow_head)
         z_p = (m_p + torch.exp(logs_p) * torch.randn_like(m_p) * 0.66666) * x_mask
         z = self.flow(z_p, x_mask, g=g, reverse=True)
-        z = z[:, :, dec_head : dec_head + return_length]
-        x_mask = x_mask[:, :, dec_head : dec_head + return_length]
-        nsff0 = nsff0[:, skip_head : skip_head + return_length]
-        o = self.dec(z * x_mask, nsff0, g=g, n_res=formant_length)
+        dec_lead = 0
+        if (skip_head > 0 and dec_head > 0) and (formant_length is None or formant_length == return_length):
+            dec_lead = min(2, dec_head, skip_head)
+        dec_len = dec_lead + return_length
+        dec_start = dec_head - dec_lead
+        f0_start = skip_head - dec_lead
+        z = z[:, :, dec_start : dec_start + dec_len]
+        x_mask = x_mask[:, :, dec_start : dec_start + dec_len]
+        nsff0 = nsff0[:, f0_start : f0_start + dec_len]
+        o = self.dec(z * x_mask, nsff0, g=g, n_res=None if dec_lead > 0 else formant_length)
+        if dec_lead > 0:
+            start_s = dec_lead * self.dec.upp
+            o = o[:, :, start_s : start_s + return_length * self.dec.upp]
         o = torch.clip(o[0, 0], -1.0, 1.0)
         return o
 

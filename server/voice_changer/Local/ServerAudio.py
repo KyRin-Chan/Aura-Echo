@@ -35,6 +35,49 @@ Available sample rates:
 ERR_GENERIC_SERVER_AUDIO_ERROR = "A server audio error occurred."
 
 
+class _MicroClockDriftASRC:
+    """Small stateful linear ASRC used to keep the output ring near its target fill."""
+
+    def __init__(self, target_level: int = 0):
+        self.target_level = max(0, int(target_level))
+        self.ema_error = 0.0
+        self.integral = 0.0
+        self.delta = 0.0
+        self._last = 0.0
+        self._phase = 0.0
+        self._has_last = False
+
+    def process(self, samples: np.ndarray, available: int | None = None, target_level: int | None = None) -> np.ndarray:
+        x = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if available is not None:
+            target = max(1, int(self.target_level if target_level is None else target_level))
+            error = (int(available) - target) / float(target)
+            self.ema_error = 0.995 * self.ema_error + 0.005 * error
+            self.integral = float(np.clip(self.integral + self.ema_error * 0.00002, -0.0015, 0.0015))
+            self.delta = float(np.clip(self.ema_error * 0.08 + self.integral, -0.0015, 0.0015))
+        if x.size == 0 or abs(self.delta) <= 5e-5:
+            if x.size:
+                self._last = float(x[-1]); self._has_last = True
+                self._phase = 0.0
+            return x
+        src = np.concatenate(([self._last] if self._has_last else [], x))
+        base = 1 if self._has_last else 0
+        step = 1.0 + self.delta
+        positions = np.arange(self._phase, len(x), step, dtype=np.float64)
+        if positions.size == 0:
+            self._last = float(x[-1]); self._has_last = True
+            self._phase = max(0.0, self._phase + step - len(x))
+            return np.empty(0, dtype=np.float32)
+        absolute = positions + base
+        lo = np.minimum(absolute.astype(np.int64), len(src) - 1)
+        hi = np.minimum(lo + 1, len(src) - 1)
+        frac = (absolute - lo).astype(np.float32)
+        out = src[lo] + (src[hi] - src[lo]) * frac
+        self._phase = max(0.0, positions[-1] + step - len(x))
+        self._last = float(x[-1]); self._has_last = True
+        return out.astype(np.float32, copy=False)
+
+
 class ServerAudioCallbacks(Protocol):
     def on_audio(self, unpackedData: AudioInOutFloat) -> tuple[AudioInOutFloat, float, list[Union[int, float]], tuple | None]:
         ...
@@ -608,6 +651,7 @@ class ServerAudio:
             pass
 
         last_emit_ts = 0.0
+        asrc = _MicroClockDriftASRC()
 
         try:
             while not stop_event.is_set():
@@ -663,6 +707,14 @@ class ServerAudio:
 
                         if out_wav is not None and out_wav.size > 0:
                             if out_ring is not None:
+                                target_level = self._out_target_cushion + block_frame
+                                available = out_ring.available()
+                                # Let the ring establish its initial cushion before applying clock trim.
+                                out_wav = asrc.process(
+                                    out_wav,
+                                    available if available >= target_level // 2 else None,
+                                    target_level,
+                                )
                                 out_ring.write(out_wav)
                             if has_monitor and mon_ring is not None:
                                 mon_ring.write(out_wav)

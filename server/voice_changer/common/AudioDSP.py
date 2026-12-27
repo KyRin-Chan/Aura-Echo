@@ -1671,6 +1671,51 @@ class StatefulHighPassFilter:
         return np.asarray(out, dtype=np.float32)
 
 
+class StatefulTorchHighPassFilter:
+    """Stateful second-order Butterworth HPF with filter state kept on the input device."""
+
+    def __init__(self, cutoff_hz: float = 65.0, order: int = 2):
+        self.cutoff_hz = float(cutoff_hz)
+        self.order = max(1, int(order))
+        self._key = None
+        self._sos = None
+        self._zi = None
+
+    def reset(self) -> None:
+        if self._sos is not None:
+            self._zi = torch.zeros((self._sos.shape[0], 2), device=self._sos.device, dtype=self._sos.dtype)
+
+    def process(self, x: torch.Tensor, sample_rate: int) -> torch.Tensor:
+        if x.numel() == 0:
+            return x.reshape(-1)
+        sr = max(800, int(sample_rate))
+        key = (sr, x.device)
+        if key != self._key or self._sos is None:
+            cutoff = max(10.0, min(self.cutoff_hz, sr * 0.45))
+            coeff = scipy_signal.butter(self.order, cutoff, btype="highpass", fs=sr, output="sos")
+            self._sos = torch.as_tensor(coeff, device=x.device, dtype=torch.float64)
+            self._zi = torch.zeros((coeff.shape[0], 2), device=x.device, dtype=torch.float64)
+            self._key = key
+        sos = self._sos
+        state = self._zi
+        data = x.reshape(-1).to(torch.float64)
+        outputs = []
+        # Direct-form-II-transposed recurrence matches scipy.signal.sosfilt and retains device state.
+        for sample in data.unbind(0):
+            value = sample
+            for section in range(sos.shape[0]):
+                b0, b1, b2, _a0, a1, a2 = sos[section]
+                y = b0 * value + state[section, 0]
+                z1 = b1 * value - a1 * y + state[section, 1]
+                z2 = b2 * value - a2 * y
+                state[section, 0] = z1
+                state[section, 1] = z2
+                value = y
+            outputs.append(value)
+        self._zi = state
+        return torch.stack(outputs).to(dtype=x.dtype)
+
+
 def apply_speech_rms_envelope(
     audio_in_16k: torch.Tensor,
     audio_model: torch.Tensor,

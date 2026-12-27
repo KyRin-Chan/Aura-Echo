@@ -111,10 +111,12 @@ class PedalboardEffect(AudioEffect):
     def __init__(self, effect_type: str, channel: AudioChannel, order: int = 0):
         super().__init__(effect_type, channel, order)
         self._effect = None
-        self._init_effect()
+        self._effect_sample_rate = 48000
+        self._init_effect(sample_rate=self._effect_sample_rate)
     
-    def _init_effect(self):
+    def _init_effect(self, sample_rate: int = 48000):
         """Initialize the pedalboard effect"""
+        self._effect_sample_rate = max(1, int(sample_rate))
         if not PEDALBOARD_AVAILABLE:
             return
         
@@ -231,18 +233,19 @@ class PedalboardEffect(AudioEffect):
                 )
             
             elif self.effect_type == "convolution":
-                ir_type = self.parameters.get("impulseResponse", "hall")
+                ir_type = self.parameters.get("ir_type", self.parameters.get("impulseResponse", "hall"))
                 room_size = self.parameters.get("roomSize", 0.5)
                 damping = self.parameters.get("damping", 0.3)
                 mix = self.parameters.get("mix", 0.3)
                 
                 # Generate synthetic impulse response NumPy array
-                ir = _generate_synthetic_ir(ir_type, room_size, damping, sample_rate=48000)
+                sr = max(1, int(sample_rate))
+                ir = _generate_synthetic_ir(ir_type, room_size, damping, sample_rate=sr)
                 
                 # Spotify's Pedalboard supports passing a NumPy float32 array directly
                 self._effect = Convolution(
                     ir,
-                    sample_rate=48000,
+                    sample_rate=float(sr),
                     mix=mix
                 )
             
@@ -256,8 +259,40 @@ class PedalboardEffect(AudioEffect):
             self._effect = None
     
     def set_parameters(self, parameters: Dict[str, Any]) -> None:
+        old = dict(self.parameters)
         super().set_parameters(parameters)
-        self._init_effect()  # Reinitialize with new parameters
+        if self.effect_type == "convolution" and any(old.get(k) != self.parameters.get(k) for k in ("ir_type", "impulseResponse", "roomSize", "damping")):
+            self._init_effect(self._effect_sample_rate)
+            return
+        attr_maps = {
+            "gain": {"gain": "gain_db"},
+            "compressor": {"threshold": "threshold_db", "ratio": "ratio", "attack": "attack_ms", "release": "release_ms"},
+            "lowpass": {"cutoff": "cutoff_frequency_hz"},
+            "highpass": {"cutoff": "cutoff_frequency_hz"},
+            "chorus": {"rate": "rate_hz", "depth": "depth", "mix": "mix"},
+            "limiter": {"threshold": "threshold_db", "release": "release_ms"},
+            "peakFilter": {"cutoff": "cutoff_frequency_hz", "gain": "gain_db", "q": "q"},
+            "highShelfFilter": {"cutoff": "cutoff_frequency_hz", "gain": "gain_db", "q": "q"},
+            "lowShelfFilter": {"cutoff": "cutoff_frequency_hz", "gain": "gain_db", "q": "q"},
+            "reverb": {"roomSize": "room_size", "damping": "damping", "wetDryMix": "wet_level"},
+        }
+        mapping = attr_maps.get(self.effect_type)
+        if self.effect_type == "echo" and isinstance(self._effect, Pedalboard):
+            plugins = list(self._effect)
+            if len(plugins) >= 2:
+                echo_map = {"delayTime": (plugins[0], "delay_seconds", 0.001), "feedback": (plugins[0], "feedback", 1.0), "wetLevel": (plugins[0], "mix", 1.0), "highCut": (plugins[1], "cutoff_frequency_hz", 1.0)}
+                for key, (plugin, attr, scale) in echo_map.items():
+                    if key in parameters and hasattr(plugin, attr):
+                        setattr(plugin, attr, float(self.parameters[key]) * scale)
+                return
+        if mapping and self._effect is not None and not isinstance(self._effect, Pedalboard):
+            for key, attr in mapping.items():
+                if key in parameters and hasattr(self._effect, attr):
+                    setattr(self._effect, attr, self.parameters[key])
+            if self.effect_type == "reverb" and "wetDryMix" in parameters and hasattr(self._effect, "dry_level"):
+                self._effect.dry_level = 1.0 - float(self.parameters["wetDryMix"])
+            return
+        self._init_effect(self._effect_sample_rate)
 
     def get_pedalboard_plugins(self) -> List[Any]:
         """Return underlying Pedalboard plugin instance(s) for chain batching."""
@@ -272,6 +307,9 @@ class PedalboardEffect(AudioEffect):
             return audio_np
 
         try:
+            if self.effect_type == "convolution" and int(sample_rate) != self._effect_sample_rate:
+                self._effect_sample_rate = int(sample_rate)
+                self._init_effect(self._effect_sample_rate)
             arr = np.ascontiguousarray(audio_np, dtype=np.float32)
             was_1d = arr.ndim == 1
             if was_1d:

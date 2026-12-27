@@ -24,6 +24,7 @@ from voice_changer.common.AudioDSP import (
     MinimumPhaseFormantFilter,
     ReflectKaiserResampler,
     StatefulHighPassFilter,
+    StatefulTorchHighPassFilter,
     _select_uniform_active_audio,
     _to_mono_float32,
     apply_speech_rms_envelope,
@@ -80,6 +81,7 @@ class RVCr2(VoiceChangerModel):
         self.resampler_out: torch.nn.Module | None = None
         self.formant_filter = MinimumPhaseFormantFilter().to(self.device_manager.device)
         self._input_hpf = StatefulHighPassFilter(cutoff_hz=65.0)
+        self._torch_input_hpf = StatefulTorchHighPassFilter(cutoff_hz=65.0)
 
         self.input_sample_rate = self.settings.inputSampleRate
         self.output_sample_rate = self.settings.outputSampleRate
@@ -346,12 +348,14 @@ class RVCr2(VoiceChangerModel):
         dev = self.device_manager.device
         self.audio_buffer = torch.zeros(audio_buffer_size, dtype=torch.float32, device=dev)
         self.convert_buffer = torch.zeros(convert_size_16k, dtype=torch.float32, device=dev)
+        self.rms_ref_buffer = torch.zeros_like(self.convert_buffer)
         self.pitch_buffer = torch.zeros(self.convert_feature_size_16k + 1, dtype=torch.int64, device=dev)
         self.pitchf_buffer = torch.zeros(self.convert_feature_size_16k + 1, dtype=self.dtype, device=dev)
         self.voicing_conf_buffer = torch.zeros(self.convert_feature_size_16k + 1, dtype=torch.float32, device=dev)
 
         self._audio_scratch = torch.empty_like(self.audio_buffer)
         self._convert_scratch = torch.empty_like(self.convert_buffer)
+        self._rms_ref_scratch = torch.empty_like(self.rms_ref_buffer)
         self._pitch_scratch = torch.empty_like(self.pitch_buffer)
         self._pitchf_scratch = torch.empty_like(self.pitchf_buffer)
         self._voicing_conf_scratch = torch.empty_like(self.voicing_conf_buffer)
@@ -364,6 +368,7 @@ class RVCr2(VoiceChangerModel):
         self._last_voicing_audio_len = 0
         self._noise_gate.reset()
         self._input_hpf.reset()
+        self._torch_input_hpf.reset()
         if self.resampler_in is not None and hasattr(self.resampler_in, "reset"):
             self.resampler_in.reset()
         self.formant_filter.reset()
@@ -379,7 +384,7 @@ class RVCr2(VoiceChangerModel):
 
     def reset_state(self) -> None:
         """Reset streaming buffers and filter/F0 state without reallocating memory."""
-        for attr in ("audio_buffer", "convert_buffer", "pitch_buffer", "pitchf_buffer", "voicing_conf_buffer"):
+        for attr in ("audio_buffer", "convert_buffer", "rms_ref_buffer", "pitch_buffer", "pitchf_buffer", "voicing_conf_buffer"):
             buf = getattr(self, attr, None)
             if buf is not None:
                 buf.zero_()
@@ -391,6 +396,7 @@ class RVCr2(VoiceChangerModel):
         self._last_voicing_audio_len = 0
         self._noise_gate.reset()
         self._input_hpf.reset()
+        self._torch_input_hpf.reset()
         if self.resampler_in is not None and hasattr(self.resampler_in, "reset"):
             self.resampler_in.reset()
         if self.formant_filter is not None:
@@ -552,12 +558,15 @@ class RVCr2(VoiceChangerModel):
         self._last_tail_voiced_ratio = None
 
     def _prepare_16k_input(self, audio_in: AudioInOutFloat) -> tuple[torch.Tensor, int]:
-        if isinstance(audio_in, torch.Tensor):
-            audio_np = audio_in.detach().cpu().numpy()
+        if isinstance(audio_in, torch.Tensor) and audio_in.is_cuda:
+            audio_in_t = self._torch_input_hpf.process(audio_in.detach(), self.input_sample_rate)
         else:
-            audio_np = np.asarray(audio_in, dtype=np.float32)
-        audio_hp = self._input_hpf.process(audio_np, self.input_sample_rate)
-        audio_in_t = torch.as_tensor(audio_hp, dtype=torch.float32, device=self.device_manager.device)
+            if isinstance(audio_in, torch.Tensor):
+                audio_np = audio_in.detach().cpu().numpy()
+            else:
+                audio_np = np.asarray(audio_in, dtype=np.float32)
+            audio_hp = self._input_hpf.process(audio_np, self.input_sample_rate)
+            audio_in_t = torch.as_tensor(audio_hp, dtype=torch.float32, device=self.device_manager.device)
         audio_in_16k = self.resampler_in(audio_in_t)
         self._sync_formant_filter()
 
@@ -567,13 +576,19 @@ class RVCr2(VoiceChangerModel):
 
         return audio_in_16k, pitch_hop_frames
 
-    def feed_context(self, audio_in: AudioInOutFloat, preserve_speech_state: bool = False) -> None:
+    def feed_context(
+        self, audio_in: AudioInOutFloat, preserve_speech_state: bool = False, context_scale: float = 1.0
+    ) -> None:
         """Advance resampler/conversion context buffers when a chunk's inference is skipped."""
         if self.pipeline is None or self.resampler_in is None:
             return
         audio_in_16k, pitch_hop_frames = self._prepare_16k_input(audio_in)
-        circular_write(audio_in_16k, self.audio_buffer, scratch=self._audio_scratch)
-        circular_write(audio_in_16k, self.convert_buffer, scratch=self._convert_scratch)
+        ref_buf = getattr(self, "rms_ref_buffer", None)
+        if ref_buf is not None:
+            circular_write(audio_in_16k, ref_buf, scratch=getattr(self, "_rms_ref_scratch", None))
+        context_16k = audio_in_16k * float(context_scale)
+        circular_write(context_16k, self.audio_buffer, scratch=self._audio_scratch)
+        circular_write(context_16k, self.convert_buffer, scratch=self._convert_scratch)
         if preserve_speech_state:
             self._shift_pitch_buffers_hold(pitch_hop_frames)
         else:
@@ -913,12 +928,10 @@ class RVCr2(VoiceChangerModel):
                     getattr(self.settings, "noiseSuppression", False)
                     or getattr(self.settings, "noiseSuppression2", False)
                 )
-                context_in = (
-                    np.asarray(audio_in, dtype=np.float32)
-                    if denoiser_active
-                    else np.asarray(audio_in, dtype=np.float32) * np.float32(0.25)
+                self.feed_context(
+                    np.asarray(audio_in, dtype=np.float32),
+                    context_scale=1.0 if denoiser_active else 0.25,
                 )
-                self.feed_context(context_in)
                 if hasattr(self.pipeline.pitchExtractor, "reset"):
                     self.pipeline.pitchExtractor.reset()
                 if hasattr(self.pipeline, "reset_index_state"):
@@ -937,12 +950,18 @@ class RVCr2(VoiceChangerModel):
         self._last_pitch_hop_frames = max(1, int(pitch_hop_frames))
         circular_write(audio_in_16k, self.audio_buffer, scratch=self._audio_scratch)
         circular_write(audio_in_16k, self.convert_buffer, scratch=self._convert_scratch)
+        ref_buf = getattr(self, "rms_ref_buffer", None)
+        if ref_buf is not None:
+            circular_write(audio_in_16k, ref_buf, scratch=getattr(self, "_rms_ref_scratch", None))
 
         tail_frames = int(getattr(self, "tail_frames", 0) or 0)
         if self.convert_buffer is not None and self.return_length > 0:
-            end_16k = max(0, int(self.convert_buffer.shape[0]) - tail_frames * WINDOW_SIZE)
+            ref_buf = getattr(self, "rms_ref_buffer", None)
+            if ref_buf is None:
+                ref_buf = self.convert_buffer
+            end_16k = max(0, int(ref_buf.shape[0]) - tail_frames * WINDOW_SIZE)
             start_16k = max(0, end_16k - int(self.return_length) * WINDOW_SIZE)
-            rms_ref_16k = self.convert_buffer[start_16k:end_16k]
+            rms_ref_16k = ref_buf[start_16k:end_16k]
         else:
             rms_ref_16k = self.audio_buffer
 

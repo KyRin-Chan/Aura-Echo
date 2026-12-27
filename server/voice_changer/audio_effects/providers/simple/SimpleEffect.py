@@ -26,8 +26,12 @@ class SimpleEffect(AudioEffect):
         """Initialize internal state for the effect."""
         if self.effect_type == "lowpass":
             self._lowpass_zi = None
+            self._lowpass_key = None
+            self._lowpass_sos = None
         elif self.effect_type == "highpass":
             self._highpass_zi = None
+            self._highpass_key = None
+            self._highpass_sos = None
         elif self.effect_type == "delay":
             self._delay_buffer_np: Optional[np.ndarray] = None
             self._delay_index = 0
@@ -158,22 +162,53 @@ class SimpleEffect(AudioEffect):
     def _apply_lowpass_np(self, audio_np: np.ndarray, sample_rate: int) -> np.ndarray:
         cutoff = min(max(float(self.parameters.get("cutoff", 1000.0)), 20.0), sample_rate * 0.48)
         sos = self._get_butter_sos("lp", cutoff, "lowpass", sample_rate)
-
+        key = (round(cutoff, 6), int(sample_rate))
+        changed = self._lowpass_zi is not None and self._lowpass_key != key
+        old_out = None
+        if changed:
+            old_out, _ = scipy.signal.sosfilt(self._lowpass_sos, audio_np, zi=self._lowpass_zi.copy())
+        if self._lowpass_zi is None or self._lowpass_zi.shape[0] != sos.shape[0] or changed:
+            self._lowpass_zi = scipy.signal.sosfilt_zi(sos) * float(audio_np[0])
+        if changed:
+            new_out, self._lowpass_zi = scipy.signal.sosfilt(sos, audio_np, zi=self._lowpass_zi)
+            fade_n = min(64, len(audio_np))
+            if fade_n:
+                phase = np.linspace(0.0, np.pi / 2.0, fade_n, endpoint=True, dtype=np.float64)
+                old_w, new_w = np.cos(phase) ** 2, np.sin(phase) ** 2
+                new_out[:fade_n] = old_out[:fade_n] * old_w + new_out[:fade_n] * new_w
+            self._lowpass_key, self._lowpass_sos = key, sos
+            return np.nan_to_num(new_out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32, copy=False)
         if self._lowpass_zi is None or self._lowpass_zi.shape[0] != sos.shape[0]:
             self._lowpass_zi = scipy.signal.sosfilt_zi(sos) * 0.0
 
         processed, self._lowpass_zi = scipy.signal.sosfilt(sos, audio_np, zi=self._lowpass_zi)
+        self._lowpass_key, self._lowpass_sos = key, sos
         processed = np.nan_to_num(processed, nan=0.0, posinf=0.0, neginf=0.0)
         return processed.astype(np.float32, copy=False)
 
     def _apply_highpass_np(self, audio_np: np.ndarray, sample_rate: int) -> np.ndarray:
         cutoff = min(max(float(self.parameters.get("cutoff", 1000.0)), 20.0), sample_rate * 0.48)
         sos = self._get_butter_sos("hp", cutoff, "highpass", sample_rate)
-
+        key = (round(cutoff, 6), int(sample_rate))
+        changed = self._highpass_zi is not None and self._highpass_key != key
+        old_out = None
+        if changed:
+            old_out, _ = scipy.signal.sosfilt(self._highpass_sos, audio_np, zi=self._highpass_zi.copy())
+        if self._highpass_zi is None or self._highpass_zi.shape[0] != sos.shape[0] or changed:
+            self._highpass_zi = scipy.signal.sosfilt_zi(sos) * float(audio_np[0])
+        if changed:
+            new_out, self._highpass_zi = scipy.signal.sosfilt(sos, audio_np, zi=self._highpass_zi)
+            fade_n = min(64, len(audio_np))
+            if fade_n:
+                phase = np.linspace(0.0, np.pi / 2.0, fade_n, endpoint=True, dtype=np.float64)
+                new_out[:fade_n] = old_out[:fade_n] * (np.cos(phase) ** 2) + new_out[:fade_n] * (np.sin(phase) ** 2)
+            self._highpass_key, self._highpass_sos = key, sos
+            return np.nan_to_num(new_out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32, copy=False)
         if self._highpass_zi is None or self._highpass_zi.shape[0] != sos.shape[0]:
             self._highpass_zi = scipy.signal.sosfilt_zi(sos) * 0.0
 
         processed, self._highpass_zi = scipy.signal.sosfilt(sos, audio_np, zi=self._highpass_zi)
+        self._highpass_key, self._highpass_sos = key, sos
         processed = np.nan_to_num(processed, nan=0.0, posinf=0.0, neginf=0.0)
         return processed.astype(np.float32, copy=False)
 

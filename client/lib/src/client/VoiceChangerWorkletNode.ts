@@ -26,6 +26,7 @@ export class VoiceChangerWorkletNode extends AudioWorkletNode {
 
   private setting: WorkletNodeSetting = DefaultClientSettng.workletNodeSetting;
   private requestChunks: Int16Array = new Int16Array(this.setting.inputChunkNum * 128);
+  private ditherState = 0x4f1bbcdc;
   private chunkCounter: number = 0;
   private socket: Socket<DefaultEventsMap, DefaultEventsMap> | null = null;
   private wsSocket: WebSocket | null = null;
@@ -370,7 +371,9 @@ export class VoiceChangerWorkletNode extends AudioWorkletNode {
       const offset = inputData.length * this.chunkCounter;
       for (let i = 0; i < inputData.length; i++) {
         let s = Math.max(-1, Math.min(1, inputData[i]));
-        this.requestChunks[offset + i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+        const x = this.randomUnit() - this.randomUnit();
+        const scaled = (s < 0 ? s * 0x8000 : s * 0x7fff) + x;
+        this.requestChunks[offset + i] = Math.max(-32768, Math.min(32767, Math.round(scaled)));
       }
 
       //// リクエストバッファの中身が、リクエスト送信数と違う場合は処理終了。
@@ -398,6 +401,15 @@ export class VoiceChangerWorkletNode extends AudioWorkletNode {
       // );
     }
   }
+
+  private randomUnit = (): number => {
+    let x = this.ditherState | 0;
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    this.ditherState = x | 0;
+    return (x >>> 0) / 4294967296;
+  };
 
   private sendBuffer = async (newBuffer: ArrayBuffer) => {
     const timestamp = Date.now();

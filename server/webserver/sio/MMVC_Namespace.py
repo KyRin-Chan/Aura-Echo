@@ -56,6 +56,7 @@ class MMVC_Namespace(socketio.AsyncNamespace):
         self.clock_trackers: dict[str, ClockDriftTracker] = {}
         self.stale_stats = {}
         self.sid_locks: dict[str, asyncio.Lock] = {}
+        self._dither_rng = np.random.default_rng(1)
         self.voiceChangerManager.setEmitTo(self.emit_coroutine)
         self.voiceChangerManager.setProgressEmitTo(self.emit_progress_coroutine)
 
@@ -134,7 +135,9 @@ class MMVC_Namespace(socketio.AsyncNamespace):
             else:
                 ping = recv_timestamp - ts
                 out_audio = np.nan_to_num(out_audio)
-                out_audio = np.round(np.clip(out_audio, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+                scaled = np.clip(out_audio, -1.0, 1.0) * 32767.0
+                scaled += self._dither_rng.random(scaled.shape) - self._dither_rng.random(scaled.shape)
+                out_audio = np.clip(np.rint(scaled), -32768, 32767).astype(np.int16).tobytes()
                 send_timestamp = round(time() * 1000)
                 await self.emit("response", [send_timestamp, out_audio, ping, vol, perf], to=sid)
 

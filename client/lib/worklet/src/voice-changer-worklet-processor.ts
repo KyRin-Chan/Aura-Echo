@@ -51,6 +51,14 @@ class VoiceChangerWorkletProcessor extends AudioWorkletProcessor {
     private hasExplicitChunkNum = false;
     private inputAccum = new Int16Array(RENDER_QUANTUM_FRAMES);
     private inputOffset = 0;
+    private ditherState = 0x6d2b79f5;
+
+    private randomUnit(): number {
+        let x = this.ditherState | 0;
+        x ^= x << 13; x ^= x >>> 17; x ^= x << 5;
+        this.ditherState = x | 0;
+        return (x >>> 0) / 4294967296;
+    }
 
     // Preallocated circular ring buffer for jitter-free playback
     private ringBuffer = new Float32Array(RING_BUFFER_SIZE);
@@ -261,7 +269,8 @@ class VoiceChangerWorkletProcessor extends AudioWorkletProcessor {
             for (let i = 0; i < copyCount; i++) {
                 const raw = inputChannel[srcIdx + i];
                 const clamped = raw < -1.0 ? -1.0 : raw > 1.0 ? 1.0 : raw;
-                dst[base + i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+                const scaled = (clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff) + this.randomUnit() - this.randomUnit();
+                dst[base + i] = Math.max(-32768, Math.min(32767, Math.round(scaled)));
             }
 
             this.inputOffset += copyCount;

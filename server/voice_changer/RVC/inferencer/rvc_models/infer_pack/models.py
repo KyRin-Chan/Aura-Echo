@@ -391,12 +391,22 @@ class SineGen(torch.nn.Module):
         ).transpose(1, 2)
         rad_inc = (f0_up / float(self.sampling_rate)) * uv_up
         rad = torch.cumsum(rad_inc, dim=1)
-        if init_phase is not None:
-            rad = rad + init_phase.to(device=rad.device, dtype=torch.float32).reshape(1, 1, 1)
-        rad = torch.fmod(rad, 1.0)
-        b = torch.arange(1, self.dim + 1, dtype=torch.float32, device=f0.device).reshape(1, 1, -1)
-        rad = rad * b
-        if self.dim > 1:
+        if init_phase is not None and init_phase.numel() == 1:
+            rad = torch.fmod(
+                rad + init_phase.to(device=rad.device, dtype=torch.float32).reshape(1, 1, 1), 1.0
+            )
+            b = torch.arange(1, self.dim + 1, dtype=torch.float32, device=f0.device).reshape(1, 1, -1)
+            rad = rad * b
+        elif init_phase is not None and init_phase.numel() == self.dim:
+            rad = torch.fmod(rad, 1.0)
+            b = torch.arange(1, self.dim + 1, dtype=torch.float32, device=f0.device).reshape(1, 1, -1)
+            rad = rad * b
+            rad = rad + init_phase.to(device=rad.device, dtype=torch.float32).reshape(1, 1, self.dim)
+        else:
+            rad = torch.fmod(rad, 1.0)
+            b = torch.arange(1, self.dim + 1, dtype=torch.float32, device=f0.device).reshape(1, 1, -1)
+            rad = rad * b
+        if self.dim > 1 and init_phase is None:
             rand_ini = torch.rand(1, 1, self.dim, dtype=torch.float32, device=f0.device)
             rand_ini[..., 0] = 0.0
             rad = rad + rand_ini

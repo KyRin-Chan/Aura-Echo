@@ -1,4 +1,5 @@
 import contextlib
+import inspect
 import torch
 import json
 from const import EnumInferenceTypes
@@ -14,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 
 class RVCInferencer(Inferencer):
+    supports_init_phase: bool = True
     def load_model(self, file: str):
         device_manager = DeviceManager.get_instance()
         dev = device_manager.device
@@ -49,6 +51,7 @@ class RVCInferencer(Inferencer):
         self.model_dtype = target_dtype
 
         self.model = model
+        self._model_accepts_init_phase = "init_phase" in inspect.signature(self.model.infer).parameters
         return self
 
     def infer(
@@ -61,6 +64,7 @@ class RVCInferencer(Inferencer):
         skip_head: int,
         return_length: int,
         formant_length: int,
+        init_phase: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert pitch is not None or pitchf is not None, "Pitch or Pitchf is not found."
 
@@ -75,14 +79,19 @@ class RVCInferencer(Inferencer):
             else contextlib.nullcontext()
         )
         with amp_ctx:
+            infer_kwargs = dict(
+                skip_head=skip_head,
+                return_length=return_length,
+                formant_length=formant_length,
+            )
+            if getattr(self, "_model_accepts_init_phase", False):
+                infer_kwargs["init_phase"] = init_phase
             res = self.model.infer(
                 feats_t,
                 pitch_length,
                 pitch,
                 pitchf_t,
                 sid,
-                skip_head=skip_head,
-                return_length=return_length,
-                formant_length=formant_length
+                **infer_kwargs
             )
         return res[0][0, 0]

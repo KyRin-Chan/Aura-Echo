@@ -318,6 +318,9 @@ class VoiceChangerV2:
         self.fade_out_window: torch.Tensor = torch.cos(0.5 * np.pi * linspace) ** 2
         self.fade_in_power_window: torch.Tensor = torch.sin(0.5 * np.pi * linspace)
         self.fade_out_power_window: torch.Tensor = torch.cos(0.5 * np.pi * linspace)
+        self._fade_u_sq = self.fade_in_window.square()
+        self._fade_v_sq = self.fade_out_window.square()
+        self._fade_two_uv = 2.0 * self.fade_in_window * self.fade_out_window
 
         short_len = min(
             self.crossfade_frame,
@@ -386,13 +389,22 @@ class VoiceChangerV2:
         mixed_np = np.zeros(block_size, dtype=np.float32)
         if self._was_voiced and self.sola_buffer is not None:
             fade_len = min(block_size, self.crossfade_frame)
+            block_t = torch.zeros(block_size, device=self.sola_buffer.device, dtype=torch.float32)
             if fade_len > 0:
                 tail_t = self.sola_buffer[:fade_len] * self.fade_out_window[:fade_len]
                 if self.vcmodel is not None:
                     last_g = getattr(self.vcmodel, "_rms_gain_ema_t", None)
                     if isinstance(last_g, torch.Tensor) and last_g.numel() == 1:
                         tail_t = tail_t * last_g.to(device=tail_t.device, dtype=tail_t.dtype)
-                mixed_np[:fade_len] = tail_t.detach().cpu().numpy()
+                block_t[:fade_len] = tail_t
+            ff = getattr(self.vcmodel, "formant_filter", None)
+            if ff is not None and callable(getattr(ff, "apply_post", None)):
+                filtered = ff.apply_post(block_t)
+                if isinstance(filtered, torch.Tensor) and filtered.shape == block_t.shape:
+                    block_t = filtered
+                if callable(getattr(ff, "reset", None)):
+                    ff.reset()
+            mixed_np = block_t.detach().to(dtype=torch.float32).cpu().numpy()
             self.sola_buffer.zero_()
             self._was_voiced = False
             self._last_sola_offset = 0
@@ -588,6 +600,9 @@ class VoiceChangerV2:
             is_cold_start = True
             sola_offset = 0
         else:
+            conv_min_len = self.crossfade_frame + self.sola_search_frame
+            if audio.shape[0] < conv_min_len:
+                audio = F.pad(audio, (0, conv_min_len - int(audio.shape[0])))
             sola_sum_sq = torch.dot(self.sola_buffer, self.sola_buffer)
             sola_energy = sola_sum_sq / float(self.crossfade_frame)
             conv_input = audio[None, None, : self.crossfade_frame + self.sola_search_frame]
@@ -613,6 +628,8 @@ class VoiceChangerV2:
             is_cold_start = bool(int(round(sync_vals[0])))
             sola_offset = 0 if is_cold_start else int(round(sync_vals[1]))
             coherence_val = float(sync_vals[2])
+            if not is_cold_start and coherence_val < 0.15:
+                sola_offset = min(max(0, int(self._last_sola_offset)), self.sola_search_frame)
             if tail_ratio_t is not None and len(sync_vals) > 3:
                 self.vcmodel._last_tail_voiced_ratio = float(sync_vals[3])
 
@@ -642,8 +659,13 @@ class VoiceChangerV2:
             )
         else:
             if coherence is not None:
-                win_in = torch.lerp(self.fade_in_power_window, self.fade_in_window, coherence)
-                win_out = torch.lerp(self.fade_out_power_window, self.fade_out_window, coherence)
+                corr_peak = torch.clamp(corr_peak, 0.0, 1.0)
+                denom = torch.rsqrt(torch.clamp(
+                    self._fade_u_sq + self._fade_v_sq + corr_peak * self._fade_two_uv,
+                    min=1e-6,
+                ))
+                win_in = self.fade_in_window * denom
+                win_out = self.fade_out_window * denom
             else:
                 win_in = self.fade_in_window
                 win_out = self.fade_out_window

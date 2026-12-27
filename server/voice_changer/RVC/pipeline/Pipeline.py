@@ -549,21 +549,28 @@ class Pipeline:
                     log2_new = torch.log2(f0_new.clamp_min(1e-3))
                     inlier = (f0_new >= 55.0) & (f0_new <= 800.0) & ((log2_new - base_src_mean).abs() <= 1.2)
                     inlier_f = inlier.to(dtype=torch.float32)
-                    n_v_f, sum_log2 = torch.stack([
-                        inlier_f.sum(),
-                        torch.where(inlier, log2_new, torch.zeros_like(log2_new)).sum(),
-                    ]).tolist()
-                    n_v = int(round(n_v_f))
-                    if n_v > 0:
-                        mean_log2 = float(sum_log2) / float(n_v)
-                        alpha = 1.0 / 1500.0
-                        decay = (1.0 - alpha) ** n_v
-                        self._online_src_log2_ema = decay * float(self._online_src_log2_ema) + (1.0 - decay) * mean_log2
-                        self._online_src_voiced_frames += n_v
-
-                    drift = max(-2.0 / 12.0, min(2.0 / 12.0, float(self._online_src_log2_ema) - base_src_mean))
-                    ramp = min(1.0, float(self._online_src_voiced_frames) / 300.0)
-                    effective_src_mean = base_src_mean + drift * ramp
+                    n_v_t = inlier_f.sum()
+                    sum_log2_t = torch.where(inlier, log2_new, torch.zeros_like(log2_new)).sum()
+                    # Keep the chunk aggregation and EMA arithmetic on the pitch device.
+                    if self._online_src_cfg_key != cfg_key or not isinstance(self._online_src_log2_ema, torch.Tensor):
+                        self._online_src_log2_ema = torch.tensor(base_src_mean, device=f0.device, dtype=torch.float32)
+                        self._online_src_voiced_frames_t = torch.zeros((), device=f0.device, dtype=torch.float32)
+                    mean_log2_t = sum_log2_t / n_v_t.clamp_min(1.0)
+                    alpha = 1.0 / 1500.0
+                    decay = torch.pow(torch.tensor(1.0 - alpha, device=f0.device), n_v_t)
+                    has_voiced = n_v_t > 0
+                    self._online_src_log2_ema = torch.where(
+                        has_voiced,
+                        decay * self._online_src_log2_ema + (1.0 - decay) * mean_log2_t,
+                        self._online_src_log2_ema,
+                    )
+                    self._online_src_voiced_frames_t = self._online_src_voiced_frames_t + n_v_t
+                    n_v_host = int(n_v_t.detach().cpu())
+                    if n_v_host > 0:
+                        self._online_src_voiced_frames += n_v_host
+                    drift = (self._online_src_log2_ema - base_src_mean).clamp(-2.0 / 12.0, 2.0 / 12.0)
+                    ramp = (self._online_src_voiced_frames_t / 300.0).clamp(0.0, 1.0)
+                    effective_src_mean = float((base_src_mean + drift * ramp).detach().cpu())
 
                 f0 = map_f0_distribution(
                     f0,
@@ -1779,22 +1786,35 @@ class Pipeline:
                 )
                 t.record("mid-precess")
 
+                target_sr_ctx = int(output_sr) if (output_sr is not None and int(output_sr) > 0) else int(self.model_sr)
+                resample_context = (int(scaled_window) * int(self.model_sr)) != (int(self.model_window) * target_sr_ctx)
+                total_feat_frames = int(feats_in.shape[1])
+                ctx_lead = min(int(skip_head), 2) if resample_context and return_length > 0 else 0
+                ctx_tail = min(max(0, total_feat_frames - (int(skip_head) + int(return_length))), 2) if resample_context and return_length > 0 else 0
+                skip_head_infer = int(skip_head) - ctx_lead
+                return_length_infer = int(return_length) + ctx_lead + ctx_tail
+
                 if self.use_f0 and getattr(self.inferencer, "supports_init_phase", False):
                     init_phase_t = self._get_nsf_phase_tensor(self.device)
+                    if ctx_lead > 0 and pitchf_infer is not None:
+                        lead_f0 = pitchf_infer[0, :ctx_lead].float()
+                        frame_sec = float(self.model_window) / float(max(1, self.model_sr))
+                        lead_phase_delta = lead_f0.sum() * frame_sec
+                        init_phase_t = torch.remainder(init_phase_t - lead_phase_delta.reshape(1), 1.0)
                     out = self.inferencer.infer(
                         feats_in,
                         p_len,
                         pitch_in,
                         pitchf_infer,
                         sid_t,
-                        skip_head,
-                        return_length,
+                        skip_head_infer,
+                        return_length_infer,
                         formant_length,
                         init_phase=init_phase_t,
                     ).float()
                 else:
                     out = self.inferencer.infer(
-                        feats_in, p_len, pitch_in, pitchf_infer, sid_t, skip_head, return_length, formant_length
+                        feats_in, p_len, pitch_in, pitchf_infer, sid_t, skip_head_infer, return_length_infer, formant_length
                     ).float()
                 if (
                     self.use_f0
@@ -1845,11 +1865,15 @@ class Pipeline:
                         ).to(self.device)
                         self._formant_resamplers[resampler_key] = resampler
                     if scaled_window != self.model_window:
-                        slice_len = min(out.shape[-1], return_length * scaled_window)
+                        slice_len = min(out.shape[-1], return_length_infer * scaled_window)
                         out = resampler(out[:slice_len])
                     else:
                         out = resampler(out)
                     target_len = max(1, int(round(return_length * (self.model_window / float(self.model_sr)) * target_sr)))
+                    if ctx_lead > 0:
+                        lead_samples = int(round(ctx_lead * (self.model_window / float(self.model_sr)) * target_sr))
+                        if out.shape[-1] >= target_len + lead_samples:
+                            out = out[lead_samples:]
                     if out.shape[-1] > target_len:
                         out = out[:target_len]
                     elif out.shape[-1] < target_len:

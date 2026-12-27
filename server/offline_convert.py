@@ -40,6 +40,31 @@ from voice_changer.VoiceChangerManager import VoiceChangerManager  # noqa: E402
 logger = logging.getLogger("offline_convert")
 
 
+class _ExactLengthStreamWriter:
+    def __init__(self, writer, delay_samples: int, target_samples: int):
+        self.writer = writer
+        self.delay_remaining = max(0, int(delay_samples))
+        self.target_samples = max(0, int(target_samples))
+        self.written = 0
+
+    def write_chunk(self, chunk: np.ndarray) -> None:
+        audio = np.asarray(chunk, dtype=np.float32).reshape(-1)
+        skip = min(self.delay_remaining, len(audio))
+        self.delay_remaining -= skip
+        remaining = self.target_samples - self.written
+        audio = audio[skip:skip + remaining]
+        if audio.size:
+            self.writer.write(np.clip(audio, -1.0, 1.0).astype(np.float32, copy=False))
+            self.written += len(audio)
+
+    def finish(self) -> int:
+        if self.written < self.target_samples:
+            padding = self.target_samples - self.written
+            self.writer.write(np.zeros(padding, dtype=np.float32))
+            self.written += padding
+        return self.written
+
+
 def setup_logging(log_level: str) -> None:
     """Configure console logging for offline conversion."""
     logging.basicConfig(
@@ -133,7 +158,32 @@ def resolve_default_output(input_path: str) -> str:
 def load_mono_audio(input_path: str, target_sr: int) -> tuple[np.ndarray, int]:
     """Read input audio as mono float32 and resample to target_sr if needed."""
     data, file_sr = sf.read(input_path, dtype="float32", always_2d=True)
-    audio_mono = data.mean(axis=1).astype(np.float32, copy=False)
+    if data.shape[1] == 1:
+        audio_mono = data[:, 0].astype(np.float32, copy=False)
+    else:
+        mean = data.mean(axis=1)
+        mono_rms = float(np.sqrt(np.mean(mean * mean))) if mean.size else 0.0
+        channel_rms = np.sqrt(np.mean(data * data, axis=0)) if data.shape[0] else np.zeros(data.shape[1])
+        max_rms = float(channel_rms.max(initial=0.0))
+        if data.shape[1] == 2 and np.std(data[:, 0]) > 1e-8 and np.std(data[:, 1]) > 1e-8:
+            corr = float(np.corrcoef(data[:, 0], data[:, 1])[0, 1])
+        else:
+            corr = 0.0
+        loss_db = 20.0 * math.log10(max(mono_rms, 1e-12) / max(max_rms, 1e-12))
+        if corr < -0.35 and loss_db < -6.0:
+            ref_idx = int(np.argmax(channel_rms))
+            ref = data[:, ref_idx]
+            aligned = data.copy()
+            signs = np.sign(np.sum(data * ref[:, None], axis=0))
+            signs[signs == 0] = 1.0
+            aligned *= signs.astype(np.float32)[None, :]
+            audio_mono = aligned.mean(axis=1)
+            rms = float(np.sqrt(np.mean(audio_mono * audio_mono))) if audio_mono.size else 0.0
+            if rms > 1e-12:
+                audio_mono *= np.float32(max_rms / rms)
+        else:
+            audio_mono = mean
+        audio_mono = audio_mono.astype(np.float32, copy=False)
     orig_len = len(audio_mono)
     if file_sr != target_sr and orig_len > 0:
         g = math.gcd(target_sr, file_sr)
@@ -269,7 +319,14 @@ def main() -> int:
         f"in {total_blocks} blocks (chunk={args.chunk_sec:.2f}s / {block_size} samples, delay={delay_samples} samples)..."
     )
 
-    out_chunks: list[np.ndarray] = []
+    parent = os.path.dirname(os.path.abspath(output_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    ext = os.path.splitext(output_path)[1].lower()
+    # libsndfile streams WAV/FLAC/OGG directly; keep MP3 on the existing encoder path.
+    stream_path = output_path if ext != ".mp3" else output_path + ".wav"
+    writer = sf.SoundFile(stream_path, mode="w", samplerate=out_sr, channels=1, format="WAV" if ext == ".mp3" else None)
+    stream_writer = _ExactLengthStreamWriter(writer, delay_samples, target_out_len)
     progress_interval = max(1, min(50, total_blocks // 20 or 1))
     t_start = time.perf_counter()
 
@@ -278,7 +335,8 @@ def main() -> int:
             start_sample = idx * block_size
             block = padded_audio[start_sample : start_sample + block_size]
             out_block, _vol, _perf = vcm.vc.on_request(block)
-            out_chunks.append(np.asarray(out_block, dtype=np.float32).reshape(-1))
+            chunk = np.asarray(out_block, dtype=np.float32).reshape(-1)
+            stream_writer.write_chunk(chunk)
 
             done = idx + 1
             if done % progress_interval == 0 or done == total_blocks:
@@ -292,24 +350,15 @@ def main() -> int:
                     f"elapsed={elapsed:6.1f}s | RTF={rtf:.3f} | ETA={eta:5.1f}s"
                 )
 
-    out_audio = np.concatenate(out_chunks) if out_chunks else np.empty(0, dtype=np.float32)
-    if delay_samples > 0 and out_audio.size > delay_samples:
-        out_audio = out_audio[delay_samples:]
-    elif delay_samples > 0:
-        out_audio = np.empty(0, dtype=np.float32)
-
-    if out_audio.size > target_out_len:
-        out_audio = out_audio[:target_out_len]
-    elif out_audio.size < target_out_len:
-        out_audio = np.pad(out_audio, (0, target_out_len - out_audio.size), mode="constant")
-
-    out_audio = np.clip(out_audio, -1.0, 1.0).astype(np.float32, copy=False)
-
-    logger.info(f"Writing converted audio to '{output_path}'...")
-    write_audio(output_path, out_audio, out_sr)
+    written = stream_writer.finish()
+    writer.close()
+    if ext == ".mp3":
+        temp_audio, _ = sf.read(stream_path, dtype="float32")
+        write_audio(output_path, np.asarray(temp_audio, dtype=np.float32), out_sr)
+        os.remove(stream_path)
 
     total_wall = time.perf_counter() - t_start
-    out_duration_sec = len(out_audio) / float(out_sr)
+    out_duration_sec = target_out_len / float(out_sr)
     overall_rtf = total_wall / max(1e-6, in_duration_sec)
     logger.info(
         f"Done! Input: {input_path} ({format_duration(in_duration_sec)}) -> "

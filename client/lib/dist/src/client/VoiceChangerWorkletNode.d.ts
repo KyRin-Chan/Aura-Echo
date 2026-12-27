@@ -9,6 +9,7 @@ export declare class VoiceChangerWorkletNode extends AudioWorkletNode {
     private listener;
     private setting;
     private requestChunks;
+    private ditherState;
     private chunkCounter;
     private socket;
     private wsSocket;
@@ -39,6 +40,7 @@ export declare class VoiceChangerWorkletNode extends AudioWorkletNode {
     createSocketIO: () => void;
     postReceivedVoice: (u8data: Uint8Array) => void;
     handleMessage(event: any): void;
+    private randomUnit;
     private sendBuffer;
     configure: (_: WorkletSetting) => void;
     start: () => Promise<void>;
