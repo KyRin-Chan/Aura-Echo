@@ -356,6 +356,12 @@ class SineGen(torch.nn.Module):
         self.dim = self.harmonic_num + 1
         self.sampling_rate = samp_rate
         self.voiced_threshold = voiced_threshold
+        if self.dim > 1:
+            k = torch.arange(self.dim, dtype=torch.float32)
+            phase_offset = torch.fmod(0.5 * k * (k - 1.0) / float(self.dim), 1.0).reshape(1, 1, self.dim)
+        else:
+            phase_offset = torch.zeros(1, 1, 1, dtype=torch.float32)
+        self.register_buffer("_harmonic_phase_offset", phase_offset, persistent=False)
 
     def _f02uv(self, f0: torch.Tensor):
         # generate uv signal
@@ -397,6 +403,8 @@ class SineGen(torch.nn.Module):
             )
             b = torch.arange(1, self.dim + 1, dtype=torch.float32, device=f0.device).reshape(1, 1, -1)
             rad = rad * b
+            if self.dim > 1:
+                rad = rad + self._harmonic_phase_offset.to(device=rad.device, dtype=torch.float32)
         elif init_phase is not None and init_phase.numel() == self.dim:
             rad = torch.fmod(rad, 1.0)
             b = torch.arange(1, self.dim + 1, dtype=torch.float32, device=f0.device).reshape(1, 1, -1)

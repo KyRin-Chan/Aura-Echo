@@ -677,24 +677,38 @@ class RMVPEFcpePitchExtractor(PitchExtractor):
             s2 = self._calibrate_confidence(c2, self.fcpe_sustain_threshold, 0.035)
             tail = min(4, t)
             if tail:
-                ramp = torch.as_tensor(_TAIL_RAMP_NP[-tail:].copy(), device=audio.device)
+                cache = getattr(self, "_tail_ramp_cache", None)
+                if cache is None:
+                    cache = {}
+                    self._tail_ramp_cache = cache
+                cache_key = (audio.device, tail)
+                ramp = cache.get(cache_key)
+                if ramp is None:
+                    ramp = torch.as_tensor(_TAIL_RAMP_NP[-tail:].copy(), device=audio.device, dtype=s2.dtype)
+                    cache[cache_key] = ramp
                 s2 = torch.cat((s2[:-tail], torch.minimum(s2[-tail:] * ramp, torch.ones_like(s2[-tail:]))))
             v1h, v2h = (f1 > 0) & (c1 >= self.rmvpe_threshold), (f2 > 0) & (c2 >= self.fcpe_threshold)
             v1l, v2l = (f1 > 0) & (c1 >= self.rmvpe_sustain_threshold), (f2 > 0) & (c2 >= self.fcpe_sustain_threshold)
             cent1 = torch.where(v1l, 1200.0 * torch.log2(f1.clamp_min(10.0) / 10.0), torch.zeros_like(f1))
             cent2 = torch.where(v2l, 1200.0 * torch.log2(f2.clamp_min(10.0) / 10.0), torch.zeros_like(f2))
             needs_arb = ((v1h & v2h & ((cent1 - cent2).abs() > 50.0)) | (v1l ^ v2l) | ((v1l | v2l) & ~(v1h & v2h))).any()
-            if not bool(needs_arb):
+            both_h = v1h & v2h
+            if t > 0:
+                idx_seq = torch.arange(t, device=audio.device, dtype=torch.int64)
+                last_idx = torch.where(both_h, idx_seq, torch.full_like(idx_seq, -1)).max()
+                needs_arb_i, last_idx_i = torch.stack((needs_arb.to(torch.int64), last_idx)).tolist()
+            else:
+                needs_arb_i, last_idx_i = int(needs_arb.item()), -1
+            if not needs_arb_i:
                 cent = cent1
                 conf = s1
                 if tail:
                     denom = (0.75 * s1[-tail:] + 0.25 * s2[-tail:]).clamp_min(1e-6)
                     cent = torch.cat((cent[:-tail], (0.75 * s1[-tail:] * cent1[-tail:] + 0.25 * s2[-tail:] * cent2[-tail:]) / denom))
                     conf = torch.cat((conf[:-tail], torch.maximum(s1[-tail:], 0.5 * s2[-tail:])))
-                fused_f0 = torch.where(v1h & v2h, 10.0 * torch.pow(2.0, cent / 1200.0), torch.zeros_like(cent))
+                fused_f0 = torch.where(both_h, 10.0 * torch.pow(2.0, cent / 1200.0), torch.zeros_like(cent))
                 fused_conf = torch.where(fused_f0 > 0, conf.clamp(0.0, 1.0), torch.zeros_like(conf))
-                voiced_idx = torch.nonzero(fused_f0 > 0, as_tuple=False)
-                self._last_voiced_cent = float(cent[voiced_idx[-1, 0]].detach().cpu()) if voiced_idx.numel() else 0.0
+                self._last_voiced_cent = float(cent[last_idx_i].item()) if last_idx_i >= 0 else 0.0
                 return fused_f0.to(dtype=audio.dtype), fused_conf
 
         f0_np, last_voiced_cent, conf_np = self._fuse_predictions_with_conf_np(

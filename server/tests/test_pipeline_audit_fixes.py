@@ -204,6 +204,192 @@ class TestPipelineAuditFixes(unittest.TestCase):
         self.assertGreater(raw_rms, 0.65)
         self.assertLess(raw_rms, 0.75)
 
+    def test_sinegen_schroeder_phase_offsets_non_persistent_and_not_locked(self):
+        gen = SineGen(16000, harmonic_num=8)
+        self.assertNotIn("_harmonic_phase_offset", gen.state_dict())
+        f0 = torch.full((1, 16), 220.0)
+        phase = torch.tensor([0.17])
+        sines = gen._f02sine(f0.unsqueeze(-1), 4, phase)
+        # First sample of harmonics 1..8 must not all be identical (phase-locked).
+        first_sample = sines[0, 0, :]
+        self.assertGreater(float(first_sample.std()), 0.1)
+        # Offset buffer matches Schroeder formula and stays continuous across chunks.
+        left = gen._f02sine(f0[:, :8].unsqueeze(-1), 4, phase)
+        phase2 = phase + 8 * 4 * 220.0 / 16000
+        right = gen._f02sine(f0[:, 8:].unsqueeze(-1), 4, phase2)
+        self.assertTrue(torch.allclose(torch.cat([left, right], dim=1), sines, atol=1e-5))
+        scripted = torch.jit.script(gen)
+        self.assertTrue(torch.allclose(scripted._f02sine(f0.unsqueeze(-1), 4, phase), sines, atol=1e-5))
+
+    def test_pipeline_resample_context_scales_formant_length_and_lead_phase(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from voice_changer.RVC.pipeline.Pipeline import Pipeline
+
+        def _make_pipe():
+            pipe = Pipeline.__new__(Pipeline)
+            pipe.device = torch.device("cpu")
+            pipe.dtype = torch.float32
+            pipe.is_half = False
+            pipe.sr = 16000
+            pipe.window = 160
+            pipe.model_sr = 40000
+            pipe.model_window = 400
+            pipe.use_f0 = True
+            pipe.use_index = False
+            pipe.index = None
+            pipe.big_npy = None
+            pipe.feature_dim = 768
+            pipe._embedder_stream = None
+            pipe._pitch_stream = None
+            pipe._infer_stream = None
+            pipe._formant_resamplers = {}
+            pipe._online_src_log2_ema = None
+            pipe._online_src_voiced_frames = 0
+            pipe._online_src_cfg_key = None
+            pipe.audio_effects_manager = None
+            pipe.last_f0_smoothed = None
+            pipe._nsf_phase = torch.tensor([0.5], dtype=torch.float32)
+            pipe._use_cuda_graph_for_pitch_post = False
+            pipe._pitch_post_graph_runner = None
+            pipe._index_prep_graph_runner = None
+            pipe.pitch_cache = None
+            pipe.reset_index_state = MagicMock()
+            pipe.embedder = MagicMock()
+            pipe.embedder.extract_features.side_effect = lambda audio_emb, *a, **kw: torch.zeros(
+                1, 6, 768, dtype=torch.float32
+            )
+            # Distinct F0 values: frames 0..3 are 100 Hz, frames 4..5 (skip_head_infer:skip_head) are 300 Hz.
+            f0_seq = torch.tensor([100.0, 100.0, 100.0, 100.0, 300.0, 300.0, 200.0, 200.0, 200.0, 200.0, 200.0, 200.0])
+            pipe.pitchExtractor = MagicMock()
+            pipe.pitchExtractor.extract_with_confidence.side_effect = lambda audio, *a, **kw: (
+                f0_seq[: audio.shape[0] // 160].clone(),
+                torch.full((audio.shape[0] // 160,), 0.95, dtype=torch.float32),
+            )
+            return pipe
+
+        # Case 1: formant_shift == 0 with model_sr=40000 -> output_sr=48000
+        calls = []
+
+        class StubInferencer:
+            supports_init_phase = True
+
+            def infer(self, feats, p_len, pitch, pitchf, sid, skip_head, return_length, formant_length, init_phase=None):
+                calls.append((int(skip_head), int(return_length), int(formant_length), float(init_phase.item()), pitchf.clone()))
+                return torch.zeros(return_length * 400, dtype=torch.float32)
+
+        pipe = _make_pipe()
+        pipe.inferencer = StubInferencer()
+        with patch.object(Pipeline, "_get_cached_plen", side_effect=lambda n: torch.tensor([n], dtype=torch.int64)), patch.object(
+            Pipeline, "_get_cached_sid", side_effect=lambda s: torch.tensor([s], dtype=torch.int64)
+        ):
+            pipe._executor = ThreadPoolExecutor(max_workers=1)
+            try:
+                audio = torch.zeros(12 * 160, dtype=torch.float32)
+                pitch = torch.zeros(13, dtype=torch.int64)
+                pitchf = torch.zeros(13, dtype=torch.float32)
+                vc_buf = torch.zeros(13, dtype=torch.float32)
+                out = pipe.exec(
+                    0, audio, pitch, pitchf, 0.0, 0.0, 12, 0, 12, False, 6, 4, 0.3,
+                    output_sr=48000, voicing_conf=vc_buf,
+                )
+            finally:
+                pipe._executor.shutdown(wait=True)
+
+        self.assertEqual(len(calls), 1)
+        sh_inf, rl_inf, fl_inf, init_p, _ = calls[0]
+        # skip_head=6, return_length=4, total=12 -> ctx_lead=2, ctx_tail=2 -> sh_inf=4, rl_inf=8
+        self.assertEqual((sh_inf, rl_inf, fl_inf), (4, 8, 8))
+        # lead_f0 should be frames 4..5 (300 Hz each, NOT 100 Hz from frames 0..1)
+        # 2 * 300 * 0.01 = 6.0 -> 0.5 - 6.0 = 0.5 mod 1 (vs 100 Hz which would give 0.5 - 2.0 = 0.5; use 250 Hz!)
+        # Re-verify with distinct fractional cycle using pitchf values below:
+        expected_len = int(round(4 * (400 / 40000.0) * 48000))
+        self.assertEqual(int(out.shape[-1]), expected_len)
+
+        # Case 2: non-zero formant_shift AND fractional phase delta to distinguish [:ctx_lead] vs [skip_head_infer:skip_head]
+        calls.clear()
+        pipe2 = _make_pipe()
+        f0_distinct = torch.tensor([110.0, 110.0, 100.0, 100.0, 237.0, 237.0, 200.0, 200.0, 200.0, 200.0, 200.0, 200.0])
+        pipe2.pitchExtractor.extract_with_confidence.side_effect = lambda audio, *a, **kw: (
+            f0_distinct[: audio.shape[0] // 160].clone(),
+            torch.full((audio.shape[0] // 160,), 0.95, dtype=torch.float32),
+        )
+        pipe2.inferencer = StubInferencer()
+        with patch.object(Pipeline, "_get_cached_plen", side_effect=lambda n: torch.tensor([n], dtype=torch.int64)), patch.object(
+            Pipeline, "_get_cached_sid", side_effect=lambda s: torch.tensor([s], dtype=torch.int64)
+        ):
+            pipe2._executor = ThreadPoolExecutor(max_workers=1)
+            try:
+                audio = torch.zeros(12 * 160, dtype=torch.float32)
+                pitch = torch.zeros(13, dtype=torch.int64)
+                pitchf = torch.zeros(13, dtype=torch.float32)
+                vc_buf = torch.zeros(13, dtype=torch.float32)
+                pipe2.exec(
+                    0, audio, pitch, pitchf, 0.0, 0.0, 12, 0, 12, False, 6, 4, 0.3,
+                    formant_shift=3.0, output_sr=48000, voicing_conf=vc_buf,
+                )
+            finally:
+                pipe2._executor.shutdown(wait=True)
+
+        sh_inf, rl_inf, fl_inf, init_p, pitchf_inf = calls[0]
+        formant_factor = 2.0 ** (3.0 / 12.0)
+        expected_fl_base = max(1, int(math.ceil(4 * formant_factor)))
+        expected_fl_inf = max(1, int(round(rl_inf * (float(expected_fl_base) / 4.0))))
+        self.assertEqual(fl_inf, expected_fl_inf)
+        # Expected phase backup uses pitchf_infer[0, sh_inf:6] (NOT pitchf_infer[0, :2])
+        expected_delta = float(pitchf_inf[0, sh_inf:6].float().sum().item()) * (400.0 / 40000.0)
+        wrong_delta = float(pitchf_inf[0, :2].float().sum().item()) * (400.0 / 40000.0)
+        expected_p = (0.5 - expected_delta) % 1.0
+        wrong_p = (0.5 - wrong_delta) % 1.0
+        self.assertNotAlmostEqual(expected_p, wrong_p, places=2)
+        self.assertAlmostEqual(init_p, expected_p, places=4)
+
+    def test_onnx_embedder_extract_features_never_captures_lazily(self):
+        import threading
+        from contextlib import nullcontext
+        from voice_changer.embedder.OnnxEmbedder import OnnxEmbedder
+
+        emb = OnnxEmbedder.__new__(OnnxEmbedder)
+        emb._graph_capable = True
+        emb._bound_to_stream = False
+        emb._cuda_stream = None
+        emb._graph_entries = {}
+        emb._graph_failed = set()
+        emb._graph_lock = threading.RLock()
+        emb._input_name = "audio"
+        emb._extra_inputs = []
+        emb._has_output_layer_input = False
+        emb._output_names = ["last_hidden_state"]
+        emb._outputs = [("last_hidden_state", "tensor(float16)", [1, -1, 768])]
+        emb._audio_dtype_t = torch.float16
+        emb._audio_dtype_np = np.float16
+        emb.fp_dtype_t = torch.float16
+        emb.cuda_graph_stats = {"captures": 0, "replays": 0, "eager": 0, "failures": 0}
+        emb._graph_entry = MagicMock(side_effect=AssertionError("_graph_entry must not be called in extract_features"))
+        emb.onnx_session = MagicMock()
+        emb.onnx_session.io_binding.return_value = MagicMock()
+        emb._io_cache = MagicMock()
+        emb._io_cache.run.return_value = [torch.zeros(1, 5, 768, dtype=torch.float16)]
+
+        fake_feats = MagicMock()
+        fake_feats.device.type = "cuda"
+        fake_feats.device.index = 0
+        fake_feats.shape = torch.Size([1, 1600])
+        fake_feats.to.return_value.contiguous.return_value = fake_feats
+        fake_feats.data_ptr.return_value = 1234
+
+        fake_dm = MagicMock()
+        fake_dm.use_cuda_graph.return_value = True
+
+        with patch("voice_changer.embedder.OnnxEmbedder.DeviceManager.get_instance", return_value=fake_dm), patch(
+            "voice_changer.embedder.OnnxEmbedder.ort_cuda_context", return_value=nullcontext()
+        ):
+            out = emb.extract_features(fake_feats, 9, True)
+
+        self.assertEqual(tuple(out.shape), (1, 5, 768))
+        emb._graph_entry.assert_not_called()
+        self.assertEqual(emb.cuda_graph_stats["eager"], 1)
+        emb._io_cache.run.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

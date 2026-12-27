@@ -211,11 +211,12 @@ class OnnxEmbedder(Embedder):
                 element_type=np_dtype, shape=tuple(out_buf.shape), buffer_ptr=out_buf.data_ptr(),
             )
             ro = self._graph_run_options(graph_id)
-            # ORT 1.20 runs several eager passes before capturing (observed capture on run 7, replay on run 8).
-            # Complete both capture and a verification replay here while single-threaded.
-            for _ in range(8):
+            # ORT 1.20 runs several eager passes before capturing (global capture mode).
+            # Synchronize the device before and after so no async PyTorch work collides with capture.
+            torch.cuda.synchronize(feats_t.device)
+            for _ in range(12):
                 self.onnx_session.run_with_iobinding(binding, ro)
-            torch.cuda.current_stream(feats_t.device).synchronize()
+            torch.cuda.synchronize(feats_t.device)
             entry = (in_buf, out_buf, binding, ro)
             self._graph_entries[key] = entry
             self.cuda_graph_stats["captures"] += 1
@@ -255,7 +256,9 @@ class OnnxEmbedder(Embedder):
                 graph_ok = self._graph_capable and DeviceManager.get_instance().use_cuda_graph()
                 if graph_ok:
                     with self._graph_lock:
-                        entry = self._graph_entry(feats_t, target_output)
+                        # Never capture lazily here: extract_features runs concurrently with extract_pitch,
+                        # and ORT captures in cudaStreamCaptureModeGlobal.
+                        entry = self._graph_entries.get((tuple(feats_t.shape), target_output))
                         if entry is not None:
                             in_buf, out_buf, g_binding, g_ro = entry
                             try:

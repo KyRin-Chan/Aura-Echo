@@ -450,8 +450,10 @@ class TestAudioPipelineQuality(unittest.TestCase):
                     formant_shift=shift,
                 )
                 expected_fl = math.ceil(20 * (2.0 ** (shift / 12.0)))
-                self.assertEqual(captured["formant_length"], expected_fl)
-                expected_pitchf = 200.0 * (2.0 ** (-shift / 12.0)) * (expected_fl / 20.0)
+                expected_rl = captured["return_length"]
+                expected_fl_infer = max(1, int(round(expected_rl * (float(expected_fl) / 20.0))))
+                self.assertEqual(captured["formant_length"], expected_fl_infer)
+                expected_pitchf = 200.0 * (2.0 ** (-shift / 12.0)) * (expected_fl_infer / float(expected_rl))
                 self.assertAlmostEqual(captured["pitchf_mean"], expected_pitchf, delta=1.5)
                 self.assertEqual(out.shape[0], 20 * 400)
         finally:

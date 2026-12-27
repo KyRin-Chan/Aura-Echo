@@ -1779,11 +1779,6 @@ class Pipeline:
 
                 p_len = self._get_cached_plen(audio_feats_len)
                 sid_t = self._get_cached_sid(sid)
-                pitchf_infer = (
-                    pitchf_in * (formant_length / float(return_length))
-                    if (self.use_f0 and pitchf_in is not None and formant_length != return_length and return_length > 0)
-                    else pitchf_in
-                )
                 t.record("mid-precess")
 
                 target_sr_ctx = int(output_sr) if (output_sr is not None and int(output_sr) > 0) else int(self.model_sr)
@@ -1793,11 +1788,28 @@ class Pipeline:
                 ctx_tail = min(max(0, total_feat_frames - (int(skip_head) + int(return_length))), 2) if resample_context and return_length > 0 else 0
                 skip_head_infer = int(skip_head) - ctx_lead
                 return_length_infer = int(return_length) + ctx_lead + ctx_tail
+                if formant_length == return_length or return_length <= 0:
+                    formant_length_infer = return_length_infer
+                else:
+                    formant_length_infer = max(
+                        1,
+                        int(round(return_length_infer * (float(formant_length) / float(return_length)))),
+                    )
+                pitchf_infer = (
+                    pitchf_in * (formant_length_infer / float(return_length_infer))
+                    if (
+                        self.use_f0
+                        and pitchf_in is not None
+                        and formant_length_infer != return_length_infer
+                        and return_length_infer > 0
+                    )
+                    else pitchf_in
+                )
 
                 if self.use_f0 and getattr(self.inferencer, "supports_init_phase", False):
                     init_phase_t = self._get_nsf_phase_tensor(self.device)
                     if ctx_lead > 0 and pitchf_infer is not None:
-                        lead_f0 = pitchf_infer[0, :ctx_lead].float()
+                        lead_f0 = pitchf_infer[0, skip_head_infer:skip_head].float()
                         frame_sec = float(self.model_window) / float(max(1, self.model_sr))
                         lead_phase_delta = lead_f0.sum() * frame_sec
                         init_phase_t = torch.remainder(init_phase_t - lead_phase_delta.reshape(1), 1.0)
@@ -1809,12 +1821,12 @@ class Pipeline:
                         sid_t,
                         skip_head_infer,
                         return_length_infer,
-                        formant_length,
+                        formant_length_infer,
                         init_phase=init_phase_t,
                     ).float()
                 else:
                     out = self.inferencer.infer(
-                        feats_in, p_len, pitch_in, pitchf_infer, sid_t, skip_head_infer, return_length_infer, formant_length
+                        feats_in, p_len, pitch_in, pitchf_infer, sid_t, skip_head_infer, return_length_infer, formant_length_infer
                     ).float()
                 if (
                     self.use_f0
